@@ -6,9 +6,9 @@ use muriarc_core::{
     AiConversationMessage, AiConversationMessageRole, AiConversationUpdate,
     AiExperimentGroupingApplication, AiOperationStore, AnimalEvent, AnimalEventKind, Approval,
     ApprovalDecision, AuditAction, AuditContext, EntityType, ExperimentStatus,
-    GenotypeSnapshotEntry, GenotypingRecord, Measurement, Participation, ParticipationStatus,
-    ProjectStatus, Provenance, ProvenanceSource, RecordMeta, RecordStatus, StoreError, StoreResult,
-    ToolRun, ToolRunStatus, WriteSource, ai_source_ref_safe_audit_snapshot,
+    GenotypeSnapshotEntry, GenotypingRecord, Measurement, Participation, ProjectStatus, Provenance,
+    ProvenanceSource, RecordMeta, RecordStatus, StoreError, StoreResult, ToolRun, ToolRunStatus,
+    WriteSource, ai_source_ref_safe_audit_snapshot,
 };
 use sqlx::{Postgres, QueryBuilder, Row, postgres::PgRow};
 use uuid::Uuid;
@@ -808,121 +808,6 @@ pub(crate) async fn validate_resolution_replay_tx(
     Ok(())
 }
 
-fn validate_grouping_application(
-    application: &AiExperimentGroupingApplication,
-    tool_run: &ToolRun,
-    approval: &Approval,
-) -> StoreResult<()> {
-    let cohort_ids = application
-        .cohorts
-        .iter()
-        .map(|cohort| cohort.id)
-        .collect::<BTreeSet<_>>();
-    let participation_ids = application
-        .participations
-        .iter()
-        .map(|participation| participation.id)
-        .collect::<BTreeSet<_>>();
-    let animal_ids = application
-        .participations
-        .iter()
-        .map(|participation| participation.animal_id)
-        .collect::<BTreeSet<_>>();
-    let revision_ids = application
-        .expected_animal_revisions
-        .iter()
-        .map(|value| value.animal_id)
-        .collect::<BTreeSet<_>>();
-    let weight_ids = application
-        .expected_latest_weights
-        .iter()
-        .map(|value| value.animal_id)
-        .collect::<BTreeSet<_>>();
-    let valid_hash = application.input_snapshot_sha256.len() == 64
-        && application
-            .input_snapshot_sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit());
-    if approval.decision != ApprovalDecision::Approved
-        || tool_run.status != ToolRunStatus::Completed
-        || tool_run.tool_name != "experiment_grouping_draft"
-        || tool_run.lab_id != application.lab_id
-        || tool_run.project_id != Some(application.project_id)
-        || application.lab_id.is_nil()
-        || application.project_id.is_nil()
-        || application.experiment_id.is_nil()
-        || application.expected_project_revision <= 0
-        || application.expected_experiment_revision <= 0
-        || !(2..=20).contains(&application.cohorts.len())
-        || application.participations.is_empty()
-        || application.participations.len() > 200
-        || application.expected_animal_revisions.len() > 200
-        || cohort_ids.len() != application.cohorts.len()
-        || participation_ids.len() != application.participations.len()
-        || animal_ids.len() != application.participations.len()
-        || revision_ids.len() != application.expected_animal_revisions.len()
-        || !animal_ids.is_subset(&revision_ids)
-        || application.expected_latest_weights.len() > 200
-        || weight_ids.len() != application.expected_latest_weights.len()
-        || (!weight_ids.is_empty() && weight_ids != revision_ids)
-        || !valid_hash
-        || application.cohorts.iter().any(|cohort| {
-            cohort.experiment_id != application.experiment_id
-                || cohort.meta.revision != 1
-                || cohort.meta.deleted_at.is_some()
-                || cohort.name.trim().is_empty()
-        })
-        || application.participations.iter().any(|participation| {
-            participation.experiment_id != application.experiment_id
-                || participation.status != ParticipationStatus::Enrolled
-                || participation
-                    .cohort_id
-                    .is_none_or(|id| !cohort_ids.contains(&id))
-                || !participation.genotype_snapshot.is_empty()
-                || participation.meta.revision != 1
-                || participation.meta.deleted_at.is_some()
-        })
-        || application
-            .expected_animal_revisions
-            .iter()
-            .any(|value| value.animal_id.is_nil() || value.expected_revision <= 0)
-        || application.expected_latest_weights.iter().any(|value| {
-            value.animal_id.is_nil()
-                || value.measurement_id.is_some() != value.expected_revision.is_some()
-                || value.measurement_id.is_some_and(|id| id.is_nil())
-                || value
-                    .expected_revision
-                    .is_some_and(|revision| revision <= 0)
-        })
-    {
-        return Err(StoreError::Validation(
-            "invalid approved AI experiment grouping draft".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn ai_grouping_provenance(
-    application: &AiExperimentGroupingApplication,
-    entity_type: EntityType,
-    entity_id: Uuid,
-    tool_run: &ToolRun,
-    audit: &AuditContext,
-    recorded_at: chrono::DateTime<chrono::Utc>,
-) -> Provenance {
-    let mut provenance = Provenance::from_audit(
-        application.lab_id,
-        Some(application.project_id),
-        entity_type,
-        entity_id,
-        audit,
-        recorded_at,
-    );
-    provenance.source = ProvenanceSource::Ai;
-    provenance.tool_run_id = Some(tool_run.id);
-    provenance
-}
-
 #[async_trait]
 impl AiOperationStore for PostgresStore {
     async fn create_ai_conversation(
@@ -1572,7 +1457,7 @@ impl AiOperationStore for PostgresStore {
         expected_approval_revision: i64,
         audit: &AuditContext,
     ) -> StoreResult<Vec<Participation>> {
-        validate_grouping_application(application, tool, approval)?;
+        application.validate_for_apply(tool, approval)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
 
         let project_revision: i64 = sqlx::query_scalar(
@@ -1758,8 +1643,7 @@ impl AiOperationStore for PostgresStore {
             .await?;
             insert_provenance(
                 &mut tx,
-                &ai_grouping_provenance(
-                    application,
+                &application.provenance_for(
                     EntityType::Cohort,
                     cohort.id,
                     tool,
@@ -1828,8 +1712,7 @@ impl AiOperationStore for PostgresStore {
             .await?;
             insert_provenance(
                 &mut tx,
-                &ai_grouping_provenance(
-                    application,
+                &application.provenance_for(
                     EntityType::Participation,
                     participation.id,
                     tool,

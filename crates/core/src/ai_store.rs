@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -5,9 +7,16 @@ use uuid::Uuid;
 
 use crate::{
     AiAutonomyGrant, AiConversation, AiConversationMessage, AiModelProfile,
-    AiModelProfileSecretRef, AiModelProfileVersion, AiUserModelDefaults, Approval, AuditContext,
-    Cohort, Measurement, Participation, StoreResult, ToolRun,
+    AiModelProfileSecretRef, AiModelProfileVersion, AiUserModelDefaults, Approval,
+    ApprovalDecision, AuditContext, Cohort, EntityType, Measurement, Participation,
+    ParticipationStatus, Provenance, ProvenanceSource, StoreError, StoreResult, ToolRun,
+    ToolRunStatus,
 };
+
+/// Shared review limits from grouping preview through approved application.
+pub const MIN_GROUPING_COHORTS: usize = 2;
+pub const MAX_GROUPING_COHORTS: usize = 20;
+pub const MAX_GROUPING_CANDIDATES: usize = 200;
 
 /// Fully normalized application payload for one approved experiment grouping
 /// draft. IDs are generated when the draft is created; adapters must recheck
@@ -27,6 +36,122 @@ pub struct AiExperimentGroupingApplication {
     /// candidate, including animals that had no weight at preview time.
     #[serde(default)]
     pub expected_latest_weights: Vec<AiGroupingLatestWeightRevision>,
+}
+
+impl AiExperimentGroupingApplication {
+    /// Checks the shape of an approved draft before opening the write transaction.
+    /// The adapter must still verify live revisions, ownership, and relationships.
+    pub fn validate_for_apply(&self, tool_run: &ToolRun, approval: &Approval) -> StoreResult<()> {
+        let cohort_ids = self
+            .cohorts
+            .iter()
+            .map(|cohort| cohort.id)
+            .collect::<BTreeSet<_>>();
+        let participation_ids = self
+            .participations
+            .iter()
+            .map(|participation| participation.id)
+            .collect::<BTreeSet<_>>();
+        let animal_ids = self
+            .participations
+            .iter()
+            .map(|participation| participation.animal_id)
+            .collect::<BTreeSet<_>>();
+        let revision_ids = self
+            .expected_animal_revisions
+            .iter()
+            .map(|value| value.animal_id)
+            .collect::<BTreeSet<_>>();
+        let weight_ids = self
+            .expected_latest_weights
+            .iter()
+            .map(|value| value.animal_id)
+            .collect::<BTreeSet<_>>();
+        let valid_hash = self.input_snapshot_sha256.len() == 64
+            && self
+                .input_snapshot_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit());
+        if approval.decision != ApprovalDecision::Approved
+            || tool_run.status != ToolRunStatus::Completed
+            || tool_run.tool_name != "experiment_grouping_draft"
+            || tool_run.lab_id != self.lab_id
+            || tool_run.project_id != Some(self.project_id)
+            || self.lab_id.is_nil()
+            || self.project_id.is_nil()
+            || self.experiment_id.is_nil()
+            || self.expected_project_revision <= 0
+            || self.expected_experiment_revision <= 0
+            || !(MIN_GROUPING_COHORTS..=MAX_GROUPING_COHORTS).contains(&self.cohorts.len())
+            || self.participations.is_empty()
+            || self.participations.len() > MAX_GROUPING_CANDIDATES
+            || self.expected_animal_revisions.len() > MAX_GROUPING_CANDIDATES
+            || cohort_ids.len() != self.cohorts.len()
+            || participation_ids.len() != self.participations.len()
+            || animal_ids.len() != self.participations.len()
+            || revision_ids.len() != self.expected_animal_revisions.len()
+            || !animal_ids.is_subset(&revision_ids)
+            || self.expected_latest_weights.len() > MAX_GROUPING_CANDIDATES
+            || weight_ids.len() != self.expected_latest_weights.len()
+            || (!weight_ids.is_empty() && weight_ids != revision_ids)
+            || !valid_hash
+            || self.cohorts.iter().any(|cohort| {
+                cohort.experiment_id != self.experiment_id
+                    || cohort.meta.revision != 1
+                    || cohort.meta.deleted_at.is_some()
+                    || cohort.name.trim().is_empty()
+            })
+            || self.participations.iter().any(|participation| {
+                participation.experiment_id != self.experiment_id
+                    || participation.status != ParticipationStatus::Enrolled
+                    || participation
+                        .cohort_id
+                        .is_none_or(|id| !cohort_ids.contains(&id))
+                    || !participation.genotype_snapshot.is_empty()
+                    || participation.meta.revision != 1
+                    || participation.meta.deleted_at.is_some()
+            })
+            || self
+                .expected_animal_revisions
+                .iter()
+                .any(|value| value.animal_id.is_nil() || value.expected_revision <= 0)
+            || self.expected_latest_weights.iter().any(|value| {
+                value.animal_id.is_nil()
+                    || value.measurement_id.is_some() != value.expected_revision.is_some()
+                    || value.measurement_id.is_some_and(|id| id.is_nil())
+                    || value
+                        .expected_revision
+                        .is_some_and(|revision| revision <= 0)
+            })
+        {
+            return Err(StoreError::Validation(
+                "invalid approved AI experiment grouping draft".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Links one scientific record produced by the draft to its approved tool run.
+    pub fn provenance_for(
+        &self,
+        entity_type: EntityType,
+        entity_id: Uuid,
+        tool_run: &ToolRun,
+        audit: &AuditContext,
+        recorded_at: DateTime<Utc>,
+    ) -> Provenance {
+        let mut provenance = Provenance::from_audit(
+            self.lab_id,
+            Some(self.project_id),
+            entity_type,
+            entity_id,
+            audit,
+            recorded_at,
+        );
+        provenance.source = ProvenanceSource::Ai;
+        provenance.tool_run_id = Some(tool_run.id);
+        provenance
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

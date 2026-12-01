@@ -7335,6 +7335,27 @@ where
     approval.decided_at = Some(now + Duration::seconds(1));
     approval.reason = Some("I reviewed and sign this research plan".to_owned());
     approval.meta.touch(now + Duration::seconds(1));
+    // Weight-balanced plans must snapshot every candidate, even animals
+    // with no weight. Reject a partial snapshot before consuming the approval.
+    let mut partial_weights = application.clone();
+    partial_weights.expected_latest_weights = vec![AiGroupingLatestWeightRevision {
+        animal_id: genotype.animal_id,
+        measurement_id: None,
+        expected_revision: None,
+    }];
+    assert!(matches!(
+        store
+            .apply_ai_experiment_grouping_draft(
+                &partial_weights,
+                &tool,
+                expected_tool_revision,
+                &approval,
+                expected_approval_revision,
+                &human_audit,
+            )
+            .await,
+        Err(StoreError::Validation(message)) if message == "invalid approved AI experiment grouping draft"
+    ));
     let applied = store
         .apply_ai_experiment_grouping_draft(
             &application,

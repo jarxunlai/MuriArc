@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use async_trait::async_trait;
-use muriarc_core::EntityType;
+use muriarc_core::{EntityType, MAX_GROUPING_COHORTS, MIN_GROUPING_COHORTS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -2091,8 +2091,8 @@ fn tool_definition(tool: ToolName) -> ToolDefinition {
                     "seed": {"type": "integer", "minimum": 0},
                     "cohort_names": {
                         "type": "array",
-                        "minItems": 2,
-                        "maxItems": 20,
+                        "minItems": MIN_GROUPING_COHORTS,
+                        "maxItems": MAX_GROUPING_COHORTS,
                         "uniqueItems": true,
                         "items": {"type": "string", "minLength": 1, "maxLength": 256}
                     },

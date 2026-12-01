@@ -421,7 +421,7 @@ pub fn valid_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn rejected(code: &str) -> ToolExecutionError {
+pub(crate) fn rejected(code: &str) -> ToolExecutionError {
     ToolExecutionError::Rejected {
         code: code.to_owned(),
     }

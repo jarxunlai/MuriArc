@@ -8,12 +8,14 @@
 
 pub mod approval;
 pub mod assistant;
-#[cfg(feature = "attachment-sources")]
+#[cfg(feature = "data-workflows")]
 mod attachment_sources;
-#[cfg(feature = "attachment-sources")]
+#[cfg(feature = "data-workflows")]
 pub use attachment_sources::AttachmentSourceResolver;
 pub mod autonomy;
 pub mod data_tools;
+#[cfg(feature = "data-workflows")]
+pub mod data_workflows;
 pub mod provider;
 pub mod query;
 pub mod scopes;

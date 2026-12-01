@@ -18,7 +18,7 @@ axum = { version = "0.8.8", features = ["json", "macros", "query"] }
 base64 = "0.22.1"
 chrono.workspace = true
 futures-util = "0.3.31"
-muriarc-ai = { path = "../ai", features = ["attachment-sources"] }
+muriarc-ai = { path = "../ai", features = ["data-workflows"] }
 muriarc-application = { path = "../application" }
 muriarc-core = { path = "../core" }
 muriarc-data = { path = "../data" }

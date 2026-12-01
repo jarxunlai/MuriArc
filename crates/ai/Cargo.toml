@@ -10,7 +10,7 @@ description = "Safe AI query and approval primitives for MuriArc"
 [features]
 default = []
 test-support = []
-attachment-sources = ["dep:muriarc-data"]
+data-workflows = ["dep:muriarc-data"]
 
 [dependencies]
 async-trait.workspace = true

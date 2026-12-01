@@ -8,7 +8,7 @@
 
 - **只依赖已读的领域值**：由 Core 契约持有。例如审批分组的载荷形状、AI turn 中消息/操作/批准关系，以及基于已观测账本构建的兼容性报告。纯校验通过不代表数据库中的关系仍然有效。
 - **必须看到当前数据库状态**：adapter 在已有事务和适当锁内读取、复核 revision、写入并生成 Audit/Provenance。普通入组和 AI 入组共享当前 adapter 的快照插入路径；SQLite writer lock 和 PostgreSQL advisory lock 保持不同。
-- **同一操作需要两个已有能力**：把整个操作交给需要它的层，而不是复制半套检查。例如 AI 附件来源解析由 AI 在启用 attachment-sources 时提供，组合 Store port 与 data 的已验证附件读取。运行时只传入自己管理的对象。仅使用 AI 类型/模型接口的调用方不为附件解析承担 PDF 等依赖。
+- **同一操作需要两个已有能力**：把整个操作交给需要它的层，而不是复制半套检查。例如 AI 附件来源解析由 AI 在启用 data-workflows 时提供，组合 Store port 与 data 的已验证附件读取。运行时只传入自己管理的对象。仅使用 AI 类型/模型接口的调用方不为附件解析承担 PDF 等依赖。
 - **不同边界向外暴露不同契约**：保留 transport 的鉴权、HTTP status、Tauri 错误、可见范围，保留产品已有的 draft、API 或持久化格式。生产状态与 UI 回显、离线归档与可恢复备份、正式审核与展示策略不能因字段相似而合并。
 
 ## 没有选的方案（Deletion Test）

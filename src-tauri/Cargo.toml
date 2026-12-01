@@ -24,7 +24,7 @@ base64 = "0.22.1"
 chrono.workspace = true
 fs2 = "0.4.3"
 muriarc-application = { path = "../crates/application" }
-muriarc-ai = { path = "../crates/ai", features = ["attachment-sources"] }
+muriarc-ai = { path = "../crates/ai", features = ["data-workflows"] }
 muriarc-core = { path = "../crates/core" }
 muriarc-data = { path = "../crates/data" }
 muriarc-importer = { path = "../crates/importer" }

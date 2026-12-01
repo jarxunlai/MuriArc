@@ -1,35 +1,34 @@
 use std::{path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
+use chrono::Utc;
+use muriarc_ai::data_workflows::{
+    ensure_pending_and_fresh, export_output, import_commit_draft, import_preview, job_data_error,
+    source_import_failure, source_validation_error,
+};
 use muriarc_ai::{
-    AiDataAccessContext, AiDataApplyResult, AiDataToolBackend, AiExportArtifactView,
-    AiExportFormat, AiExportResource, AiSourceImportKind, Citation, DomainToolOutput,
-    DomainToolRequest, DraftKind, ExportCreateArguments, FieldChange, ImportCommitDraftArguments,
-    ImportCommitDraftPayload, ImportDraftPreviewSummary, ImportPreviewArguments, ProposalActor,
-    SourceImportJobBinding, SourceImportPreviewArguments, ToolExecutionError, ToolName, WriteDraft,
-    valid_sha256,
+    AiDataAccessContext, AiDataApplyResult, AiDataToolBackend, AiExportFormat, AiExportResource,
+    AiSourceImportKind, Citation, DomainToolOutput, DomainToolRequest, DraftKind,
+    ExportCreateArguments, ImportCommitDraftArguments, ImportCommitDraftPayload,
+    ImportDraftPreviewSummary, ImportPreviewArguments, SourceImportJobBinding,
+    SourceImportPreviewArguments, ToolExecutionError, ToolName, WriteDraft, valid_sha256,
 };
 use muriarc_core::{
     Actor, ActorType, AiConversationSourceStatus, AiImportResolution,
     ApprovalDecision as StoredApprovalDecision, AuditContext, EntityType, ImportCommitResult, Job,
-    JobKind, JobStatus, MuriArcStore, ProvenanceFilter, RecordMeta, StoreError, ToolRunStatus,
-    WriteSource, completed_ai_import_tool_run,
+    JobKind, JobStatus, MuriArcStore, ProvenanceFilter, RecordMeta, ToolRunStatus, WriteSource,
+    completed_ai_import_tool_run,
 };
 use muriarc_data::{
-    AiSourceImportValidationError, AnimalImportPreviewResponse, ArtifactKind, ArtifactMetadata,
-    AttachmentFiles, DataError, DataFiles, ExportFormat, ImportConfirmOptions, ImportKind,
-    ai_source_import_idempotency_key, artifact_metadata, export_animals_scoped,
-    validate_ai_source_import,
+    AnimalImportPreviewResponse, ArtifactKind, AttachmentFiles, DataError, DataFiles, ExportFormat,
+    ImportConfirmOptions, ImportKind, ai_source_import_idempotency_key, artifact_metadata,
+    export_animals_scoped, validate_ai_source_import,
 };
 use muriarc_importer::AnimalExportFilter;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{JobRepository, JobRepositoryError};
-
-const IMPORT_PREVIEW_TTL: Duration = Duration::hours(24);
-const MAX_PREVIEW_ISSUES: usize = 50;
 
 /// Server adapter for the three bounded AI data tools.
 ///
@@ -134,7 +133,7 @@ impl ServerAiDataTools {
             import_kind,
             Utc::now(),
         )
-        .map_err(map_source_validation_error)?;
+        .map_err(source_validation_error)?;
 
         let idempotency_key =
             ai_source_import_idempotency_key(source.id, import_kind, experiment_id);
@@ -219,7 +218,7 @@ impl ServerAiDataTools {
                 self.source_import_output(&job, &binding).await
             }
             Err(error) => {
-                let code = source_import_data_error_code(&error);
+                let (code, tool_error) = source_import_failure(&error);
                 let _ = transition_job(
                     self.jobs.as_ref(),
                     &mut job,
@@ -232,7 +231,7 @@ impl ServerAiDataTools {
                 .await;
                 let _ = self.files.clear_pending_import(job.id).await;
                 let _ = self.files.clear_upload(job.id).await;
-                Err(map_source_import_data_error(error))
+                Err(tool_error)
             }
         }
     }
@@ -318,28 +317,15 @@ impl ServerAiDataTools {
         Ok(job)
     }
 
-    fn ensure_pending_and_fresh(&self, job: &Job) -> Result<(), ToolExecutionError> {
-        if job.status != JobStatus::AwaitingConfirmation || job.cancellation_requested {
-            return Err(rejected("import_not_awaiting_confirmation"));
-        }
-        let now = Utc::now();
-        let expires_at = job.meta.created_at + IMPORT_PREVIEW_TTL;
-        if job.meta.created_at > now || now >= expires_at {
-            return Err(rejected("import_preview_expired"));
-        }
-        Ok(())
-    }
-
     async fn pending_preview(&self, job: &Job) -> Result<(String, Value), ToolExecutionError> {
-        self.ensure_pending_and_fresh(job)?;
-        let expires_at = job.meta.created_at + IMPORT_PREVIEW_TTL;
+        ensure_pending_and_fresh(job, Utc::now())?;
         let response: AnimalImportPreviewResponse = match job.project_id {
             Some(project_id) => {
                 let pending = self
                     .files
                     .read_pending_measurement_import(job.id)
                     .await
-                    .map_err(map_data_error)?;
+                    .map_err(job_data_error)?;
                 if pending.lab_id != job.lab_id
                     || pending.created_by != job.created_by
                     || pending.project_id != project_id
@@ -354,7 +340,7 @@ impl ServerAiDataTools {
                     .files
                     .read_pending_import(job.id)
                     .await
-                    .map_err(map_data_error)?;
+                    .map_err(job_data_error)?;
                 if pending.lab_id != job.lab_id
                     || pending.created_by != job.created_by
                     || pending.project_id.is_some()
@@ -365,38 +351,7 @@ impl ServerAiDataTools {
                 (&pending).into()
             }
         };
-        let preview_hash = response.preview_hash.clone();
-        let issue_count = response.issues.len();
-        let preview_row_count = response.preview_rows.len();
-        let issues = response
-            .issues
-            .into_iter()
-            .take(MAX_PREVIEW_ISSUES)
-            .collect::<Vec<_>>();
-        Ok((
-            preview_hash.clone(),
-            json!({
-                "job_id": job.id,
-                "job_revision": job.meta.revision,
-                "project_id": job.project_id,
-                "import_kind": response.import_kind,
-                "experiment_id": response.experiment_id,
-                "file_name": response.file_name,
-                "sheet_name": response.sheet_name,
-                "headers": response.headers,
-                "mapping": response.mapping,
-                "preview_hash": preview_hash,
-                "total_rows": response.total_rows,
-                "accepted_rows": response.accepted_rows,
-                "preview_rows": response.preview_rows,
-                "preview_rows_truncated": response.accepted_rows > preview_row_count,
-                "can_confirm": response.can_confirm,
-                "issue_count": issue_count,
-                "issues": issues,
-                "issues_truncated": issue_count > MAX_PREVIEW_ISSUES,
-                "expires_at": expires_at,
-            }),
-        ))
+        Ok(import_preview(job, response))
     }
 
     async fn execute_import_preview(
@@ -430,57 +385,14 @@ impl ServerAiDataTools {
         if job.meta.revision != arguments.expected_revision {
             return Err(rejected("import_revision_conflict"));
         }
-        let (preview_hash, preview) = self.pending_preview(&job).await?;
-        if !preview_hash.eq_ignore_ascii_case(arguments.preview_hash.trim()) {
-            return Err(rejected("import_preview_hash_conflict"));
-        }
-        if preview.get("can_confirm").and_then(Value::as_bool) != Some(true) {
-            return Err(rejected("import_preview_blocked"));
-        }
-        let preview_summary = ImportDraftPreviewSummary::from_public_preview(&preview)?;
-        if Some(preview_summary.project_id) != job.project_id {
-            return Err(rejected("invalid_import_preview"));
-        }
-
-        let now = Utc::now();
-        let expires_at = job.meta.created_at + IMPORT_PREVIEW_TTL;
-        let payload = ImportCommitDraftPayload {
-            operation: ImportCommitDraftPayload::OPERATION.to_owned(),
-            job_id: job.id,
-            preview_hash: preview_hash.clone(),
-            expected_revision: job.meta.revision,
-            preview: preview_summary,
-        };
-        let draft = WriteDraft::new(
-            DraftKind::BulkImport,
-            ToolName::ImportCommitDraft,
-            ProposalActor::Ai {
-                user_id: request.user_id,
-                tool_run_id: request.tool_run_id,
-            },
-            job.project_id,
-            vec![FieldChange {
-                path: format!("/data/imports/{}", job.id),
-                before: Some(json!({
-                    "status": "awaiting_confirmation",
-                    "revision": job.meta.revision,
-                    "preview_hash": preview_hash,
-                })),
-                after: Some(json!({"status": "completed"})),
-            }],
-            serde_json::to_value(payload).map_err(|_| rejected("invalid_import_binding"))?,
-            now,
-            expires_at,
+        let preview = self.pending_preview(&job).await?;
+        import_commit_draft(
+            &job,
+            preview,
+            &arguments.preview_hash,
+            request.user_id,
+            request.tool_run_id,
         )
-        .map_err(|_| rejected("invalid_import_draft"))?;
-        Ok(DomainToolOutput::write_draft(
-            draft,
-            vec![Citation::new(
-                EntityType::Job,
-                job.id,
-                Some(job.meta.revision),
-            )],
-        ))
     }
 
     async fn execute_export(
@@ -544,7 +456,7 @@ impl ServerAiDataTools {
                 .files
                 .artifact_metadata(job.id)
                 .await
-                .map_err(map_data_error)?;
+                .map_err(job_data_error)?;
             return export_output(project.id, project.meta.revision, &job, artifact);
         }
 
@@ -844,7 +756,7 @@ impl AiDataToolBackend for ServerAiDataTools {
                 )
                 .await
         }
-        .map_err(map_data_error)?;
+        .map_err(job_data_error)?;
         if let Err(error) = self.files.clear_pending_import(job.id).await {
             tracing::warn!(job_id = %job.id, error = %error, "AI import pending cleanup failed");
         }
@@ -856,86 +768,6 @@ impl AiDataToolBackend for ServerAiDataTools {
             result: serde_json::to_value(receipt).map_err(|_| ToolExecutionError::Unavailable)?,
         })
     }
-}
-
-fn map_source_validation_error(error: AiSourceImportValidationError) -> ToolExecutionError {
-    match error {
-        AiSourceImportValidationError::SourceUnavailable
-        | AiSourceImportValidationError::ScopeMismatch => {
-            rejected("source_import_source_unavailable")
-        }
-        AiSourceImportValidationError::InvalidAttachment => {
-            rejected("source_import_invalid_material")
-        }
-        AiSourceImportValidationError::UnsupportedFile => rejected("source_import_invalid_file"),
-    }
-}
-
-fn source_import_data_error_code(error: &DataError) -> &'static str {
-    match error {
-        DataError::InvalidFileName
-        | DataError::EmptyUpload
-        | DataError::UnsupportedUpload(_)
-        | DataError::UploadTooLarge(_)
-        | DataError::Import(_)
-        | DataError::Directory(_)
-        | DataError::ChecksumMismatch(_)
-        | DataError::CorruptState(_) => "source_import_invalid_file",
-        DataError::NotFound
-        | DataError::ScopeMismatch
-        | DataError::PreviewHasErrors
-        | DataError::Plan(_)
-        | DataError::Conflict(_) => "source_import_conflict",
-        DataError::ArtifactTooLarge(_)
-        | DataError::Attachment(_)
-        | DataError::Store(_)
-        | DataError::Snapshot(_)
-        | DataError::Json(_)
-        | DataError::Io(_) => "storage_error",
-    }
-}
-
-fn map_source_import_data_error(error: DataError) -> ToolExecutionError {
-    match source_import_data_error_code(&error) {
-        "source_import_invalid_file" => rejected("source_import_invalid_file"),
-        "source_import_conflict" => rejected("source_import_conflict"),
-        _ => ToolExecutionError::Unavailable,
-    }
-}
-
-fn export_output(
-    project_id: Uuid,
-    project_revision: i64,
-    job: &Job,
-    artifact: ArtifactMetadata,
-) -> Result<DomainToolOutput, ToolExecutionError> {
-    if artifact.job_id != job.id
-        || artifact.kind != ArtifactKind::Export
-        || job.project_id != Some(project_id)
-        || job.status != JobStatus::Completed
-    {
-        return Err(ToolExecutionError::Unavailable);
-    }
-    // Keep model-visible output transport-neutral. The human UI can resolve the
-    // ordinary artifact download action from the stable job identifier.
-    Ok(DomainToolOutput::read(
-        json!({
-            "job_id": job.id,
-            "project_id": project_id,
-            "status": job.status,
-            "artifact": AiExportArtifactView {
-                kind: "export".to_owned(),
-                file_name: artifact.file_name,
-                media_type: artifact.media_type,
-                size_bytes: artifact.size_bytes,
-                created_at: artifact.created_at,
-            },
-        }),
-        vec![
-            Citation::new(EntityType::Project, project_id, Some(project_revision)),
-            Citation::new(EntityType::Job, job.id, Some(job.meta.revision)),
-        ],
-    ))
 }
 
 async fn transition_job(
@@ -995,18 +827,6 @@ fn map_job_error(error: JobRepositoryError) -> ToolExecutionError {
         JobRepositoryError::IdempotencyConflict => rejected("job_revision_conflict"),
         JobRepositoryError::NotFound(_) => rejected("job_not_found"),
         JobRepositoryError::Unavailable => ToolExecutionError::Unavailable,
-    }
-}
-
-fn map_data_error(error: DataError) -> ToolExecutionError {
-    match error {
-        DataError::NotFound | DataError::ScopeMismatch => rejected("import_job_not_found"),
-        DataError::Conflict(_) | DataError::Store(StoreError::Conflict(_)) => {
-            rejected("import_conflict")
-        }
-        DataError::Store(StoreError::NotFound { .. }) => rejected("import_job_not_found"),
-        DataError::PreviewHasErrors | DataError::Plan(_) => rejected("import_preview_blocked"),
-        _ => ToolExecutionError::Unavailable,
     }
 }
 
@@ -1184,7 +1004,7 @@ mod tests {
                 kind: AiConversationSourceKind::DelimitedText,
                 status: AiConversationSourceStatus::Ready,
                 last_activity_at: now,
-                expires_at: now + Duration::hours(1),
+                expires_at: now + chrono::Duration::hours(1),
                 archived_at: None,
                 error_code: None,
                 meta: RecordMeta::new(now),

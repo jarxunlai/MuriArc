@@ -7228,7 +7228,8 @@ mod postgres {
                 "first-save-profile-key"
             );
 
-            let clear_audit = user_audit(&user, "clear-all-profile-secrets");
+            let clear_request_id = format!("clear-all-profile-secrets-{}", Uuid::new_v4());
+            let clear_audit = user_audit(&user, &clear_request_id);
             let cleared = store.clear_key(user.id, &clear_audit).await.unwrap();
             assert!(!cleared.has_key);
             let secret_count: i64 = sqlx::query_scalar(
@@ -7260,7 +7261,7 @@ mod postgres {
                    AND request_id = $1
                  ORDER BY entity_id, occurred_at, id",
             )
-            .bind("clear-all-profile-secrets")
+            .bind(&clear_request_id)
             .fetch_all(postgres.pool())
             .await
             .unwrap();

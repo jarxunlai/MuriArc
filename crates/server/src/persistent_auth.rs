@@ -1112,12 +1112,12 @@ mod tests {
             config.user_id,
         )
         .unwrap();
-        let raw_session = "mas_integration_session_secret_000000000000000000000";
-        let raw_csrf = "mac_integration_csrf_secret_00000000000000000000000";
+        let raw_session = format!("mas_{}", Uuid::new_v4().simple());
+        let raw_csrf = format!("mac_{}", Uuid::new_v4().simple());
         let session = NewSession {
             id: Uuid::new_v4(),
-            token_hash: token_hash(raw_session),
-            csrf_hash: token_hash(raw_csrf),
+            token_hash: token_hash(&raw_session),
+            csrf_hash: token_hash(&raw_csrf),
             created_at: now,
             expires_at: now + chrono::Duration::hours(1),
         };
@@ -1134,7 +1134,7 @@ mod tests {
         assert!(logged_in.principal.project_ids().any(|id| id == project.id));
         assert_eq!(
             backend
-                .authenticate_session(raw_session)
+                .authenticate_session(&raw_session)
                 .await
                 .unwrap()
                 .session_id,
@@ -1173,14 +1173,14 @@ mod tests {
                 .unwrap();
         assert_eq!(stored_password, password_hash);
         assert_ne!(stored_password, password);
-        assert_eq!(stored_session, token_hash(raw_session));
+        assert_eq!(stored_session, token_hash(&raw_session));
         assert_ne!(stored_session, raw_session.as_bytes());
 
-        let raw_external = "mat_integration_external_secret_0000000000000000000";
+        let raw_external = format!("mat_{}", Uuid::new_v4().simple());
         let external = NewExternalToken {
             id: Uuid::new_v4(),
             name: "Integration MCP".to_owned(),
-            token_hash: token_hash(raw_external),
+            token_hash: token_hash(&raw_external),
             scopes: BTreeSet::from([AiScope::Read]),
             created_at: now,
             expires_at: now + chrono::Duration::days(1),
@@ -1189,7 +1189,7 @@ mod tests {
             .create_external_token(config.user_id, &external)
             .await
             .unwrap();
-        let external_principal = backend.authenticate(raw_external).await.unwrap();
+        let external_principal = backend.authenticate(&raw_external).await.unwrap();
         assert!(external_principal.is_external_ai());
         assert!(external_principal.can(Permission::ReadAnimal, Some(project.id)));
         assert!(!external_principal.can(Permission::ManageLab, None));
@@ -1198,7 +1198,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            backend.authenticate(raw_external).await.unwrap_err(),
+            backend.authenticate(&raw_external).await.unwrap_err(),
             AuthError::InvalidCredentials
         );
 
@@ -1208,7 +1208,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            backend.authenticate_session(raw_session).await.unwrap_err(),
+            backend
+                .authenticate_session(&raw_session)
+                .await
+                .unwrap_err(),
             AuthError::InvalidCredentials
         );
         assert_eq!(
@@ -1224,7 +1227,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            backend.authenticate_session(raw_session).await.unwrap_err(),
+            backend
+                .authenticate_session(&raw_session)
+                .await
+                .unwrap_err(),
             AuthError::InvalidCredentials
         );
     }
@@ -1264,8 +1270,8 @@ mod tests {
         let now = Utc::now();
         let session = NewSession {
             id: Uuid::new_v4(),
-            token_hash: token_hash("mas_public_policy_session_0000000000000000000000"),
-            csrf_hash: token_hash("mac_public_policy_session_0000000000000000000000"),
+            token_hash: token_hash(&format!("mas_{}", Uuid::new_v4().simple())),
+            csrf_hash: token_hash(&format!("mac_{}", Uuid::new_v4().simple())),
             created_at: now,
             expires_at: now + Duration::hours(1),
         };

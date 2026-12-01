@@ -8,7 +8,7 @@ repository.workspace = true
 
 [features]
 default = []
-test-support = ["dep:tokio"]
+test-support = ["dep:tokio", "dep:url"]
 
 [dependencies]
 async-trait.workspace = true
@@ -18,4 +18,5 @@ serde_json.workspace = true
 sha2 = "0.10.9"
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
+url = { version = "2.5.8", optional = true }
 uuid.workspace = true

@@ -137,6 +137,15 @@ pub struct MigrationFingerprint {
     pub checksum_sha384: String,
 }
 
+/// Values observed in a backend migration ledger, keyed by migration version.
+/// Kept separate from the immutable compiled fingerprint and serialized manifests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedMigration {
+    pub description: String,
+    pub success: bool,
+    pub checksum_sha384: String,
+}
+
 pub fn backend_state_digest(
     backend: BackendKind,
     migrations: &[MigrationFingerprint],
@@ -239,6 +248,70 @@ pub struct CompatibilityReport {
 }
 
 impl CompatibilityReport {
+    /// Compare compiled migrations and release identity with persisted observations.
+    /// Adapters supply live generation/lease findings; they follow ledger and identity
+    /// issues in the externally visible report.
+    pub fn from_observations(
+        backend: BackendKind,
+        compiled: &[MigrationFingerprint],
+        mut applied: BTreeMap<i64, AppliedMigration>,
+        observed: Option<DeploymentState>,
+        generation_and_lease_issues: Vec<CompatibilityIssue>,
+    ) -> Self {
+        let expected = ReleaseIdentity::current(backend, compiled);
+        let mut issues = Vec::new();
+        for migration in compiled {
+            match applied.remove(&migration.version) {
+                None => issues.push(CompatibilityIssue::new(
+                    "migration_missing",
+                    format!("migration {} is not applied", migration.version),
+                )),
+                Some(row) if !row.success => issues.push(CompatibilityIssue::new(
+                    "migration_failed",
+                    format!(
+                        "migration {} is recorded as unsuccessful",
+                        migration.version
+                    ),
+                )),
+                Some(row) => {
+                    if row.description != migration.description {
+                        issues.push(CompatibilityIssue::new(
+                            "migration_description_mismatch",
+                            format!("migration {} description differs", migration.version),
+                        ));
+                    }
+                    if row.checksum_sha384 != migration.checksum_sha384 {
+                        issues.push(CompatibilityIssue::new(
+                            "migration_checksum_mismatch",
+                            format!("migration {} checksum differs", migration.version),
+                        ));
+                    }
+                }
+            }
+        }
+        for version in applied.keys() {
+            issues.push(CompatibilityIssue::new(
+                "migration_unknown",
+                format!("database contains unknown migration {version}"),
+            ));
+        }
+
+        match observed.as_ref() {
+            None => issues.push(CompatibilityIssue::new(
+                "deployment_state_missing",
+                "database has not been adopted by the upgrade control plane",
+            )),
+            Some(state) => compare_identity(&expected, state, &mut issues),
+        }
+        issues.extend(generation_and_lease_issues);
+        Self {
+            backend,
+            expected,
+            observed,
+            issues,
+        }
+    }
+
     pub fn is_compatible(&self) -> bool {
         self.issues.is_empty()
     }
@@ -291,6 +364,46 @@ impl CompatibilityReport {
             return Err("read_only_activation_requires_exactly_one_missing_write_lease".to_owned());
         }
         Ok(state)
+    }
+}
+
+fn compare_identity(
+    expected: &ReleaseIdentity,
+    state: &DeploymentState,
+    issues: &mut Vec<CompatibilityIssue>,
+) {
+    for (code, name, wanted, observed) in [
+        (
+            "application_version_mismatch",
+            "application version",
+            expected.application_version.as_str(),
+            state.identity.application_version.as_str(),
+        ),
+        (
+            "data_epoch_mismatch",
+            "data epoch",
+            expected.data_epoch.as_str(),
+            state.identity.data_epoch.as_str(),
+        ),
+        (
+            "backend_state_digest_mismatch",
+            "backend state digest",
+            expected.backend_state_digest.as_str(),
+            state.identity.backend_state_digest.as_str(),
+        ),
+        (
+            "gateway_contract_revision_mismatch",
+            "gateway contract revision",
+            expected.gateway_contract_revision.as_str(),
+            state.identity.gateway_contract_revision.as_str(),
+        ),
+    ] {
+        if wanted != observed {
+            issues.push(CompatibilityIssue::new(
+                code,
+                format!("{name}: expected {wanted}, observed {observed}"),
+            ));
+        }
     }
 }
 
@@ -564,6 +677,150 @@ mod tests {
                 },
             )]),
         }
+    }
+
+    fn deployment(identity: ReleaseIdentity) -> DeploymentState {
+        DeploymentState {
+            identity,
+            generation_id: Uuid::new_v4(),
+            write_lease_id: Some(Uuid::new_v4()),
+            first_write_at: None,
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn report_orders_ledger_identity_and_live_generation_findings() {
+        let backend = BackendKind::Postgres;
+        let compiled = [1, 2, 3].map(|version| MigrationFingerprint {
+            version,
+            description: "compiled".into(),
+            checksum_sha384: "abc".into(),
+        });
+        let row = |success| AppliedMigration {
+            description: "different".into(),
+            success,
+            checksum_sha384: "def".into(),
+        };
+        let applied = BTreeMap::from([
+            (8, row(true)),
+            (3, row(true)),
+            (2, row(false)),
+            (7, row(false)),
+        ]);
+        let different = ReleaseIdentity::parse(
+            "other-version".into(),
+            "E9999".into(),
+            format!("sha256:{}", "f".repeat(64)),
+            "other-gateway".into(),
+        )
+        .unwrap();
+        let expected = ReleaseIdentity::current(backend, &compiled);
+        let live_issue = CompatibilityIssue::new("write_lease_missing", "live lease detail");
+        let report = CompatibilityReport::from_observations(
+            backend,
+            &compiled,
+            applied,
+            Some(deployment(different.clone())),
+            vec![live_issue.clone()],
+        );
+        assert_eq!(
+            report.issues,
+            [
+                CompatibilityIssue::new("migration_missing", "migration 1 is not applied"),
+                CompatibilityIssue::new(
+                    "migration_failed",
+                    "migration 2 is recorded as unsuccessful"
+                ),
+                CompatibilityIssue::new(
+                    "migration_description_mismatch",
+                    "migration 3 description differs"
+                ),
+                CompatibilityIssue::new(
+                    "migration_checksum_mismatch",
+                    "migration 3 checksum differs"
+                ),
+                CompatibilityIssue::new(
+                    "migration_unknown",
+                    "database contains unknown migration 7"
+                ),
+                CompatibilityIssue::new(
+                    "migration_unknown",
+                    "database contains unknown migration 8"
+                ),
+                CompatibilityIssue::new(
+                    "application_version_mismatch",
+                    format!(
+                        "application version: expected {}, observed {}",
+                        expected.application_version, different.application_version
+                    )
+                ),
+                CompatibilityIssue::new(
+                    "data_epoch_mismatch",
+                    format!(
+                        "data epoch: expected {}, observed {}",
+                        expected.data_epoch, different.data_epoch
+                    )
+                ),
+                CompatibilityIssue::new(
+                    "backend_state_digest_mismatch",
+                    format!(
+                        "backend state digest: expected {}, observed {}",
+                        expected.backend_state_digest, different.backend_state_digest
+                    )
+                ),
+                CompatibilityIssue::new(
+                    "gateway_contract_revision_mismatch",
+                    format!(
+                        "gateway contract revision: expected {}, observed {}",
+                        expected.gateway_contract_revision, different.gateway_contract_revision
+                    )
+                ),
+                live_issue,
+            ]
+        );
+    }
+
+    #[test]
+    fn report_distinguishes_unadopted_from_matching_deployment() {
+        let backend = BackendKind::Sqlite;
+        let migration = MigrationFingerprint {
+            version: 1,
+            description: "initial".into(),
+            checksum_sha384: "abc".into(),
+        };
+        let compiled = [migration.clone()];
+        let applied = BTreeMap::from([(
+            1,
+            AppliedMigration {
+                description: migration.description,
+                success: true,
+                checksum_sha384: migration.checksum_sha384,
+            },
+        )]);
+        let expected = ReleaseIdentity::current(backend, &compiled);
+        let state = deployment(expected.clone());
+        let report = CompatibilityReport::from_observations(
+            backend,
+            &compiled,
+            applied.clone(),
+            Some(state.clone()),
+            vec![],
+        );
+        assert_eq!(report.require_compatible(), Ok(&state));
+        assert_eq!(report.expected, expected);
+        assert_eq!(report.backend, backend);
+
+        let unadopted =
+            CompatibilityReport::from_observations(backend, &compiled, applied, None, vec![]);
+        assert_eq!(
+            unadopted.issues,
+            [CompatibilityIssue::new(
+                "deployment_state_missing",
+                "database has not been adopted by the upgrade control plane"
+            )]
+        );
+        assert!(unadopted.observed.is_none());
     }
 
     #[test]

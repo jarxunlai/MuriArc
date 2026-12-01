@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Duration, Utc};
 use muriarc_core::{
-    BackendKind, CompatibilityIssue, CompatibilityReport, DeploymentState, MigrationFingerprint,
-    PersistentRecoveryInventory, ReleaseIdentity, StoreError, StoreResult, bytes_hex,
+    AppliedMigration, BackendKind, CompatibilityIssue, CompatibilityReport, DeploymentState,
+    MigrationFingerprint, PersistentRecoveryInventory, ReleaseIdentity, StoreError, StoreResult,
+    bytes_hex,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -23,7 +24,6 @@ pub(crate) fn compiled_migrations() -> Vec<MigrationFingerprint> {
 
 pub(crate) async fn compatibility_report(pool: &PgPool) -> StoreResult<CompatibilityReport> {
     let expected_migrations = compiled_migrations();
-    let expected = ReleaseIdentity::current(BackendKind::Postgres, &expected_migrations);
     let rows = sqlx::query(
         "SELECT version, description, success, checksum FROM _sqlx_migrations ORDER BY version",
     )
@@ -37,63 +37,28 @@ pub(crate) async fn compatibility_report(pool: &PgPool) -> StoreResult<Compatibi
         let description: String = row.try_get("description").map_err(database)?;
         let success: bool = row.try_get("success").map_err(database)?;
         let checksum: Vec<u8> = row.try_get("checksum").map_err(database)?;
-        applied.insert(version, (description, success, bytes_hex(&checksum)));
-    }
-
-    let mut issues = Vec::new();
-    for migration in &expected_migrations {
-        match applied.remove(&migration.version) {
-            None => issues.push(CompatibilityIssue::new(
-                "migration_missing",
-                format!("migration {} is not applied", migration.version),
-            )),
-            Some((_, false, _)) => issues.push(CompatibilityIssue::new(
-                "migration_failed",
-                format!(
-                    "migration {} is recorded as unsuccessful",
-                    migration.version
-                ),
-            )),
-            Some((description, true, checksum)) => {
-                if description != migration.description {
-                    issues.push(CompatibilityIssue::new(
-                        "migration_description_mismatch",
-                        format!("migration {} description differs", migration.version),
-                    ));
-                }
-                if checksum != migration.checksum_sha384 {
-                    issues.push(CompatibilityIssue::new(
-                        "migration_checksum_mismatch",
-                        format!("migration {} checksum differs", migration.version),
-                    ));
-                }
-            }
-        }
-    }
-    for version in applied.keys() {
-        issues.push(CompatibilityIssue::new(
-            "migration_unknown",
-            format!("database contains unknown migration {version}"),
-        ));
+        applied.insert(
+            version,
+            AppliedMigration {
+                description,
+                success,
+                checksum_sha384: bytes_hex(&checksum),
+            },
+        );
     }
 
     let observed = load_deployment_state(pool).await?;
-    match &observed {
-        None => issues.push(CompatibilityIssue::new(
-            "deployment_state_missing",
-            "database has not been adopted by the upgrade control plane",
-        )),
-        Some(state) => {
-            compare_identity(&expected, state, &mut issues);
-            validate_active_generation_and_lease(pool, state, &mut issues).await?;
-        }
+    let mut generation_and_lease_issues = Vec::new();
+    if let Some(state) = &observed {
+        validate_active_generation_and_lease(pool, state, &mut generation_and_lease_issues).await?;
     }
-    Ok(CompatibilityReport {
-        backend: BackendKind::Postgres,
-        expected,
+    Ok(CompatibilityReport::from_observations(
+        BackendKind::Postgres,
+        &expected_migrations,
+        applied,
         observed,
-        issues,
-    })
+        generation_and_lease_issues,
+    ))
 }
 
 pub(crate) async fn ensure_adopted_after_control_plane_migration(pool: &PgPool) -> StoreResult<()> {
@@ -388,46 +353,6 @@ async fn load_deployment_state(pool: &PgPool) -> StoreResult<Option<DeploymentSt
         })
     })
     .transpose()
-}
-
-fn compare_identity(
-    expected: &ReleaseIdentity,
-    state: &DeploymentState,
-    issues: &mut Vec<CompatibilityIssue>,
-) {
-    for (code, name, wanted, observed) in [
-        (
-            "application_version_mismatch",
-            "application version",
-            expected.application_version.as_str(),
-            state.identity.application_version.as_str(),
-        ),
-        (
-            "data_epoch_mismatch",
-            "data epoch",
-            expected.data_epoch.as_str(),
-            state.identity.data_epoch.as_str(),
-        ),
-        (
-            "backend_state_digest_mismatch",
-            "backend state digest",
-            expected.backend_state_digest.as_str(),
-            state.identity.backend_state_digest.as_str(),
-        ),
-        (
-            "gateway_contract_revision_mismatch",
-            "gateway contract revision",
-            expected.gateway_contract_revision.as_str(),
-            state.identity.gateway_contract_revision.as_str(),
-        ),
-    ] {
-        if wanted != observed {
-            issues.push(CompatibilityIssue::new(
-                code,
-                format!("{name}: expected {wanted}, observed {observed}"),
-            ));
-        }
-    }
 }
 
 async fn validate_active_generation_and_lease(

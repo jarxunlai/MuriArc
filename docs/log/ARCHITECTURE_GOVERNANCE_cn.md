@@ -93,3 +93,18 @@ Rust **真实依赖图**运行 `python3 scripts/check_architecture.py --graph` �
 ### 下一次复扫的判据
 
 以最近两端共改的业务概念作入口，检索调用者与事务，再比较投影、SQL 及拒绝顺序。本轮另用跨文件连续代码片段对照辅助找候选：同名函数之外，找到了单动物入组、Desktop 时间线及 AI 工具输出中的复制。**相似块并非违规**：两库并行实现相同 Store 接口必然有相似签名、SQL 参数绑定与委托，删它们会把后端差异泄漏给上层。信任边界或锁/存储语义尚未证明等价时，默认保留。正式交付、跨版数据迁移和改变审批含义的工作不进入本轮安全重构。
+
+### 本次收口与验证记录（2026-12-01）
+
+在本地 main 的 `96091ba` 上创建隔离工作树，未把远端分支或已有构建当作代测。最后两个产品切片分别是 `ccc645b`（同一 AI 导入预览、24 小时有效期、导入草稿、导出字段白名单与错误映射；授权和 IO 留在各运行时）及 `8252dd3`（两个 Desktop 动物入口只保留一个时间线 DTO 与 projector，保留各自排序、范围和限量）。`784a447` 仅更新前端开发依赖的解析与既有 override；不引入新运行时依赖。
+
+|门禁|实际结果|不代表什么|
+|---|---|---|
+|Rust 全工作区|Rust 1.88；格式检查、locked 工作区全 features / all targets Clippy（warnings 当错误）通过；Linux 工具镜像内 test harness 汇总 **663 passed / 0 failed / 0 ignored**。core + ai 的无默认 feature 库独立编译正常，最小 AI 普通依赖树不含 data|测试均用本工作树源码。未提供真实迁移库；可选真实数据用例的提前返回不算迁移验收|
+|两个 Store 与恢复|启用强制 PG 门禁；一次性 PostgreSQL 17、SQLite、PG17 客户端与临时 age 身份实际参与测试，包括双库 contract、加密联合恢复和幂等检查。复用同一个测试库曾暴露 3 个 fixture 污染问题；修正后 Server 库测试同库连续两轮各 **157/157**（当时的用例数，另有后加的日志契约）|未碰既有人工服务、真实附件或账号。运行后核对数据库名并停止本轮临时容器。开发测试不是新品 RC|
+|Windows 原生 Desktop|最终 Rust 提交 `8252dd3`，VS 2022 x64 + Rust 1.88，自同一 UNC 工作树实际运行 Desktop 全 features 库测试：**94/94**|没有启动/人工验收 WebView2 窗口；没有生成、签名或发布安装器|
+|UI / 浏览器|最终 lock 重新安装实查版本；Vitest **32 套 / 269 项**通过；remote/local 类型检查及构建通过；Playwright demo **41 passed / 10 skipped**，跳过均为预设视口适用性，而非缺浏览器。真实 Axum + PG 的 Remote UI **1/1**，覆盖登录→建笼→登记动物→刷新→详情与审计|真实浏览器 smoke 不含真实 Provider 调用；Docker 额外实际构建的是 ui-build target，而非声称全交付镜像验收|
+|脚本 / 文档 / 发布定义|Python 脚本测试 **78/78**，双语链接、品牌、交付与 tester 模板、updater 均通过；64 个锁定迁移校验通过，无 SQL 变动。Rust 架构检查：19 个成员，55 条非 dev 的工作区直接边|fixture catalog 当前是 0 项，nightly plan 产生 0 组合，不能记作真实升级矩阵通过；GitHub Actions 没有在远端触发|
+|前端依赖审计|本机镜像仓库没有 audit endpoint，改用 npm 官方 registry 做只读审计。CI 的 high 门槛通过；生产依赖未报告已知公告。已用实际安装树确认 cross-spawn 7.1.2、brace-expansion 5.0.12，不以只改 lockfile 冒充验证|仍有 **2 个 moderate 开发依赖公告**：minimatch 9 与 glob 10。修复线跨主版本；需升级上游测试/类型工具并检查匹配语义，不强压不兼容 override|
+
+**停点**：本次跨层复扫中，有明确调用方、可证明同义且可合成验证的优先切片均已迁移。没有为消除统计上的重复而重写 Store、统一两类会话或引入新数据库层。尚未定案的是日志并发批准对象和改变 HTTP 会话/重放契约；制品发布与数据迁移另有所有者门禁。共享 Cargo target 串行使用；需要并行的 Linux 工具镜像、服务 smoke 与 Windows 原生测试使用独立的仓库外构建缓存，未将它们计入产品状态。

@@ -21,6 +21,7 @@ use super::{
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const MAX_ERROR_ENVELOPE_BYTES: usize = 8 * 1024;
 
 #[derive(Clone)]
 struct HttpProviderCore {
@@ -94,29 +95,16 @@ impl HttpProviderCore {
             }
         }
 
-        let mut response = builder.send().await.map_err(map_transport_error)?;
+        let response = builder.send().await.map_err(map_transport_error)?;
         if !response.status().is_success() {
-            return Err(status_error(&response));
+            return Err(status_error(
+                response,
+                self.config.protocol,
+                self.config.max_response_bytes,
+            )
+            .await);
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > self.config.max_response_bytes as u64)
-        {
-            return Err(ProviderError::ResponseTooLarge {
-                limit: self.config.max_response_bytes,
-            });
-        }
-
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(map_transport_error)? {
-            let next_length = bytes.len().saturating_add(chunk.len());
-            if next_length > self.config.max_response_bytes {
-                return Err(ProviderError::ResponseTooLarge {
-                    limit: self.config.max_response_bytes,
-                });
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_bounded(response, self.config.max_response_bytes).await?;
 
         match self.config.protocol {
             AiProviderProtocol::OpenaiChatCompletions => {
@@ -144,15 +132,67 @@ fn map_transport_error(error: reqwest::Error) -> ProviderError {
     ProviderError::Transport { kind }
 }
 
-fn status_error(response: &reqwest::Response) -> ProviderError {
+async fn read_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, ProviderError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(ProviderError::ResponseTooLarge { limit });
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(map_transport_error)? {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(ProviderError::ResponseTooLarge { limit });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+async fn status_error(
+    response: reqwest::Response,
+    protocol: AiProviderProtocol,
+    limit: usize,
+) -> ProviderError {
+    let status = response.status().as_u16();
     let request_id = ["x-request-id", "request-id"]
         .into_iter()
         .find_map(|name| response.headers().get(name))
         .and_then(|value| value.to_str().ok())
         .and_then(sanitize_request_id);
-    ProviderError::HttpStatus {
-        status: response.status().as_u16(),
-        request_id,
+    // Do not guess from 413 alone: an overlarge upload is not a context-window
+    // diagnostic. Retain the original HTTP classification on any parsing or I/O error.
+    if matches!(status, 400 | 413)
+        && let Ok(body) = read_bounded(response, limit.min(MAX_ERROR_ENVELOPE_BYTES)).await
+        && is_context_rejection(protocol, &body)
+    {
+        return ProviderError::ContextWindowExceeded;
+    }
+    ProviderError::HttpStatus { status, request_id }
+}
+
+fn is_context_rejection(protocol: AiProviderProtocol, body: &[u8]) -> bool {
+    let Ok(envelope) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let error = &envelope["error"];
+    match protocol {
+        AiProviderProtocol::OpenaiChatCompletions | AiProviderProtocol::OpenaiResponses => {
+            error["code"].as_str() == Some("context_length_exceeded")
+        }
+        AiProviderProtocol::AnthropicMessages => {
+            envelope["type"].as_str() == Some("error")
+                && error["type"].as_str() == Some("invalid_request_error")
+                && error["message"].as_str().is_some_and(|message| {
+                    // Match the diagnostic prefix, not incidental words in echoed text.
+                    let title = message.split(':').next().unwrap_or_default().trim();
+                    title.eq_ignore_ascii_case("prompt is too long")
+                        || title.eq_ignore_ascii_case("prompt too long")
+                })
+        }
     }
 }
 

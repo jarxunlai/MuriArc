@@ -2069,6 +2069,7 @@ mod tests {
                 ProviderError::OutputBudgetExhausted,
                 "output_budget_exhausted",
             ),
+            (ProviderError::ContextWindowExceeded, "context_exceeded"),
             (
                 ProviderError::RequestTooLarge { limit: 1024 },
                 "context_exceeded",

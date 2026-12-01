@@ -3,7 +3,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use muriarc_ai::{
     AiProvider, AssistantRuntimeConfig, BuiltinProvider, CompletionRequest, ProviderConfig,
-    ProviderCredentials, ProviderError, TransportFailure,
+    ProviderCredentials,
 };
 use muriarc_core::{
     AiModelProfile, AiModelProfileBinding, AiModelProfileFilter, AiModelProfileStore,
@@ -498,7 +498,7 @@ impl DesktopState {
             Err(error) => Ok(AiModelValidationResult {
                 ok: false,
                 latency_ms: started.elapsed().as_millis(),
-                error_code: Some(provider_error_code(&error)),
+                error_code: Some(error.code()),
             }),
         }
     }
@@ -740,33 +740,6 @@ fn normalize_base_url(value: &str) -> String {
 
 fn validation(message: &str) -> DesktopError {
     StoreError::Validation(message.to_owned()).into()
-}
-
-fn provider_error_code(error: &ProviderError) -> &'static str {
-    match error {
-        ProviderError::InvalidConfig(_) | ProviderError::InvalidRequest(_) => "invalid_provider",
-        ProviderError::RequestTooLarge { .. } => "context_exceeded",
-        ProviderError::ResponseTooLarge { .. } => "response_too_large",
-        ProviderError::Transport {
-            kind: TransportFailure::Timeout,
-        } => "request_timeout",
-        ProviderError::Transport {
-            kind: TransportFailure::Connection,
-        } => "provider_unreachable",
-        ProviderError::Transport {
-            kind: TransportFailure::Request,
-        } => "provider_transport_error",
-        ProviderError::HttpStatus {
-            status: 401 | 403, ..
-        } => "api_key_rejected",
-        ProviderError::HttpStatus { status: 404, .. } => "model_not_found",
-        ProviderError::HttpStatus { .. } => "provider_http_error",
-        ProviderError::MalformedResponse | ProviderError::EmptyResponse => {
-            "response_format_incompatible"
-        }
-        ProviderError::OutputBudgetExhausted => "output_budget_exhausted",
-        ProviderError::MockExhausted | ProviderError::MockUnavailable => "provider_unavailable",
-    }
 }
 
 #[cfg(test)]
@@ -1024,37 +997,6 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "validation");
-    }
-
-    #[test]
-    fn validation_provider_errors_match_the_server_contract() {
-        for status in [401, 403] {
-            assert_eq!(
-                provider_error_code(&ProviderError::HttpStatus {
-                    status,
-                    request_id: None,
-                }),
-                "api_key_rejected"
-            );
-        }
-        assert_eq!(
-            provider_error_code(&ProviderError::HttpStatus {
-                status: 404,
-                request_id: None,
-            }),
-            "model_not_found"
-        );
-        assert_eq!(
-            provider_error_code(&ProviderError::HttpStatus {
-                status: 500,
-                request_id: None,
-            }),
-            "provider_http_error"
-        );
-        assert_eq!(
-            provider_error_code(&ProviderError::RequestTooLarge { limit: 1024 }),
-            "context_exceeded"
-        );
     }
 
     fn spawn_chat_server() -> (String, thread::JoinHandle<()>) {

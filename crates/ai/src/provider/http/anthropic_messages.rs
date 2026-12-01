@@ -161,6 +161,9 @@ pub(super) fn serialize_request(
 pub(super) fn parse_response(bytes: &[u8]) -> Result<CompletionResponse, ProviderError> {
     let wire: WireResponse =
         serde_json::from_slice(bytes).map_err(|_| ProviderError::MalformedResponse)?;
+    if wire.stop_reason.as_deref() == Some("max_tokens") {
+        return Err(ProviderError::OutputBudgetExhausted);
+    }
     let mut content = String::new();
     let mut tool_calls = Vec::new();
     for item in wire.content {
@@ -181,11 +184,7 @@ pub(super) fn parse_response(bytes: &[u8]) -> Result<CompletionResponse, Provide
     }
     let content = (!content.trim().is_empty()).then_some(content);
     if content.is_none() && tool_calls.is_empty() {
-        return if wire.stop_reason.as_deref() == Some("max_tokens") {
-            Err(ProviderError::OutputBudgetExhausted)
-        } else {
-            Err(ProviderError::EmptyResponse)
-        };
+        return Err(ProviderError::EmptyResponse);
     }
     let usage = wire.usage.map(|usage| {
         let input_tokens = usage

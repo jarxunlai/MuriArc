@@ -975,3 +975,207 @@ async fn raw_sql_tool_shapes_are_rejected_before_provider_call() {
         ))
     ));
 }
+
+async fn complete_http_fixture(
+    protocol: AiProviderProtocol,
+    status: &str,
+    body: serde_json::Value,
+) -> Result<CompletionResponse, ProviderError> {
+    let (base_url, captured, server) = spawn_http_server(status, body.to_string(), Duration::ZERO);
+    let provider = LocalHttpProvider::new(
+        ProviderConfig::local_http("test", "model", base_url).with_protocol(protocol),
+    )
+    .unwrap();
+    let result = provider
+        .complete(
+            CompletionRequest::new(vec![ChatMessage::user("ping")]),
+            ProviderCredentials::none(),
+        )
+        .await;
+    captured.recv_timeout(Duration::from_secs(2)).unwrap();
+    server.join().unwrap();
+    result
+}
+
+#[tokio::test]
+async fn explicit_output_limit_rejects_partial_content_and_calls_for_all_protocols() {
+    use AiProviderProtocol::*;
+    use serde_json::json;
+    for (protocol, body) in [
+        (
+            OpenaiChatCompletions,
+            json!({"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}),
+        ),
+        (
+            OpenaiResponses,
+            json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}),
+        ),
+        (
+            AnthropicMessages,
+            json!({"stop_reason":"max_tokens","content":[{"type":"text","text":"partial"}]}),
+        ),
+        (
+            OpenaiChatCompletions,
+            json!({"choices":[{"finish_reason":"length","message":{"content":"partial","tool_calls":[{"id":"c","function":{"name":"example","arguments":"{"}}]}}]}),
+        ),
+        (
+            OpenaiResponses,
+            json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]},{"type":"function_call","call_id":"c","name":"example","arguments":"{"}]}),
+        ),
+        (
+            AnthropicMessages,
+            json!({"stop_reason":"max_tokens","content":[{"type":"text","text":"partial"},{"type":"tool_use","id":"c","name":"example","input":{}}]}),
+        ),
+    ] {
+        assert_eq!(
+            complete_http_fixture(protocol, "200 OK", body).await,
+            Err(ProviderError::OutputBudgetExhausted)
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_explicit_protocol_specific_input_limits_are_classified_as_context_rejections() {
+    use AiProviderProtocol::*;
+    use serde_json::json;
+    let openai = json!({"error":{"code":"context_length_exceeded","message":"private diagnostic"}});
+    let anthropic = json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 220000 tokens > 200000 maximum"}});
+    for (protocol, status, body) in [
+        (OpenaiChatCompletions, "400 Bad Request", openai.clone()),
+        (OpenaiResponses, "400 Bad Request", openai.clone()),
+        (AnthropicMessages, "400 Bad Request", anthropic.clone()),
+        (
+            AnthropicMessages,
+            "413 Content Too Large",
+            anthropic.clone(),
+        ),
+    ] {
+        let error = complete_http_fixture(protocol, status, body)
+            .await
+            .unwrap_err();
+        assert_eq!(error, ProviderError::ContextWindowExceeded);
+        assert_eq!(error.code(), "context_exceeded");
+    }
+    for (protocol, status, body, expected) in [
+        (
+            OpenaiResponses,
+            "400 Bad Request",
+            json!({"error":{"code":"invalid_request","message":"context_length_exceeded"}}),
+            400,
+        ),
+        (
+            OpenaiChatCompletions,
+            "413 Content Too Large",
+            json!({"error":{"message":"file too large"}}),
+            413,
+        ),
+        (AnthropicMessages, "400 Bad Request", openai.clone(), 400),
+        (
+            AnthropicMessages,
+            "400 Bad Request",
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"max_tokens is too large"}}),
+            400,
+        ),
+        (
+            AnthropicMessages,
+            "400 Bad Request",
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"echoed sample: prompt is too long"}}),
+            400,
+        ),
+        (
+            AnthropicMessages,
+            "400 Bad Request",
+            json!({"type":"error","error":{"type":"other_error","message":"prompt is too long"}}),
+            400,
+        ),
+        (
+            OpenaiChatCompletions,
+            "429 Too Many Requests",
+            openai.clone(),
+            429,
+        ),
+        (OpenaiResponses, "503 Unavailable", openai, 503),
+        (
+            OpenaiResponses,
+            "400 Bad Request",
+            json!({"error":{"code":"context_length_exceeded","message":"private".repeat(2048)}}),
+            400,
+        ),
+    ] {
+        let error = complete_http_fixture(protocol, status, body)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ProviderError::HttpStatus {
+                status: expected,
+                request_id: Some("safe-request-id".to_owned())
+            }
+        );
+        assert!(!format!("{error:?}").contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn chat_usage_falls_back_to_the_saturating_sum_only_when_total_is_absent() {
+    use serde_json::json;
+    for (input, output, reported, expected) in [
+        (10, 7, None, 17),
+        (u64::MAX, 1, None, u64::MAX),
+        (10, 7, Some(0), 0),
+        (10, 7, Some(23), 23),
+    ] {
+        let mut usage = json!({"prompt_tokens":input,"completion_tokens":output});
+        if let Some(reported) = reported {
+            usage["total_tokens"] = json!(reported);
+        }
+        let response = complete_http_fixture(
+            AiProviderProtocol::OpenaiChatCompletions,
+            "200 OK",
+            json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}],"usage":usage}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.content.as_deref(), Some("ok"));
+        assert_eq!(response.usage.unwrap().total_tokens, expected);
+    }
+}
+
+#[tokio::test]
+async fn explicit_protocol_refusals_remain_displayable_but_are_not_normal_completions() {
+    use AiProviderProtocol::{OpenaiChatCompletions, OpenaiResponses};
+    use serde_json::json;
+    for (protocol, body, text) in [
+        (
+            OpenaiChatCompletions,
+            json!({"choices":[{"finish_reason":"stop","message":{"content":"","refusal":"Cannot summarize this."}}]}),
+            "Cannot summarize this.",
+        ),
+        (
+            OpenaiResponses,
+            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Sorry. "},{"type":"refusal","refusal":"Cannot summarize this."}]}]}),
+            "Sorry. Cannot summarize this.",
+        ),
+    ] {
+        let response = complete_http_fixture(protocol, "200 OK", body)
+            .await
+            .unwrap();
+        assert_eq!(response.content.as_deref(), Some(text));
+        assert_eq!(response.finish_reason.as_deref(), Some("refusal"));
+    }
+    for (protocol, body) in [
+        (
+            OpenaiChatCompletions,
+            json!({"choices":[{"finish_reason":"length","message":{"refusal":"partial"}}]}),
+        ),
+        (
+            OpenaiResponses,
+            json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"refusal","refusal":"partial"}]}]}),
+        ),
+    ] {
+        assert_eq!(
+            complete_http_fixture(protocol, "200 OK", body).await,
+            Err(ProviderError::OutputBudgetExhausted)
+        );
+    }
+}

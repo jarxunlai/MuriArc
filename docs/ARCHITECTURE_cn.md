@@ -100,3 +100,5 @@ Desktop 使用本地操作者资料而非 Server 凭据表。无密码进入只�
 ## 架构决策
 
 中文内部 ADR 记录详细取舍：[ADR-0001](adr/0001-application-layer_cn.md)、[ADR-0002](adr/0002-workspace-tenancy_cn.md)、[ADR-0003](adr/0003-transaction-boundaries_cn.md)、[ADR-0004](adr/0004-genetics-v2-compatibility_cn.md)、[ADR-0005](adr/0005-breeding-atomicity_cn.md)、[ADR-0006](adr/0006-observation-version-policy_cn.md)、[ADR-0007](adr/0007-enrollment-genotype-snapshot_cn.md)和 [ADR-0008](adr/0008-runtime-identity-and-account-security_cn.md)。
+
+关于双端共享规则归属、未选方案和当前治理项，见 [ADR-0009](adr/0009-shared-contract-ownership_cn.md) 与[治理工作簿](log/ARCHITECTURE_GOVERNANCE_cn.md)。

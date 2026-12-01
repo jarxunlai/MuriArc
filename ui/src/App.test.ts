@@ -74,6 +74,10 @@ describe('project-scoped navigation shell', () => {
 
       const wrapper = mount(App, { global: { plugins: [naive, router] } })
 
+      expect(wrapper.find('[data-testid="project-switcher"]').exists()).toBe(false)
+      expect(wrapper.get('[data-testid="project-scope"]').text()).toBe('Project one')
+      availableProjects.value = [...availableProjects.value, { id: 'project-2', name: 'Project two' }]
+      await wrapper.vm.$nextTick()
       expect(wrapper.find('[data-testid="project-switcher"]').exists()).toBe(true)
       expect(wrapper.text()).toContain('动物档案')
       expect(wrapper.text()).toContain('实验管理')
@@ -85,14 +89,14 @@ describe('project-scoped navigation shell', () => {
   it('marks the mobile “更多” entry active on secondary pages it links to', async () => {
     const router = createRouter({
       history: createMemoryHistory(),
-      routes: ['/cages', '/animals', '/experiments', '/ai', '/settings', '/breeding']
+      routes: ['/cages', '/animals', '/experiments', '/ai', '/settings', '/data']
         .map((path) => ({ path, component: { template: '<div />' } })),
     })
-    await router.push('/breeding')
+    await router.push('/data')
     await router.isReady()
 
     const wrapper = mount(App, { global: { plugins: [naive, router] } })
-    const active = () => wrapper.findAll('.bottom-nav a.active').map((link) => link.text())
+    const active = () => wrapper.findAll('.bottom-nav .active').map((link) => link.text())
     expect(active()).toEqual(['更多'])
 
     await router.push('/animals')

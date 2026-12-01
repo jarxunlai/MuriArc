@@ -12,15 +12,14 @@ use muriarc_application::{
     restore_gene_locus as restore_gene_locus_use_case,
 };
 use muriarc_core::{
-    Allele, Animal, AnimalEvent, AnimalEventKind, AnimalProjectRef, AnimalStatus, Attachment,
-    AuditAction, GeneLocus, GeneticsReferenceCounts, Genotype, Measurement, MeasurementValue,
-    MuriArcStore, ParentType, ParticipationStatus, ProvenanceSource, RecordStatus, Sample, Sex,
-    WriteSource,
+    Allele, Animal, AnimalProjectRef, AnimalStatus, Attachment, AuditAction, GeneLocus,
+    GeneticsReferenceCounts, Genotype, Measurement, MeasurementValue, MuriArcStore, ParentType,
+    ParticipationStatus, ProvenanceSource, RecordStatus, Sample, Sex, WriteSource,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::application::{DesktopError, DesktopState};
+use crate::application::{DesktopError, DesktopState, TimelineEventView};
 use crate::research_extensions::GeneticsArchiveInput;
 
 const DETAIL_LIMIT: usize = 500;
@@ -37,18 +36,6 @@ pub(crate) struct AnimalDetailView {
     audit_visible: bool,
     audits: Vec<AuditSummaryView>,
     provenance: Vec<ProvenanceSummaryView>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct TimelineEventView {
-    id: String,
-    at: String,
-    #[serde(rename = "type")]
-    event_type: String,
-    title: String,
-    detail: String,
-    operator: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -361,7 +348,7 @@ impl DesktopState {
         let timeline = detail
             .events
             .into_iter()
-            .map(|event| timeline_event(event, &cages, self.user_id(), &operator))
+            .map(|event| TimelineEventView::from_event(event, &cages, self.user_id(), &operator))
             .collect();
         let experiments = detail
             .experiments
@@ -867,90 +854,6 @@ fn sample_view(value: Sample) -> SampleView {
     }
 }
 
-fn timeline_event(
-    event: AnimalEvent,
-    cages: &BTreeMap<Uuid, String>,
-    local_user_id: Uuid,
-    operator_name: &str,
-) -> TimelineEventView {
-    let (event_type, title, detail) = match &event.kind {
-        AnimalEventKind::Registered => ("note", "登记动物".to_owned(), "创建动物档案".to_owned()),
-        AnimalEventKind::Born { birth_date } => (
-            "birth",
-            "出生登记".to_owned(),
-            format!("出生日期 {birth_date}"),
-        ),
-        AnimalEventKind::Transferred {
-            from_cage_id,
-            to_cage_id,
-        } => {
-            let from = from_cage_id
-                .and_then(|id| cages.get(&id))
-                .map(String::as_str)
-                .unwrap_or("未分配");
-            let to = to_cage_id
-                .and_then(|id| cages.get(&id))
-                .map(String::as_str)
-                .unwrap_or("未分配");
-            ("transfer", "转笼".to_owned(), format!("{from} → {to}"))
-        }
-        AnimalEventKind::StatusChanged { from, to } => {
-            ("note", "状态变更".to_owned(), format!("{from:?} → {to:?}"))
-        }
-        AnimalEventKind::Genotyped { .. } => (
-            "genotype",
-            "基因型记录".to_owned(),
-            "已更新基因型".to_owned(),
-        ),
-        AnimalEventKind::GenotypingRecorded { state, .. } => (
-            "genotype",
-            "基因检测记录".to_owned(),
-            format!("检测状态：{state:?}"),
-        ),
-        AnimalEventKind::ExperimentEnrolled { .. } | AnimalEventKind::ProcedurePerformed { .. } => {
-            (
-                "experiment",
-                "实验记录".to_owned(),
-                "已关联实验过程".to_owned(),
-            )
-        }
-        AnimalEventKind::ExperimentParticipationEnded { status, .. } => (
-            "experiment",
-            "实验参与结束".to_owned(),
-            match status {
-                ParticipationStatus::Completed => "已完成实验参与",
-                ParticipationStatus::Withdrawn => "已退出实验",
-                ParticipationStatus::Enrolled => "实验参与状态已更新",
-            }
-            .to_owned(),
-        ),
-        AnimalEventKind::MeasurementRecorded { .. } => (
-            "measurement",
-            "记录测量".to_owned(),
-            "已关联测量数据".to_owned(),
-        ),
-        AnimalEventKind::SampleCollected { .. } => (
-            "sampling",
-            "采集样本".to_owned(),
-            "已关联采样记录".to_owned(),
-        ),
-        AnimalEventKind::Note { body } => ("note", "备注".to_owned(), body.clone()),
-    };
-    TimelineEventView {
-        id: event.id.to_string(),
-        at: event.occurred_at.to_rfc3339(),
-        event_type: event_type.to_owned(),
-        title,
-        detail: event.notes.unwrap_or(detail),
-        operator: if event.recorded_by == Some(local_user_id) {
-            operator_name
-        } else {
-            "MuriArc"
-        }
-        .to_owned(),
-    }
-}
-
 fn participation_status(status: ParticipationStatus) -> String {
     match status {
         ParticipationStatus::Enrolled => "enrolled",
@@ -1039,8 +942,8 @@ mod tests {
         CreateTemplateInput, EnrollAnimalInput,
     };
     use muriarc_core::{
-        AuditFilter, EntityType, FieldValueType, LOCAL_LAB_ID, LOCAL_USER_ID, ProvenanceFilter,
-        SampleFilter,
+        AnimalEventKind, AuditFilter, EntityType, FieldValueType, LOCAL_LAB_ID, LOCAL_USER_ID,
+        ProvenanceFilter, SampleFilter,
     };
     use serde::Serialize;
     use tempfile::{TempDir, tempdir};
@@ -1223,11 +1126,20 @@ mod tests {
             .await
             .unwrap();
         assert!(detail.samples.iter().any(|row| row.id == sample.id));
+        let detail_events = serde_json::to_value(&detail.timeline).unwrap();
+        let sample_event = detail_events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["type"] == "sampling")
+            .unwrap();
+        let animal = state.get_animal(animal_id).await.unwrap().unwrap();
+        let animal = serde_json::to_value(animal).unwrap();
         assert!(
-            detail
-                .timeline
-                .iter()
-                .any(|event| event.event_type == "sampling")
+            animal["timeline"]
+                .as_array()
+                .unwrap()
+                .contains(sample_event)
         );
     }
 
@@ -1326,7 +1238,7 @@ mod tests {
             detail
                 .timeline
                 .iter()
-                .any(|event| event.event_type == "genotype")
+                .any(|event| serde_json::to_value(event).unwrap()["type"] == "genotype")
         );
 
         for (entity_type, entity_id, scoped_project) in [

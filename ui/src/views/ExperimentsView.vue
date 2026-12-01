@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { MAX_PORTABLE_AI_IMAGE_BYTES, isPrivateImageType, privateImageAccept } from '@/domain/aiFiles'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   CalendarClock,
@@ -131,7 +132,6 @@ interface DataEntryImage {
   uploaded?: PrivateImageRecord
   error?: string
 }
-const MAX_PORTABLE_AI_IMAGE_BYTES = 10 * 1024 * 1024
 const dataEntryMode = ref<'manual' | 'ai'>('manual')
 const dataEntryImages = ref<DataEntryImage[]>([])
 const dataEntryImageError = ref('')
@@ -537,9 +537,8 @@ function stageDataEntryImages(event: Event) {
   if (files.length > available) {
     dataEntryImageError.value = `当前数据单元最多使用 8 张图片，已保留前 ${available} 张`
   }
-  const allowed = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
   for (const file of files.slice(0, available)) {
-    if (!allowed.has(file.type.toLowerCase())) {
+    if (!isPrivateImageType(file.type)) {
       dataEntryImageError.value = `${file.name} 不是支持的 JPEG、PNG、WebP 或 GIF`
       continue
     }
@@ -1656,7 +1655,7 @@ onMounted(loadRoute)
             class="visually-hidden"
             type="file"
             multiple
-            accept="image/jpeg,image/png,image/webp,image/gif"
+            :accept="privateImageAccept"
             aria-label="选择当前数据单元的图片"
             @change="stageDataEntryImages"
           >

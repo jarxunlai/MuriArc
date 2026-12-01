@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isPrivateImageType, privateImageAccept } from '@/domain/aiFiles'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ImagePlus, Images, ScanSearch, ShieldCheck } from '@lucide/vue'
 import { NButton, NEmpty, NProgress, NSelect, NTag, useMessage } from 'naive-ui'
@@ -66,9 +67,8 @@ async function upload(event: Event) {
     errorMessage.value = '每批最多上传 8 张图片'
     return
   }
-  const allowed = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
   const invalid = files.find((file) =>
-    !allowed.has(file.type.toLowerCase()) || !file.size || file.size > 100 * 1024 * 1024)
+    !isPrivateImageType(file.type) || !file.size || file.size > 100 * 1024 * 1024)
   if (invalid) {
     errorMessage.value = `${invalid.name} 必须是小于 100 MiB 的 JPEG、PNG、WebP 或 GIF`
     return
@@ -133,7 +133,7 @@ onUnmounted(releaseLocalPreviews)
       class="visually-hidden"
       type="file"
       multiple
-      accept="image/jpeg,image/png,image/webp,image/gif"
+      :accept="privateImageAccept"
       aria-label="上传私人 AI 图片"
       @change="upload"
     >

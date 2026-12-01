@@ -14,6 +14,7 @@ import type {
   AiWriteDraft,
   ProjectSummary,
 } from '@/domain/models'
+import { MAX_PORTABLE_AI_IMAGE_BYTES, aiSourceValidationError, isAiSourceImage, isPrivateImageType } from '@/domain/aiFiles'
 import { aiImportApprovalBlockReason } from '@/domain/aiDrafts'
 import {
   gateway,
@@ -33,18 +34,6 @@ export interface AiStagedImage {
 }
 
 const MAX_CHAT_IMAGES = 8
-const MAX_CHAT_IMAGE_BYTES = 10 * 1024 * 1024
-const CHAT_IMAGE_MEDIA_TYPES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'image/gif',
-])
-const SOURCE_IMAGE_MEDIA_TYPES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/tiff',
-])
 const drawerOpen = ref(false)
 const contextTitle = ref('MuriArc')
 const contextRoute = ref('/cages')
@@ -93,12 +82,7 @@ let modelListRequest = 0
 let freshConversationRequested = false
 let assistantSessionVersion = 0
 
-const MAX_SOURCE_BYTES = 32 * 1024 * 1024
 const MAX_SOURCES_PER_TURN = 10
-const SUPPORTED_SOURCE_EXTENSIONS = new Set([
-  'xlsx', 'csv', 'tsv', 'txt', 'md', 'json', 'pdf',
-  'png', 'jpg', 'jpeg', 'tif', 'tiff',
-])
 let imageComposerConsumers = 0
 const retainedMessagePreviewUrls = new Map<string, string>()
 
@@ -207,16 +191,6 @@ function conversationTitleFromMessage(message: string): string {
   return Array.from(normalized).slice(0, 256).join('') || 'MuriArc AI conversation'
 }
 
-function sourceValidationError(file: File): string | undefined {
-  const extension = file.name.split('.').at(-1)?.toLocaleLowerCase() ?? ''
-  if (!SUPPORTED_SOURCE_EXTENSIONS.has(extension)) {
-    return '不支持此格式。可使用 XLSX、CSV、TSV、TXT、MD、JSON、PDF、PNG、JPEG 或 TIFF'
-  }
-  if (file.size <= 0) return '文件为空'
-  if (file.size > MAX_SOURCE_BYTES) return '单个文件不能超过 32 MiB'
-  return undefined
-}
-
 function sourceExpiresInFuture(expiresAt?: string, now = Date.now()): boolean {
   if (!expiresAt) return false
   const expires = Date.parse(expiresAt)
@@ -231,18 +205,6 @@ function isUsableComposerSource(source: AiComposerSource, now = Date.now()): boo
   return source.status === 'ready'
     && Boolean(source.sourceId)
     && sourceExpiresInFuture(source.expiresAt, now)
-}
-
-function isImageSource(source: AiComposerSource): boolean {
-  const mediaType = source.mediaType.split(';', 1)[0]?.trim().toLowerCase() ?? ''
-  if (SOURCE_IMAGE_MEDIA_TYPES.has(mediaType)) return true
-  if (mediaType && mediaType !== 'application/octet-stream') return false
-  const extension = source.fileName.split('.').at(-1)?.toLowerCase()
-  return extension === 'png'
-    || extension === 'jpg'
-    || extension === 'jpeg'
-    || extension === 'tif'
-    || extension === 'tiff'
 }
 
 function composerSource(source: AiSource): AiComposerSource {
@@ -469,7 +431,7 @@ export function useAiAssistant() {
   const hasVisualComposerInput = computed(() =>
     Boolean(stagedImages.value.length)
     || sources.value.some((source) =>
-      (source.status === 'staged' || isUsableComposerSource(source)) && isImageSource(source)))
+      (source.status === 'staged' || isUsableComposerSource(source)) && isAiSourceImage(source)))
   const visionRoute = computed<'none' | 'direct' | 'relay'>(() => {
     if (!hasVisualComposerInput.value) return 'none'
     return currentModelSupportsVision.value ? 'direct' : 'relay'
@@ -722,11 +684,11 @@ export function useAiAssistant() {
     }
     const additions: AiStagedImage[] = []
     for (const file of selected) {
-      if (!CHAT_IMAGE_MEDIA_TYPES.has(file.type.toLowerCase())) {
+      if (!isPrivateImageType(file.type)) {
         imageStageError.value = `${file.name} 不是三种协议共同支持的 JPEG、PNG、WebP 或 GIF`
         continue
       }
-      if (!file.size || file.size > MAX_CHAT_IMAGE_BYTES) {
+      if (!file.size || file.size > MAX_PORTABLE_AI_IMAGE_BYTES) {
         imageStageError.value = `${file.name} 必须不超过 10 MiB`
         continue
       }
@@ -1105,7 +1067,7 @@ export function useAiAssistant() {
     const overflow = files.slice(available)
     for (const file of accepted) {
       const clientId = crypto.randomUUID()
-      const error = sourceValidationError(file)
+      const error = aiSourceValidationError(file)
       const source: AiComposerSource = {
         clientId,
         fileName: file.name,
@@ -1300,7 +1262,7 @@ export function useAiAssistant() {
         || turnProjectId !== selectedProjectId.value) return
 
       const hasVisualTurnInput = Boolean(imageSnapshot.length)
-        || readySources.some(isImageSource)
+        || readySources.some(isAiSourceImage)
       const messageSources = readySources.map((source) => ({
         sourceId: source.sourceId,
         fileName: source.fileName,

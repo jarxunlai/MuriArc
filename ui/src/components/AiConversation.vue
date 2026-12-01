@@ -32,6 +32,7 @@ import {
   isBulkMeasurementDraft,
 } from '@/domain/aiDrafts'
 import { useAiAssistant } from '@/composables/useAiAssistant'
+import { aiSourceAccept, privateImageAccept } from '@/domain/aiFiles'
 import AiMarkdown from './AiMarkdown.vue'
 
 const props = withDefaults(defineProps<{ compact?: boolean }>(), { compact: false })
@@ -118,11 +119,6 @@ const statusLabels: Record<AiWriteDraft['status'], string> = {
   cancelled: '已取消',
   expired: '已过期',
 }
-
-const acceptedSourceTypes = [
-  '.xlsx', '.csv', '.tsv', '.txt', '.md', '.json', '.pdf',
-  '.png', '.jpg', '.jpeg', '.tif', '.tiff',
-].join(',')
 
 function openFullModal(purpose: 'start' | 'update', value = '') {
   autonomyModalPurpose.value = purpose
@@ -1071,7 +1067,7 @@ onUnmounted(releaseImageComposer)
           class="visually-hidden"
           type="file"
           multiple
-          :accept="acceptedSourceTypes"
+          :accept="aiSourceAccept"
           tabindex="-1"
           @change="onFileChange"
         />
@@ -1088,7 +1084,7 @@ onUnmounted(releaseImageComposer)
           class="visually-hidden"
           type="file"
           multiple
-          accept="image/jpeg,image/png,image/webp,image/gif"
+          :accept="privateImageAccept"
           aria-label="选择最多八张聊天图片"
           @change="selectImages"
         />

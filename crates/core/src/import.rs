@@ -7,9 +7,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    Animal, AnimalEvent, AnimalEventKind, Approval, ApprovalDecision, GenotypingRecord, Job,
-    JobKind, Measurement, Pedigree, RecordStatus, ToolRun, ToolRunStatus, WriteSource,
-    has_portable_storage_precision,
+    Animal, AnimalEvent, AnimalEventKind, Approval, ApprovalDecision, AuditContext,
+    GenotypingRecord, Job, JobKind, JobStatus, Measurement, Pedigree, RecordStatus, StoreError,
+    StoreResult, ToolRun, ToolRunStatus, WriteSource, has_portable_storage_precision,
 };
 
 pub const MAX_IMPORT_ENTITIES: usize = 50_000;
@@ -324,6 +324,155 @@ pub struct AiImportResolution {
 }
 
 impl AiImportResolution {
+    fn validate_job_identity(
+        &self,
+        job: &Job,
+        plan: &ImportPlan,
+        job_id: Uuid,
+        audit: &AuditContext,
+    ) -> StoreResult<()> {
+        let project_id = plan
+            .source_archive_project_id()
+            .map_err(|error| StoreError::Validation(error.to_string()))?;
+        let preview_matches = import_job_preview_hash(job.result.as_ref())
+            .is_some_and(|value| value.eq_ignore_ascii_case(&plan.preview_hash));
+        if job.id != job_id
+            || job.lab_id != plan.lab_id
+            || job.project_id != project_id
+            || job.created_by != audit.actor.user_id.unwrap_or_default()
+            || job.kind != JobKind::Import
+            || job.idempotency_key != plan.idempotency_key
+            || self.tool_run.lab_id != job.lab_id
+            || self.tool_run.project_id != job.project_id
+            || self.tool_run.user_id != job.created_by
+            || self.tool_run.source != WriteSource::Ai
+            || self.approval.decided_by != Some(job.created_by)
+            || !preview_matches
+        {
+            return Err(StoreError::Conflict(
+                "AI import Job no longer matches the approved import".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn job_result(&self, job: &Job, receipt: &ImportCommitResult) -> StoreResult<Value> {
+        let mut result = serde_json::to_value(canonical_import_receipt(receipt))
+            .map_err(|e| StoreError::Serialization(e.to_string()))?;
+        let result_object = result.as_object_mut().ok_or_else(|| {
+            StoreError::Serialization("AI import receipt must serialize as an object".to_owned())
+        })?;
+        if let Some(existing) = job.result.as_ref().and_then(Value::as_object) {
+            for (key, value) in existing {
+                if key.starts_with('_') {
+                    result_object.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        result_object.insert(
+            "_ai_draft_id".to_owned(),
+            Value::String(self.approval.id.to_string()),
+        );
+        result_object.insert(
+            "_ai_expected_revision".to_owned(),
+            Value::from(self.expected_job_revision),
+        );
+        Ok(result)
+    }
+
+    /// Build the tool projection that must be persisted with the reviewed Job.
+    pub fn completed_tool_run(
+        &self,
+        job_id: Uuid,
+        receipt: &ImportCommitResult,
+    ) -> StoreResult<ToolRun> {
+        let mut tool_run = self.tool_run.clone();
+        let output = tool_run
+            .output
+            .as_mut()
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| {
+                StoreError::Validation("AI import tool output must be an object".to_owned())
+            })?;
+        output.insert("job_id".to_owned(), Value::String(job_id.to_string()));
+        output.insert(
+            "result".to_owned(),
+            serde_json::to_value(canonical_import_receipt(receipt))
+                .map_err(|e| StoreError::Serialization(e.to_string()))?,
+        );
+        Ok(tool_run)
+    }
+
+    /// Validate the locked Job before updating its tool or approval.
+    pub fn validate_pending_job(
+        &self,
+        job: &Job,
+        plan: &ImportPlan,
+        job_id: Uuid,
+        audit: &AuditContext,
+    ) -> StoreResult<()> {
+        self.validate_job_identity(job, plan, job_id, audit)?;
+        if job.status != JobStatus::AwaitingConfirmation
+            || job.meta.revision != self.expected_job_revision
+            || job.cancellation_requested
+        {
+            return Err(StoreError::Conflict(
+                "AI import Job changed before confirmation".to_owned(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Construct the durable post-confirmation projection; the adapter owns the CAS and audit.
+    pub fn completed_job(&self, before: &Job, receipt: &ImportCommitResult) -> StoreResult<Job> {
+        let mut completed = before.clone();
+        completed.status = JobStatus::Completed;
+        completed.progress_current = completed.progress_total.unwrap_or(3);
+        completed.result = Some(self.job_result(before, receipt)?);
+        completed.error_report = None;
+        completed.meta.touch(receipt.committed_at);
+        Ok(completed)
+    }
+
+    /// A durable replay must match the reviewed input and the original completion.
+    pub fn validate_completed_job(
+        &self,
+        completed: &Job,
+        plan: &ImportPlan,
+        job_id: Uuid,
+        receipt: &ImportCommitResult,
+        audit: &AuditContext,
+    ) -> StoreResult<()> {
+        self.validate_job_identity(completed, plan, job_id, audit)?;
+        let expected_result = self.job_result(completed, receipt)?;
+        let recorded_draft_id = completed
+            .result
+            .as_ref()
+            .and_then(|value| value.get("_ai_draft_id"))
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok());
+        let recorded_revision = completed
+            .result
+            .as_ref()
+            .and_then(|value| value.get("_ai_expected_revision"))
+            .and_then(Value::as_i64);
+        if completed.status != JobStatus::Completed
+            || completed.meta.revision != self.expected_job_revision + 1
+            || completed.cancellation_requested
+            || completed.error_report.is_some()
+            || completed.progress_current != completed.progress_total.unwrap_or(3)
+            || completed.result.as_ref() != Some(&expected_result)
+            || recorded_draft_id != Some(self.approval.id)
+            || recorded_revision != Some(self.expected_job_revision)
+        {
+            return Err(StoreError::Conflict(
+                "AI import replay does not match the completed Job".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), ImportPlanError> {
         let approval_draft = self.approval.requested_diff.get("draft");
         let tool_draft = self
@@ -504,19 +653,9 @@ pub fn completed_ai_import_tool_run(
     job_id: Uuid,
     receipt: &ImportCommitResult,
 ) -> Result<ToolRun, ImportPlanError> {
-    let mut tool_run = resolution.tool_run.clone();
-    let output = tool_run
-        .output
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .ok_or(ImportPlanError::InvalidAiResolution)?;
-    output.insert("job_id".to_owned(), Value::String(job_id.to_string()));
-    output.insert(
-        "result".to_owned(),
-        serde_json::to_value(canonical_import_receipt(receipt))
-            .map_err(|_| ImportPlanError::InvalidAiResolution)?,
-    );
-    Ok(tool_run)
+    resolution
+        .completed_tool_run(job_id, receipt)
+        .map_err(|_| ImportPlanError::InvalidAiResolution)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

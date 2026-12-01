@@ -6735,6 +6735,7 @@ where
         result: Some(serde_json::json!({
             "preview_hash": plan.preview_hash,
             "measurement_count": 1,
+            "_fixture_metadata": {"revision": 1},
         })),
         error_report: None,
         cancellation_requested: false,
@@ -7036,6 +7037,15 @@ where
     assert_eq!(
         completed_job.meta.revision,
         successful.job.meta.revision + 1
+    );
+    let projection = completed_job.result.as_ref().unwrap();
+    assert_eq!(
+        projection.get("_fixture_metadata"),
+        Some(&serde_json::json!({"revision": 1}))
+    );
+    assert!(
+        projection.get("measurement_count").is_none(),
+        "transient preview fields are not durable receipt fields"
     );
     let durable_receipt =
         serde_json::from_value::<ImportCommitResult>(completed_job.result.clone().unwrap())

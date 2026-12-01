@@ -14,7 +14,7 @@ use muriarc_core::{
     Actor, ActorType, AiConversationSourceStatus, AiImportResolution,
     ApprovalDecision as StoredApprovalDecision, AuditContext, EntityType, ImportCommitResult, Job,
     JobKind, JobStatus, MuriArcStore, ProvenanceFilter, RecordMeta, StoreError, ToolRunStatus,
-    WriteSource, canonical_import_receipt, completed_ai_import_tool_run,
+    WriteSource, completed_ai_import_tool_run,
 };
 use muriarc_data::{
     AiSourceImportValidationError, AnimalImportPreviewResponse, ArtifactKind, ArtifactMetadata,
@@ -642,9 +642,8 @@ impl ServerAiDataTools {
         {
             return Err(rejected("import_preview_hash_conflict"));
         }
-        let expected_tool_run =
-            completed_ai_import_tool_run(resolution, job.id, &canonical_import_receipt(&receipt))
-                .map_err(|_| rejected("import_revision_conflict"))?;
+        let expected_tool_run = completed_ai_import_tool_run(resolution, job.id, &receipt)
+            .map_err(|_| rejected("import_revision_conflict"))?;
         let stored_tool_run = self
             .store
             .get_tool_run(expected_tool_run.id)

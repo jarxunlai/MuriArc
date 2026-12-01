@@ -701,92 +701,6 @@ async fn validate_import_source_replay_tx(
     Ok(())
 }
 
-fn canonical_import_receipt(receipt: &ImportCommitResult) -> ImportCommitResult {
-    let mut receipt = receipt.clone();
-    receipt.replayed = false;
-    receipt
-}
-
-fn completed_ai_import_tool_run(
-    resolution: &AiImportResolution,
-    job_id: Uuid,
-    receipt: &ImportCommitResult,
-) -> StoreResult<ToolRun> {
-    let mut tool_run = resolution.tool_run.clone();
-    let output = tool_run
-        .output
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| {
-            StoreError::Validation("AI import tool output must be an object".to_owned())
-        })?;
-    output.insert("job_id".to_owned(), snapshot(&job_id)?);
-    output.insert(
-        "result".to_owned(),
-        snapshot(&canonical_import_receipt(receipt))?,
-    );
-    Ok(tool_run)
-}
-
-fn completed_ai_import_job_result(
-    job: &Job,
-    resolution: &AiImportResolution,
-    receipt: &ImportCommitResult,
-) -> StoreResult<Value> {
-    let mut result = snapshot(&canonical_import_receipt(receipt))?;
-    let result_object = result.as_object_mut().ok_or_else(|| {
-        StoreError::Serialization("AI import receipt must serialize as an object".to_owned())
-    })?;
-    if let Some(existing) = job.result.as_ref().and_then(Value::as_object) {
-        for (key, value) in existing {
-            if key.starts_with('_') {
-                result_object.insert(key.clone(), value.clone());
-            }
-        }
-    }
-    result_object.insert(
-        "_ai_draft_id".to_owned(),
-        snapshot(&resolution.approval.id)?,
-    );
-    result_object.insert(
-        "_ai_expected_revision".to_owned(),
-        Value::from(resolution.expected_job_revision),
-    );
-    Ok(result)
-}
-
-fn validate_ai_import_job_identity(
-    job: &Job,
-    plan: &ImportPlan,
-    job_id: Uuid,
-    resolution: &AiImportResolution,
-    audit: &AuditContext,
-) -> StoreResult<()> {
-    let project_id = plan
-        .source_archive_project_id()
-        .map_err(|error| StoreError::Validation(error.to_string()))?;
-    let preview_matches = import_job_preview_hash(job.result.as_ref())
-        .is_some_and(|value| value.eq_ignore_ascii_case(&plan.preview_hash));
-    if job.id != job_id
-        || job.lab_id != plan.lab_id
-        || job.project_id != project_id
-        || job.created_by != audit.actor.user_id.unwrap_or_default()
-        || job.kind != JobKind::Import
-        || job.idempotency_key != plan.idempotency_key
-        || resolution.tool_run.lab_id != job.lab_id
-        || resolution.tool_run.project_id != job.project_id
-        || resolution.tool_run.user_id != job.created_by
-        || resolution.tool_run.source != WriteSource::Ai
-        || resolution.approval.decided_by != Some(job.created_by)
-        || !preview_matches
-    {
-        return Err(StoreError::Conflict(
-            "AI import Job no longer matches the approved import".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 async fn ai_import_job_tx(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     job_id: Uuid,
@@ -848,17 +762,9 @@ async fn complete_ai_import_tx(
         StoreError::Validation("AI import resolution requires an owning Job".to_owned())
     })?;
     let before = ai_import_job_tx(tx, job_id).await?;
-    validate_ai_import_job_identity(&before, plan, job_id, resolution, audit)?;
-    if before.status != JobStatus::AwaitingConfirmation
-        || before.meta.revision != resolution.expected_job_revision
-        || before.cancellation_requested
-    {
-        return Err(StoreError::Conflict(
-            "AI import Job changed before confirmation".to_owned(),
-        ));
-    }
+    resolution.validate_pending_job(&before, plan, job_id, audit)?;
 
-    let completed_tool_run = completed_ai_import_tool_run(resolution, job_id, receipt)?;
+    let completed_tool_run = resolution.completed_tool_run(job_id, receipt)?;
     ai_operations::update_resolution_tx(
         tx,
         &completed_tool_run,
@@ -869,14 +775,7 @@ async fn complete_ai_import_tx(
     )
     .await?;
 
-    let mut completed = before.clone();
-    completed.status = JobStatus::Completed;
-    completed.progress_current = completed.progress_total.unwrap_or(3);
-    completed.result = Some(completed_ai_import_job_result(
-        &before, resolution, receipt,
-    )?);
-    completed.error_report = None;
-    completed.meta.touch(receipt.committed_at);
+    let completed = resolution.completed_job(&before, receipt)?;
     validate_job(&completed)?;
     let updated = sqlx::query(
         "UPDATE jobs
@@ -931,33 +830,8 @@ async fn validate_ai_import_replay_tx(
         StoreError::Validation("AI import resolution requires an owning Job".to_owned())
     })?;
     let completed = ai_import_job_tx(tx, job_id).await?;
-    validate_ai_import_job_identity(&completed, plan, job_id, resolution, audit)?;
-    let expected_result = completed_ai_import_job_result(&completed, resolution, receipt)?;
-    let recorded_draft_id = completed
-        .result
-        .as_ref()
-        .and_then(|value| value.get("_ai_draft_id"))
-        .and_then(Value::as_str)
-        .and_then(|value| Uuid::parse_str(value).ok());
-    let recorded_revision = completed
-        .result
-        .as_ref()
-        .and_then(|value| value.get("_ai_expected_revision"))
-        .and_then(Value::as_i64);
-    if completed.status != JobStatus::Completed
-        || completed.meta.revision != resolution.expected_job_revision + 1
-        || completed.cancellation_requested
-        || completed.error_report.is_some()
-        || completed.progress_current != completed.progress_total.unwrap_or(3)
-        || completed.result.as_ref() != Some(&expected_result)
-        || recorded_draft_id != Some(resolution.approval.id)
-        || recorded_revision != Some(resolution.expected_job_revision)
-    {
-        return Err(StoreError::Conflict(
-            "AI import replay does not match the completed Job".to_owned(),
-        ));
-    }
-    let completed_tool_run = completed_ai_import_tool_run(resolution, job_id, receipt)?;
+    resolution.validate_completed_job(&completed, plan, job_id, receipt, audit)?;
+    let completed_tool_run = resolution.completed_tool_run(job_id, receipt)?;
     ai_operations::validate_resolution_replay_tx(tx, &completed_tool_run, &resolution.approval)
         .await
 }

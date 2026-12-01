@@ -85,6 +85,8 @@ jobs:
           python3 scripts/check_delivery_templates.py
           python3 scripts/check_server_tester.py
           shellcheck deploy/server-tester/muriarc-tester.sh scripts/test_server_tester_e2e.sh
+      - name: Enforce inward workspace dependencies
+        run: python3 scripts/check_architecture.py
       - name: Formatting
         run: cargo fmt --all -- --check
       - name: Domain, data, migration, and Store clippy

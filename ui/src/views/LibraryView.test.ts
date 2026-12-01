@@ -8,6 +8,7 @@ const gatewayMock = vi.hoisted(() => ({
   listProjects: vi.fn(),
   listLibrary: vi.fn(),
   deleteAttachment: vi.fn(),
+  uploadAttachment: vi.fn(),
 }))
 
 vi.mock('@/services/gateway', () => ({ gateway: gatewayMock }))
@@ -55,7 +56,20 @@ describe('LibraryView', () => {
       { id: 'project-2', name: 'Project two' },
     ])
     gatewayMock.listLibrary.mockReset().mockResolvedValue([libraryEntry])
+    gatewayMock.uploadAttachment.mockReset().mockResolvedValue(libraryEntry.attachment)
     gatewayMock.deleteAttachment.mockReset().mockResolvedValue(libraryEntry.attachment)
+  })
+
+  it('retries a failed project list from the page and labels the sole available project', async () => {
+    gatewayMock.listProjects.mockRejectedValueOnce(new Error('暂时离线')).mockResolvedValueOnce([{ id: 'project-1', name: '唯一项目' }])
+    const wrapper = mount(LibraryView, { global: { stubs } })
+    await flushPromises()
+    await wrapper.get('button[aria-label="刷新项目资料库"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.library-scope').text()).toBe('唯一项目')
+    expect(gatewayMock.listLibrary).toHaveBeenCalledWith('project-1')
+    expect(wrapper.get('input[type=file]').element).toHaveProperty('disabled', false)
+    wrapper.unmount()
   })
 
   it('reloads project scoped records and clears upload status when switching projects', async () => {
@@ -71,6 +85,49 @@ describe('LibraryView', () => {
 
     expect(gatewayMock.listLibrary).toHaveBeenLastCalledWith('project-2')
     expect((wrapper.vm as unknown as { uploads: unknown[] }).uploads).toEqual([])
+  })
+
+  it('does not target the first project when several are available and no project is active', async () => {
+    currentProjectId.value = undefined
+    const wrapper = mount(LibraryView, { global: { stubs } })
+    await flushPromises()
+    expect(gatewayMock.listLibrary).not.toHaveBeenCalled()
+    expect(wrapper.get('input[type=file]').element).toHaveProperty('disabled', true)
+    wrapper.unmount()
+  })
+
+  it('ignores late project reads and does not display stale records while switching', async () => {
+    let release!: (rows: LibraryRecord[]) => void
+    gatewayMock.listLibrary.mockImplementationOnce(() => new Promise((resolve) => { release = resolve }))
+    const wrapper = mount(LibraryView, { global: { stubs } })
+    await flushPromises()
+    gatewayMock.listLibrary.mockResolvedValueOnce([])
+    await (wrapper.vm as unknown as { changeProject: (value: string) => Promise<void> }).changeProject('project-2')
+    release([libraryEntry])
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('gel.png')
+    wrapper.unmount()
+  })
+
+  it('binds a batch to one project, prevents overlapping uploads, and restores the picker after completion', async () => {
+    let release!: () => void
+    gatewayMock.uploadAttachment.mockImplementationOnce(() => new Promise<void>((resolve) => { release = resolve }))
+    const wrapper = mount(LibraryView, { global: { stubs } })
+    await flushPromises()
+    const input = wrapper.get('input[type=file]')
+    Object.defineProperty(input.element, 'files', { value: [new File(['a'], 'a.csv'), new File(['b'], 'b.csv')] })
+    await input.trigger('change')
+    expect(input.element).toHaveProperty('disabled', true)
+    const vm = wrapper.vm as unknown as { changeProject: (value: string) => Promise<void> }
+    await vm.changeProject('project-2')
+    await input.trigger('change')
+    expect(gatewayMock.uploadAttachment).toHaveBeenCalledTimes(1)
+    release()
+    await flushPromises()
+    expect(gatewayMock.uploadAttachment.mock.calls.map(([upload]) => [upload.projectId, upload.entityId, upload.fileName]))
+      .toEqual([['project-1', 'project-1', 'a.csv'], ['project-1', 'project-1', 'b.csv']])
+    expect(input.element).toHaveProperty('disabled', false)
+    wrapper.unmount()
   })
 
   it('deletes a library attachment with revision protection', async () => {

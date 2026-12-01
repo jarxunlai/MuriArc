@@ -314,6 +314,35 @@ describe('ExperimentsView project roles', () => {
     expect(wrapper.text()).toContain('数据工作表')
   })
 
+  it('keeps the explicit worksheet cell when editing a non-first animal and never guesses among several targets', async () => {
+    currentAuthSession.value = session('editor')
+    routerMock.currentRoute.value = { params: { experimentId: experiment.id, section: 'data' }, query: {} }
+    const { participation, event, definition } = dataCellFixture()
+    const second = { ...participation, id: 'participation-2', animalId: 'animal-2' }
+    gatewayMock.listParticipations.mockResolvedValue([participation, second])
+    gatewayMock.listExperimentEvents.mockResolvedValue([event, { ...event, id: 'event-2' }])
+    gatewayMock.listObservationDefinitions.mockResolvedValue([definition, { ...definition, id: 'definition-2' }])
+    const wrapper = mount(ExperimentsView, { global: { stubs } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      openObservation: () => void
+      changeObservationSubject: (type: 'animal') => void
+      editDataCell: (p: typeof participation, e: typeof event, d: typeof definition) => void
+      newObservation: { subjectId: string | null; experimentEventId: string | null; definitionId: string | null }
+      currentDataCellReady: boolean
+    }
+    vm.editDataCell(second, event, definition)
+    await flushPromises()
+    expect(vm.newObservation).toMatchObject({ subjectId: 'animal-2', experimentEventId: event.id, definitionId: definition.id })
+    vm.openObservation()
+    await flushPromises()
+    expect(vm.newObservation).toMatchObject({ subjectId: experiment.id, experimentEventId: null, definitionId: null })
+    vm.changeObservationSubject('animal')
+    expect(vm.newObservation.subjectId).toBeNull()
+    expect(vm.currentDataCellReady).toBe(false)
+    wrapper.unmount()
+  })
+
   it('keeps image recognition bound to one current data cell until human approval', async () => {
     currentAuthSession.value = session('editor')
     routerMock.currentRoute.value = {

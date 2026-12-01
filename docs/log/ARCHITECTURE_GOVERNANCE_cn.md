@@ -46,10 +46,10 @@ Rust **真实依赖图**运行 `python3 scripts/check_architecture.py --graph` �
 
 |优先级 / 状态|证据与风险|下一步与验收；禁止事项|
 |---|---|---|
-|P1 / 决策前置|Server technical_logs.rs 的 preview_in、get_policy、delete_eligible 各自读取策略；预览与删除可能处于不同可见快照。是否允许期间新增行影响批准范围是行为问题|所有者定“同数还是同一批行”、并发更新/自动清理语义；以独立 PG 卡实选择集与审计。不可对实际日志执行清理，不改正式 Audit|
+|P1 / 决策前置|Server technical_logs.rs 的预览与查询已共用 read_policy；delete_eligible 保留在删除语句内重读策略，预览与删除可能处于不同可见快照。是否允许期间新增行影响批准范围是行为问题|所有者定“同数还是同一批行”、并发更新/自动清理语义；以独立 PG 卡实选择集与审计。不可对实际日志执行清理，不改正式 Audit|
 |P1 / 需要独立会话契约|RemoteHttpGateway 与 RemoteDataGateway 各自处理 HTTP、CSRF 和失败。前者含认证/改密，后者含文件下载、上传和幂等重映射|先列各自错误/重试/流式响应矩阵，特别是未登录、重新登录与不可重放 body。不能用统一重试器重放写入|
-|P2 / 工具链治理|pnpm 版本存在于 ui/package.json、CI、Docker 与原生发布脚本；发布环境中有些步骤先于 checkout 资源可用或有严格工具版本检查|分各安装入口验证可见 manifest、Windows 与容器构建；保留错误版本 fail-fast，不在本轮更换工具链|
-|P2 / 有意保留|AI 数据工具双端多段类似的操作：Server JobRepository 与 DesktopDataState 的创建/重放时机、权限注入和失败映射并不完全相同|共用真正相同的 binding/归档判定；若要合并事务编排，先补并发确认与重复作业契约，勿抽一个充满 edition flag 的基类|
+|已收口 / 工具链|ui/package.json 的 packageManager 是准确的 pnpm 版本；三条 CI 路径、Docker 与 Windows/Linux 工具链不再另设版本|Windows 保留“已运行版本必须等于 pin”的检查；示例文档由测试防漂移。测试脚本与源码构建不代替签名的正式制品验收|
+|P2 / 有意保留|AI 数据工具双端多段类似的操作：Server JobRepository 与 DesktopDataState 的创建/重放时机、权限注入和失败映射并不完全相同|共用 binding、归档判定与白名单投影；若要合并事务编排，先补并发确认与重复作业契约，勿抽一个充满 edition flag 的基类|
 |不立项|Store port 较宽；单一文件长；多个 SHA 字符串、日期/表单函数、HTTP 错误看似近似|仅有文件大小无理由新建 crate。裸 hex、带前缀摘要、严格小写发布 digest 不是一个契约；纯类型引用亦不等于运行时环|
 |所有者决策|一般 snapshot 恢复、跨版同步、已发布 migration 变更、正式兼容性承诺|按 MIGRATION、UPGRADE 与最终物理 RC 独立验收；不把历史异常推定为研究者已确认|
 
@@ -65,7 +65,7 @@ Rust **真实依赖图**运行 `python3 scripts/check_architecture.py --graph` �
 - 兼容性：Core 生成 ledger / release identity 的有序发现；两个 Store 观测真实数据库和活跃 generation/lease。没有修改 SQL 迁移或发布格式。
 - 门禁：Python 用 Cargo 元数据落实现有层向；本机缓存、生成物及运行数据不纳入 Git。
 
-并行开发时以一条业务意图认领写入范围。跨层切片由一人负责两个 adapter 与共享契约；独立复审者比较原调用次序、拒绝路径、事务/锁、对外 DTO 和测试。在同工作树按路径提交，串行写共享 Cargo target；任何特定平台未跑的门禁单独记录。
+并行开发时以一条业务意图认领写入范围。跨层切片由一人负责两个 adapter 与共享契约；独立复审者比较原调用次序、拒绝路径、事务/锁、对外 DTO 和测试。同一提交只包含认领切片，串行写共享 Cargo target；任何特定平台未跑的门禁单独记录。
 
 ### HTTP 客户端的边界对照
 
@@ -76,3 +76,20 @@ Rust **真实依赖图**运行 `python3 scripts/check_architecture.py --graph` �
 |写入与响应|按领域 DTO 映射，也有必须保留的二进制 Response|必须原样上传 File；下载保留原媒体类型；重映射幂等键按实例管理。两边均不应自动重放本次写入|
 
 共同设置 cookie 和拼接 URL 不足以支撑再建一层 HTTP 框架。若将来决定两个 gateway 共享会话生命周期，先在这些差异上建立回归矩阵。
+
+## 逐批进度（按可独立复审的变更查找）
+
+|切片|提交|原来要同步维护的位置 → 现在的验证点|
+|---|---|---|
+|发布矩阵与证据解码|`857b182`, `b101b0c`|planner / driver / readiness 的 backend/profile 对照归一；严格 JSON 的入口共用解码器，fixture 原始字节只读一次。保留宽松入口与严格入口的差异|
+|Rust / UI 结构门禁|`8d21cf0`, `8df4734`, `9c504dd`|禁止直接向外层依赖；消除 demo 的运行时反向 import；Linux 按工作区而非手工 crate 名单运行（此前漏两个 fixture producer 的直接门禁），Windows 另验|
+|前端状态与展示契约|`23945c7`, `14514c2`, `ff2cd6a`|选择器与上传前置校验、demo 入组快照、项目加载迟到的成功/失败与清空后的导航均有行为测试|
+|Store / Core|`cd06503`, `684d606`, `b257ca2`|同一分组申请与 provenance、同一会话/审批 preflight、同一事务内 enrollment 捕获；锁、实时状态复查及 rollback 仍属 adapter|
+|AI 流程|`0a1b08f`, `22dc26a`, `03330f2`|两端附件 resolver、来源 Job 绑定、首次确认与幂等重放的 durable Job/ToolRun receipt；保留私有元数据但不把它作为模型输出|
+|数据库兼容性|`3ee1b76`|一套有序 reporting：账本错误 → 未知版本 → 缺部署或身份不符 → 实库 generation / lease；SQLx 行解码、写入和不可变迁移未变|
+|开发与测试工具|`8a5b071`, `669affc`, `59a8c4c`, `0a46a42`|文档检查只读本树源码；Postgres 测试不凭连接串中任意位置的子串判断库名；同库重复测试不再复用固定 token 或把另一轮审计计入本轮|
+|技术日志|`ee6ad36`|一个策略读取实现；共享默认值。合成 PG 契约覆盖行数与保留天数的交集、人工与自动清理的不同审计；并发确认语义未变|
+
+### 下一次复扫的判据
+
+以最近两端共改的业务概念作入口，检索调用者与事务，再比较投影、SQL 及拒绝顺序。本轮另用跨文件连续代码片段对照辅助找候选：同名函数之外，找到了单动物入组、Desktop 时间线及 AI 工具输出中的复制。**相似块并非违规**：两库并行实现相同 Store 接口必然有相似签名、SQL 参数绑定与委托，删它们会把后端差异泄漏给上层。信任边界或锁/存储语义尚未证明等价时，默认保留。正式交付、跨版数据迁移和改变审批含义的工作不进入本轮安全重构。

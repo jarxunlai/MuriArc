@@ -1,38 +1,35 @@
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
-use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::Utc;
-use muriarc_ai::{
+use crate::{
     AssistantSourceBundle, AssistantSourceError, AssistantSourceResolutionRequest,
     AssistantSourceResolver, ResolvedAssistantSource, VisionImageInput,
 };
+use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::Utc;
 use muriarc_core::{AiConversationSource, AiConversationSourceStatus, Attachment, MuriArcStore};
 use muriarc_data::{
     AiSourceMaterial, AttachmentFiles, extract_ai_source_material, extract_ai_source_vision_assets,
 };
 
-/// Resolves opaque source IDs inside the trusted Server boundary.
+/// Resolves opaque source IDs inside the trusted native or Server runtime.
 ///
 /// Metadata scope is checked before the immutable attachment object is read
 /// and verified. Paths, hashes and raw object metadata are never returned to
 /// the assistant.
-pub(crate) struct ServerAiSourceResolver {
+pub struct AttachmentSourceResolver {
     store: Arc<dyn MuriArcStore>,
     files: AttachmentFiles,
 }
 
-impl ServerAiSourceResolver {
-    pub(crate) fn new(store: Arc<dyn MuriArcStore>, attachment_root: &Path) -> Self {
-        Self {
-            store,
-            files: AttachmentFiles::new(attachment_root),
-        }
+impl AttachmentSourceResolver {
+    pub fn new(store: Arc<dyn MuriArcStore>, files: AttachmentFiles) -> Self {
+        Self { store, files }
     }
 }
 
 #[async_trait]
-impl AssistantSourceResolver for ServerAiSourceResolver {
+impl AssistantSourceResolver for AttachmentSourceResolver {
     async fn resolve(
         &self,
         request: AssistantSourceResolutionRequest,
@@ -237,6 +234,10 @@ mod tests {
         let bundle = AssistantSourceBundle::try_from_sources(vec![resolved]).unwrap();
 
         assert_eq!(bundle.source_refs()[0].source_id, source.id);
+        assert_eq!(
+            bundle.source_refs()[0].source_revision,
+            source.meta.revision
+        );
         assert_eq!(bundle.source_refs()[0].attachment_id, source.attachment_id);
         assert_eq!(bundle.source_refs()[0].size_bytes, attachment.size_bytes);
         assert!(!bundle.context().contains(&attachment.relative_path));

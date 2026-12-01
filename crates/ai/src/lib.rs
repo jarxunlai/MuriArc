@@ -8,6 +8,10 @@
 
 pub mod approval;
 pub mod assistant;
+#[cfg(feature = "attachment-sources")]
+mod attachment_sources;
+#[cfg(feature = "attachment-sources")]
+pub use attachment_sources::AttachmentSourceResolver;
 pub mod autonomy;
 pub mod data_tools;
 pub mod provider;

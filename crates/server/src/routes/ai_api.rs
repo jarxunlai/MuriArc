@@ -11,9 +11,9 @@ use muriarc_ai::{
     AiWorkflowError, AiWorkflowService, ApprovalDecision, ApprovalError, ApprovalRequirement,
     AssistantConversationDetail, AssistantConversationStartRequest,
     AssistantConversationStartResponse, AssistantConversationSummary, AssistantError,
-    AssistantTurnMedia, AssistantTurnRequest, AssistantTurnResponse, CompletionRequest,
-    DraftDecisionRequest, DraftDecisionResponse, DraftStatus, ProviderCredentials, ProviderError,
-    ScopeSet, ToolScope, WriteDraftSummary,
+    AssistantTurnMedia, AssistantTurnRequest, AssistantTurnResponse, AttachmentSourceResolver,
+    CompletionRequest, DraftDecisionRequest, DraftDecisionResponse, DraftStatus,
+    ProviderCredentials, ProviderError, ScopeSet, ToolScope, WriteDraftSummary,
 };
 use muriarc_core::{
     AiAutonomyMode, AiConversationArchiveFilter, AiConversationChange, AiModelProfileBinding,
@@ -31,8 +31,7 @@ use crate::{
     AuthError, AuthPrincipal, AuthenticationMethod, RequestMetadata, ResolvedAiProvider,
     SaveAiLabSettingsInput, SaveAiModelDefaultsInput, SaveAiModelProfileInput,
     SaveAiProviderEndpointInput, SaveAiProviderSettingsInput, ValidateAiModelProfileInput,
-    ai_data_tools::ServerAiDataTools, ai_source_resolver::ServerAiSourceResolver,
-    ai_step_up::AiStepUpLimit,
+    ai_data_tools::ServerAiDataTools, ai_step_up::AiStepUpLimit,
 };
 
 use super::{
@@ -1366,10 +1365,11 @@ fn workflow(state: &AppState, metadata: &RequestMetadata) -> Result<AiWorkflowSe
         workflow = workflow.with_data_tools(std::sync::Arc::new(data_tools));
     }
     if let Some(root) = state.attachment_root.as_ref() {
-        workflow = workflow.with_source_resolver(std::sync::Arc::new(ServerAiSourceResolver::new(
-            state.store.clone(),
-            root.as_ref(),
-        )));
+        workflow =
+            workflow.with_source_resolver(std::sync::Arc::new(AttachmentSourceResolver::new(
+                state.store.clone(),
+                muriarc_data::AttachmentFiles::new(root.as_ref()),
+            )));
     }
     Ok(workflow)
 }

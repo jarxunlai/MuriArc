@@ -2637,6 +2637,7 @@ dependencies = [
  "crc32fast",
  "muriarc-application",
  "muriarc-core",
+ "muriarc-data",
  "muriarc-store-sqlite",
  "reqwest",
  "serde",

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 import release_fixture_producer as fixture_producer
+from release_json import loads_unique
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -24,20 +25,11 @@ class DriverError(ValueError):
     pass
 
 
-def _object_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    value: dict[str, Any] = {}
-    for key, item in pairs:
-        if key in value:
-            raise DriverError(f"duplicate JSON key: {key}")
-        value[key] = item
-    return value
-
-
 def read_json(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
     path = regular_file(path, label)
     try:
         raw = path.read_bytes()
-        value = json.loads(raw, object_pairs_hook=_object_no_duplicates)
+        value = loads_unique(raw, duplicate_error=DriverError)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise DriverError(f"{label} is not valid JSON") from exc
     if not isinstance(value, dict):
@@ -219,7 +211,7 @@ def validate_final_verifier(verifier: Path, release: Mapping[str, Any]) -> None:
     if completed.returncode != 0 or len(completed.stdout) > 1024 * 1024:
         raise DriverError("final verifier identity command failed")
     try:
-        wrapper = json.loads(completed.stdout, object_pairs_hook=_object_no_duplicates)
+        wrapper = loads_unique(completed.stdout, duplicate_error=DriverError)
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise DriverError("final verifier identity is invalid") from exc
     if not isinstance(wrapper, dict) or set(wrapper) != {"ok", "code", "message", "data"}:

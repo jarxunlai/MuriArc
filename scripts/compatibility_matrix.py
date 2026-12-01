@@ -12,7 +12,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from check_fixture_catalog import CatalogError, load_json, validate_catalog
+from check_fixture_catalog import CatalogError, load_json, read_json_snapshot, validate_catalog
 
 
 BACKEND_PROFILES = {
@@ -53,6 +53,7 @@ PERSISTENCE_PREFIXES = (
     "src-tauri/",
     "release-fixtures/",
     "scripts/check_fixture_catalog.py",
+    "scripts/release_json.py",
     "scripts/compatibility_matrix.py",
     "scripts/release_driver_common.py",
     "scripts/release_compatibility_driver.py",
@@ -169,11 +170,9 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
 
 def _load_report(path: Path) -> tuple[dict[str, Any], bytes]:
     try:
-        raw = path.read_bytes()
-        report = load_json(path)
-    except (OSError, CatalogError, UnicodeError) as exc:
+        return read_json_snapshot(path)
+    except CatalogError as exc:
         raise MatrixError(f"cannot read verification report {path}: {exc}") from exc
-    return report, raw
 
 
 def collect_report(args: argparse.Namespace) -> dict[str, Any]:

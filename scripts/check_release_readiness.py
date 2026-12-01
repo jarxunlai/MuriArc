@@ -27,6 +27,7 @@ from compatibility_matrix import (
     fixture_profile_pairs,
     validate_definition as validate_matrix_definition,
 )
+from release_json import loads_unique
 
 
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -132,22 +133,13 @@ class ReadinessError(ValueError):
     pass
 
 
-def _object_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    value: dict[str, Any] = {}
-    for key, item in pairs:
-        if key in value:
-            raise ReadinessError(f"duplicate JSON key: {key}")
-        value[key] = item
-    return value
-
-
 def read_json(path: Path) -> tuple[dict[str, Any], bytes]:
     try:
         path.lstat()
         if path.is_symlink() or not path.is_file():
             raise ReadinessError(f"input must be a regular non-symlink file: {path}")
         raw = path.read_bytes()
-        value = json.loads(raw, object_pairs_hook=_object_no_duplicates)
+        value = loads_unique(raw, duplicate_error=ReadinessError)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ReadinessError(f"cannot read JSON input {path}: {exc}") from exc
     if not isinstance(value, dict):

@@ -32,6 +32,7 @@ sys.path.insert(0, str(SCRIPT_ROOT))
 import assemble_release_manifest as assembler  # noqa: E402
 import check_release_readiness as readiness  # noqa: E402
 import finalize_release_artifact as finalizer  # noqa: E402
+from release_json import loads_unique  # noqa: E402
 
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -102,15 +103,6 @@ def exact_keys(value: dict[str, Any], expected: set[str], context: str) -> None:
         )
 
 
-def object_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ProducerError(f"duplicate JSON key: {key}")
-        result[key] = value
-    return result
-
-
 def regular_file(path: Path, label: str) -> Path:
     try:
         metadata = path.lstat()
@@ -137,7 +129,7 @@ def load_json(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
     regular_file(path, label)
     raw = path.read_bytes()
     try:
-        value = json.loads(raw, object_pairs_hook=object_no_duplicates)
+        value = loads_unique(raw, duplicate_error=ProducerError)
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ProducerError(f"{label} is invalid JSON: {exc}") from exc
     if not isinstance(value, dict):
@@ -820,7 +812,7 @@ def tar_member_bytes(archive: tarfile.TarFile, name: str, label: str) -> bytes:
 
 def archive_json(raw: bytes, label: str) -> Any:
     try:
-        return json.loads(raw, object_pairs_hook=object_no_duplicates)
+        return loads_unique(raw, duplicate_error=ProducerError)
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ProducerError(f"Docker image archive {label} is invalid JSON") from exc
 
@@ -1073,7 +1065,7 @@ def run_postgres_fixture(
 
 def parse_asset_verification(raw: str) -> dict[str, Any]:
     try:
-        value = json.loads(raw, object_pairs_hook=object_no_duplicates)
+        value = loads_unique(raw, duplicate_error=ProducerError)
     except json.JSONDecodeError as exc:
         raise ProducerError("final verifier returned invalid JSON") from exc
     if not isinstance(value, dict):
@@ -1148,7 +1140,7 @@ def publish_fixture(
         env=environment,
     )
     try:
-        value = json.loads(output, object_pairs_hook=object_no_duplicates)
+        value = loads_unique(output, duplicate_error=ProducerError)
     except json.JSONDecodeError as exc:
         raise ProducerError("Fixture publisher returned invalid JSON") from exc
     if not isinstance(value, dict):
@@ -1207,7 +1199,7 @@ def append_catalog(
             ]
         )
         try:
-            wrapper = json.loads(response, object_pairs_hook=object_no_duplicates)
+            wrapper = loads_unique(response, duplicate_error=ProducerError)
         except json.JSONDecodeError as exc:
             raise ProducerError("Catalog append verifier returned invalid JSON") from exc
         if (

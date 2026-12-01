@@ -159,6 +159,7 @@ class CompatibilityDriverContractTests(unittest.TestCase):
         )
         self.assertEqual(parsed.fixture_manifest_digest, digest("b"))
         for path in (
+            "scripts/release_json.py",
             "scripts/release_driver_common.py",
             "scripts/release_compatibility_driver.py",
             "scripts/release_rc_driver.py",

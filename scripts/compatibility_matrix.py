@@ -8,17 +8,18 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 from check_fixture_catalog import CatalogError, load_json, validate_catalog
 
 
-PROFILES = {"native-system", "managed-compose", "desktop-windows"}
 BACKEND_PROFILES = {
     "sqlite": {"desktop-windows"},
     "postgres": {"native-system", "managed-compose"},
 }
+PROFILES = frozenset().union(*BACKEND_PROFILES.values())
 LAYERS = {
     "asset_restore",
     "storage",
@@ -77,9 +78,7 @@ def validate_definition(definition: dict[str, Any]) -> None:
         ):
             raise MatrixError(f"{key} must be a non-empty unique profile list")
     pr_profiles = set(definition["pr_profiles"])
-    if "desktop-windows" not in pr_profiles or not pr_profiles.intersection(
-        {"native-system", "managed-compose"}
-    ):
+    if any(pr_profiles.isdisjoint(allowed) for allowed in BACKEND_PROFILES.values()):
         raise MatrixError("PR must cover both SQLite/Desktop and PostgreSQL/Server")
     if set(definition["nightly_profiles"]) != PROFILES:
         raise MatrixError("Nightly must cover Native, Managed Compose, and Desktop")
@@ -124,6 +123,16 @@ def select_fixture_ids(
     return [entry["fixture_id"] for entry in entries if entry["fixture_id"] in selected]
 
 
+def fixture_profile_pairs(
+    entries: Iterable[dict[str, Any]], profiles: Sequence[str]
+) -> Iterator[tuple[str, str]]:
+    """Keep catalog and configured profile order; exclude impossible physical runs."""
+    for entry in entries:
+        for profile in profiles:
+            if profile in BACKEND_PROFILES[entry["backend"]]:
+                yield entry["fixture_id"], profile
+
+
 def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     try:
         catalog = load_json(args.catalog)
@@ -140,9 +149,7 @@ def build_plan(args: argparse.Namespace) -> dict[str, Any]:
     entries = {entry["fixture_id"]: entry for entry in catalog["entries"]}
     runs = [
         {"fixture_id": fixture_id, "profile": profile}
-        for fixture_id in selected
-        for profile in profiles
-        if profile in BACKEND_PROFILES[entries[fixture_id]["backend"]]
+        for fixture_id, profile in fixture_profile_pairs((entries[key] for key in selected), profiles)
     ]
     missing = [
         fixture_id

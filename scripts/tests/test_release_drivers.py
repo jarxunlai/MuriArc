@@ -127,6 +127,9 @@ class CompatibilityDriverContractTests(unittest.TestCase):
             compatibility.require_backend_profile("postgres", "native-system"),
             "postgres",
         )
+        self.assertEqual(compatibility.require_backend_profile("postgres", "managed-compose"), "postgres")
+        with self.assertRaisesRegex(common.DriverError, "incompatible"):
+            compatibility.require_backend_profile("sqlite", "native-system")
         with self.assertRaisesRegex(common.DriverError, "incompatible"):
             compatibility.require_backend_profile("sqlite", "managed-compose")
         with self.assertRaisesRegex(common.DriverError, "incompatible"):

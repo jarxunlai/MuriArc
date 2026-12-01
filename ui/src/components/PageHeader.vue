@@ -18,6 +18,10 @@ const ai = useAiAssistant()
 // Pages may name their section explicitly; otherwise follow the route so breadcrumbs stay consistent.
 const breadcrumbSection = computed(() => props.section
   ?? (typeof route.meta.section === 'string' ? route.meta.section : undefined))
+function toggleAssistant() {
+  if (ai.drawerOpen.value) ai.drawerOpen.value = false
+  else ai.open(props.title, route.fullPath)
+}
 </script>
 
 <template>
@@ -30,9 +34,11 @@ const breadcrumbSection = computed(() => props.section
       <p v-if="description">{{ description }}</p>
     </div>
     <div class="actions">
-      <n-button v-if="showAskAi" secondary class="ask-ai" @click="ai.open(title, route.fullPath)">
+      <n-button v-if="showAskAi" secondary class="ask-ai" :aria-expanded="ai.drawerOpen.value" aria-controls="ai-workbench"
+        :aria-label="ai.drawerOpen.value ? '收起 AI 助手' : '问 AI'"
+        @click="toggleAssistant">
         <template #icon><Bot :size="17" /></template>
-        问 AI
+        {{ ai.drawerOpen.value ? '收起 AI' : '问 AI' }}
       </n-button>
       <slot name="actions" />
     </div>

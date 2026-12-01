@@ -59,7 +59,9 @@ const selectedModelWasExplicit = ref(false)
 const selectedVisionModelProfileId = ref<string>()
 const stagedImages = ref<AiStagedImage[]>([])
 const imageStageError = ref<string>()
-const requestedMode = ref<AiAutonomyMode>('full')
+// Ordinary questions should not request elevated authority. Full is always opt-in.
+const NEW_CONVERSATION_MODE: AiAutonomyMode = 'ask'
+const requestedMode = ref<AiAutonomyMode>(NEW_CONVERSATION_MODE)
 const sending = ref(false)
 const startingConversation = ref(false)
 const loadingModels = ref(false)
@@ -90,7 +92,7 @@ function welcomeMessage(): AiMessage {
   return {
     id: 'welcome',
     role: 'assistant',
-    content: '你好，我可以查询你有权限访问的动物、项目、实验、测量、样本和基因型等正式业务数据。实验室级会话严格只读；选择科研项目后，AI 来源导入仅支持实验测量，并且只会生成可审阅草稿。动物登记仍请使用正式导入流程。',
+    content: '可以问我动物、实验和测量记录。跨项目只能查询；选择科研项目后，可以准备测量草稿，由你核对后确认。',
     createdAt: new Date().toISOString(),
   }
 }
@@ -115,6 +117,7 @@ function resetAssistantStateForIdentityChange() {
   freshConversationRequested = false
 
   drawerOpen.value = false
+  requestedMode.value = NEW_CONVERSATION_MODE
   contextTitle.value = 'MuriArc'
   contextRoute.value = '/cages'
   selectedProjectId.value = undefined
@@ -544,7 +547,7 @@ export function useAiAssistant() {
     conversationDrafts.value = []
     selectedModelProfileId.value = profileId
     selectedModelWasExplicit.value = explicitModelSelection
-    requestedMode.value = 'full'
+    requestedMode.value = NEW_CONVERSATION_MODE
     freshConversationRequested = explicit
     autonomy.value = defaultAutonomy()
     sending.value = false
@@ -611,6 +614,7 @@ export function useAiAssistant() {
     projectsLoaded.value = true
     if (selectedProjectId.value && !loaded.some((project) => project.id === selectedProjectId.value)) {
       clearSources()
+      releaseStagedImages()
       selectedProjectId.value = undefined
       resetConversation(false)
       void restoreLatestConversation(true).catch(() => undefined)
@@ -622,6 +626,7 @@ export function useAiAssistant() {
     if (selectedProjectId.value === normalized
       && conversationFilter.value.projectId === normalized) return
     clearSources()
+    releaseStagedImages()
     selectedProjectId.value = normalized
     conversationFilter.value = { ...conversationFilter.value, projectId: normalized }
     pendingDrafts.value = []
@@ -712,6 +717,11 @@ export function useAiAssistant() {
   }
 
   function retainImageComposer() {
+    if (imageComposerConsumers === 0) {
+      for (const image of stagedImages.value) {
+        if (!image.previewUrl) image.previewUrl = createPreviewUrl(image.file)
+      }
+    }
     imageComposerConsumers += 1
     let released = false
     return () => {
@@ -719,7 +729,11 @@ export function useAiAssistant() {
       released = true
       imageComposerConsumers = Math.max(0, imageComposerConsumers - 1)
       if (imageComposerConsumers === 0) {
-        releaseStagedImages()
+        // Hide/expand is not a discard action: keep unsent files in memory only.
+        for (const image of stagedImages.value) {
+          revokePreviewUrl(image.previewUrl)
+          image.previewUrl = ''
+        }
         releaseConversationPreviewUrls()
       }
     }
@@ -834,6 +848,7 @@ export function useAiAssistant() {
       clearSources()
       const projectChanged = selectedProjectId.value !== detail.conversation.projectId
       if (projectChanged) {
+        releaseStagedImages()
         selectedProjectId.value = detail.conversation.projectId
         pendingDrafts.value = []
       }
@@ -881,7 +896,8 @@ export function useAiAssistant() {
 
   async function restoreLatestConversation(force = false) {
     const loaded = await refreshConversations()
-    if (conversationId.value || (freshConversationRequested && !force)) return
+    if (conversationId.value || (!force && (freshConversationRequested || composerDraft.value
+      || stagedImages.value.length || sources.value.length))) return
     const latest = selectedProjectId.value
       ? loaded.find((conversation) => conversation.projectId === selectedProjectId.value)
       : loaded[0]

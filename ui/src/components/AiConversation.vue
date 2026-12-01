@@ -38,6 +38,7 @@ import AiMarkdown from './AiMarkdown.vue'
 const props = withDefaults(defineProps<{ compact?: boolean }>(), { compact: false })
 const ai = useAiAssistant()
 const toast = useMessage()
+const composerInput = ref<HTMLTextAreaElement | null>(null)
 const scrollArea = ref<HTMLElement | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 const dragDepth = ref(0)
@@ -180,7 +181,7 @@ function selectVisionModel(profileId: string | null) {
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Enter' && !event.shiftKey) {
+  if (!event.isComposing && event.keyCode !== 229 && event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault()
     void send()
   }
@@ -690,8 +691,8 @@ onUnmounted(releaseImageComposer)
             <div>
               <strong>{{ draftTitle(draft) }}</strong>
               <span>
-                项目 ID：{{ draft.projectId }} · {{ requirementLabels[draft.requirement] }}
-                · revision {{ draft.revision }}
+                项目：{{ ai.selectedProject.value?.name ?? draft.projectId }} · {{ requirementLabels[draft.requirement] }}
+                · 版本 {{ draft.revision }}
               </span>
             </div>
             <n-tag size="small" :type="draft.status === 'applied' ? 'success' : draft.status === 'rejected' ? 'error' : 'warning'">
@@ -833,10 +834,10 @@ onUnmounted(releaseImageComposer)
             <div v-if="draft.requirement === 'reinforced_confirmation'" class="signature-box reinforced-box">
               <n-alert type="warning" :bordered="false">
                 <template v-if="ai.reinforcedPasswordRequired.value">
-                  此操作会批量或高风险地修改共享数据。请完整核对 diff，并使用当前登录账号的密码完成加强确认。
+                  此操作会批量或高风险地修改共享数据。请核对以下更改，并使用当前登录账号的密码完成加强确认。
                 </template>
                 <template v-else>
-                  此操作会批量或高风险地修改本地数据。请完整核对 diff，填写声明并勾选确认；本地原生边界会再次校验该声明。
+                  此操作会批量或高风险地修改本地数据。请核对以下更改，填写声明并勾选确认；桌面应用会再次核验声明。
                 </template>
               </n-alert>
               <n-input
@@ -851,7 +852,7 @@ onUnmounted(releaseImageComposer)
               <n-checkbox
                 v-model:checked="reinforcedConfirmed[draft.id]"
                 :data-testid="`reinforced-checkbox-${draft.id}`"
-              >我已核对上述 diff，并确认执行此高风险操作</n-checkbox>
+              >我已核对上述更改，并确认执行此高风险操作</n-checkbox>
               <n-input
                 v-if="ai.reinforcedPasswordRequired.value"
                 v-model:value="currentPasswords[draft.id]"
@@ -872,7 +873,7 @@ onUnmounted(releaseImageComposer)
                 show-count
                 placeholder="填写研究者签署声明，例如：我已核对动物、指标、数值与单位"
               />
-              <n-checkbox v-model:checked="signed[draft.id]">我已核对上述 diff，并以研究者身份签署</n-checkbox>
+              <n-checkbox v-model:checked="signed[draft.id]">我已核对上述更改，并以研究者身份签署</n-checkbox>
             </div>
             <div class="draft-actions">
               <n-button
@@ -985,13 +986,15 @@ onUnmounted(releaseImageComposer)
       >
         {{ ai.imageStageError.value }}
       </p>
-      <div class="suggestions">
+      <div v-if="!ai.conversationId.value && !ai.composerDraft.value && !ai.busy.value
+        && !ai.composerDisabledReason.value && !ai.sources.value.length && !ai.stagedImages.value.length"
+        class="suggestions" aria-label="问题示例，选中后可编辑">
         <button
           v-for="item in suggestions"
           :key="item"
           type="button"
           :disabled="ai.busy.value || Boolean(ai.composerDisabledReason.value)"
-          @click="send(item)"
+          @click="ai.composerDraft.value = item; composerInput?.focus()"
         >{{ item }}</button>
       </div>
       <div
@@ -1099,6 +1102,7 @@ onUnmounted(releaseImageComposer)
           <template #icon><ImagePlus :size="18" /></template>
         </n-button>
         <textarea
+          ref="composerInput"
           v-model="ai.composerDraft.value"
           data-testid="ai-composer-input"
           rows="2"

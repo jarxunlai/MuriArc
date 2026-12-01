@@ -3,7 +3,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { describe, expect, it, vi } from 'vitest'
 import PageHeader from './PageHeader.vue'
 
-vi.mock('@/composables/useAiAssistant', () => ({ useAiAssistant: () => ({ open: vi.fn() }) }))
+vi.mock('@/composables/useAiAssistant', () => ({ useAiAssistant: () => ({ open: vi.fn(), drawerOpen: { value: false } }) }))
 
 async function mountAt(meta: Record<string, unknown>, props: Record<string, unknown> = {}) {
   const router = createRouter({

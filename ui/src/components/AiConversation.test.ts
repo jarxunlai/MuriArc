@@ -225,8 +225,8 @@ describe('AiConversation reinforced approval', () => {
     const approve = wrapper.get('[data-testid="approve-draft-reinforced-draft-1"]')
     expect(approve.attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="reinforced-password-reinforced-draft-1"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('本地原生边界')
-    expect(wrapper.text()).toContain('项目 ID：project-1')
+    expect(wrapper.text()).toContain('桌面应用会再次核验声明')
+    expect(wrapper.text()).toContain('项目：DEMO')
 
     await fillStatementAndCheckbox(wrapper)
     expect(approve.attributes('disabled')).toBeUndefined()
@@ -357,7 +357,8 @@ describe('AiConversation reinforced approval', () => {
     )
   })
 
-  it('labels the opening location as display-only and avoids page-aware shortcut claims', () => {
+  it('labels the opening location as display-only and avoids page-aware shortcut claims', async () => {
+    mocks.assistant.conversationId.value = undefined
     const wrapper = mount(AiConversation, {
       props: { compact: true },
       global: { plugins: [naive], stubs: { RouterLink: true } },
@@ -367,6 +368,12 @@ describe('AiConversation reinforced approval', () => {
     expect(wrapper.text()).not.toContain('当前上下文')
     expect(wrapper.text()).toContain('已授权范围内有哪些异常？')
     expect(wrapper.text()).not.toContain('这个页面有哪些异常？')
+    await wrapper.get('.suggestions button').trigger('click')
+    expect(mocks.assistant.composerDraft.value).toBe('已授权范围内有哪些异常？')
+    expect(wrapper.find('.suggestions').exists()).toBe(false)
+    const input = wrapper.get('textarea')
+    await input.trigger('keydown', { key: 'Enter', isComposing: true })
+    expect(mocks.assistant.send).not.toHaveBeenCalled()
   })
 
   it('does not claim partial results when a bounded turn ran no tools', () => {

@@ -357,14 +357,14 @@ describe('useAiAssistant', () => {
   })
 
   it('starts with the explicit model and carries the conversation id into later turns', async () => {
-    await ai.send('总结实验进度', { fullConfirmed: true })
+    await ai.send('总结实验进度')
     await ai.send('哪些动物缺少体重？')
 
     expect(mocks.startAiConversation).toHaveBeenCalledWith({
       projectId: 'project-1',
       title: '总结实验进度',
       modelProfileId: 'profile-1',
-      requestedMode: 'full',
+      requestedMode: 'ask',
     })
     expect(mocks.aiTurn).toHaveBeenNthCalledWith(1, {
       conversationId: 'conversation-1',
@@ -396,7 +396,10 @@ describe('useAiAssistant', () => {
   })
 
   it('does not call a turn or consume the shared prompt when Full start verification fails', async () => {
+    await ai.requestMode('full')
     ai.composerDraft.value = '查询动物'
+    await expect(ai.send('查询动物')).rejects.toThrow('确认启用')
+    expect(mocks.startAiConversation).not.toHaveBeenCalled()
     mocks.startAiConversation.mockRejectedValueOnce(new Error('当前密码验证失败'))
 
     await expect(ai.send('查询动物', {
@@ -621,7 +624,7 @@ describe('useAiAssistant', () => {
       projectId: 'project-1',
       title: '分析这两个文件',
       modelProfileId: 'profile-1',
-      requestedMode: 'full',
+      requestedMode: 'ask',
     })
     expect(mocks.uploadAiSource).toHaveBeenCalledTimes(2)
     expect(mocks.uploadAiSource.mock.calls.map((call) => call[0].conversationId))
@@ -778,6 +781,7 @@ describe('useAiAssistant', () => {
     const createPreview = vi.spyOn(URL, 'createObjectURL')
       .mockReturnValueOnce('blob:fallback-message')
       .mockReturnValueOnce('blob:still-staged')
+      .mockReturnValueOnce('blob:reopened')
     const revokePreview = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined)
     const releaseComposer = ai.retainImageComposer()
     mocks.listAiModelProfiles.mockResolvedValue([
@@ -796,6 +800,11 @@ describe('useAiAssistant', () => {
     ai.stageImages([new File(['next'], 'second.png', { type: 'image/png' })])
     releaseComposer()
     expect(revokePreview).toHaveBeenCalledWith('blob:still-staged')
+    expect(ai.stagedImages.value[0]?.file.name).toBe('second.png')
+    const leave = ai.retainImageComposer()
+    expect(ai.stagedImages.value[0]?.previewUrl).toBe('blob:reopened')
+    ai.removeStagedImage(ai.stagedImages.value[0].localId)
+    leave()
     expect(ai.stagedImages.value).toHaveLength(0)
     createPreview.mockRestore()
     revokePreview.mockRestore()
@@ -1367,7 +1376,7 @@ describe('useAiAssistant', () => {
     expect(ai.conversationDrafts.value).toEqual([])
     expect(ai.pendingDrafts.value).toEqual([expect.objectContaining({ id: 'project-level-draft' })])
     expect(ai.composerDraft.value).toBe('尚未发送的输入')
-    expect(ai.requestedMode.value).toBe('full')
+    expect(ai.requestedMode.value).toBe('ask')
     expect(ai.autonomy.value.effectiveMode).toBe('ask')
   })
 

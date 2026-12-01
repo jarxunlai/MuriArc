@@ -219,7 +219,7 @@ onBeforeUnmount(() => {
           <strong>会话</strong>
           <span>{{ ai.conversations.value.length }} 项</span>
         </div>
-        <n-button size="tiny" type="primary" secondary aria-label="新建 AI 会话" @click="startNewConversation">
+        <n-button v-if="compact && ai.conversationId.value" :disabled="ai.busy.value" size="tiny" type="primary" secondary aria-label="新建 AI 会话" @click="startNewConversation">
           <template #icon><MessageSquarePlus :size="15" /></template>
           新建
         </n-button>
@@ -370,7 +370,7 @@ onBeforeUnmount(() => {
         <header>
           <strong>会话管理</strong>
           <div>
-            <button type="button" class="mobile-new" aria-label="新建 AI 会话" @click="startNewConversation">
+            <button v-if="compact && ai.conversationId.value" type="button" :disabled="ai.busy.value" class="mobile-new" aria-label="新建 AI 会话" @click="startNewConversation">
               <MessageSquarePlus :size="16" />
               新建
             </button>

@@ -54,10 +54,9 @@ import type {
   TimelineEvent,
   WorkspaceSettings,
 } from '@/domain/models'
+import { defaultAiAutonomy } from '@/domain/aiAutonomy'
 import { isAiSourceImage } from '@/domain/aiFiles'
 import { builtinAiProviderPresets } from './aiProviderPresets'
-// Only used inside method bodies, so the gateway.ts <-> demoGateway.ts cycle is safe at module init.
-import { defaultAiAutonomy, valueRecord } from './gateway'
 import type {
   AiExtractionRecord,
   AiModelDefaultsView,

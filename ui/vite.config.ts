@@ -1,7 +1,9 @@
 import { fileURLToPath, URL } from 'node:url'
 import vue from '@vitejs/plugin-vue'
-import { loadEnv } from 'vite'
+import { loadEnv, normalizePath } from 'vite'
 import { defineConfig } from 'vitest/config'
+
+const srcRoot = normalizePath(fileURLToPath(new URL('./src', import.meta.url)))
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), 'VITE_')
@@ -15,7 +17,7 @@ export default defineConfig(({ mode }) => {
     },
     resolve: {
       alias: {
-        '@': fileURLToPath(new URL('./src', import.meta.url)),
+        '@': srcRoot,
       },
     },
     server: {
@@ -28,6 +30,17 @@ export default defineConfig(({ mode }) => {
     build: {
       target: ['es2021', 'chrome100', 'safari13'],
       sourcemap: true,
+      rolldownOptions: {
+        checks: { circularDependency: true },
+        onwarn(warning, warn) {
+          if (warning.code !== 'CIRCULAR_DEPENDENCY') return warn(warning)
+          // Inspect the bundler's resolved runtime graph (not import text).
+          // Dependencies such as Naive UI have their own internal cycles.
+          if (warning.ids?.some((id) => normalizePath(id).startsWith(srcRoot + '/'))) {
+            throw new Error(warning.message)
+          }
+        },
+      },
     },
     test: {
       include: ['./src/**/*.test.ts'],

@@ -81,6 +81,7 @@ import type {
   TimelineEvent,
   WorkspaceSettings,
 } from '@/domain/models'
+import { defaultAiAutonomy } from '@/domain/aiAutonomy'
 import { DemoGateway } from './demoGateway'
 import { builtinAiProviderPresets } from './aiProviderPresets'
 import {
@@ -4233,24 +4234,6 @@ function mapAiTurn(raw: RawAiTurnResponse): AiTurnResponse {
   }
 }
 
-export function defaultAiAutonomy(): AiAutonomyView {
-  return {
-    mode: 'ask',
-    effectiveMode: 'ask',
-    maxMode: 'full',
-    batchLimit: 1,
-    revision: 0,
-    requiresHumanApproval: [
-      'research_signature',
-      'animal_transfer_or_death',
-      'delete_or_bulk_import',
-      'permissions_and_accounts',
-      'audit_or_log_cleanup',
-      'breeding_scientific_facts',
-    ],
-  }
-}
-
 function mapAiConversationDetail(raw: RawAiConversationDetail): AiConversationDetail {
   return {
     conversation: mapAiConversationSummary(raw.conversation),
@@ -4966,7 +4949,7 @@ function mapAttachment(raw: RawAttachment): AttachmentMetadata {
   }
 }
 
-export function valueRecord(value: unknown): Record<string, unknown> {
+function valueRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? value as Record<string, unknown> : {}
 }
 

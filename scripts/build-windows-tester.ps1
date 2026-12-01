@@ -421,9 +421,15 @@ try {
     if ($NodeArchitecture -ne 'x64') {
         throw "The Tester requires x64 Node.js, got $NodeArchitecture"
     }
-    Invoke-Native -FilePath $NodeExe -Arguments @($CorepackJs, 'prepare', 'pnpm@11.5.0', '--activate') -Step 'activate pnpm 11.5.0'
+    Push-Location -LiteralPath (Join-Path $RepoRoot 'ui')
+    try {
+        $PnpmSpec = (Get-Content -LiteralPath 'package.json' -Raw -Encoding UTF8 | ConvertFrom-Json).packageManager
+        Invoke-Native -FilePath $NodeExe -Arguments @($CorepackJs, 'prepare', '--activate') -Step 'activate pinned pnpm'
+    } finally {
+        Pop-Location
+    }
     $PnpmVersion = (Invoke-NativeCapture -FilePath $NodeExe -Arguments @($PnpmJs, '--version') -Step 'pnpm version').Stdout
-    if ($PnpmVersion -ne '11.5.0') { throw "pnpm 11.5.0 is required, got $PnpmVersion" }
+    if ("pnpm@$PnpmVersion" -cne $PnpmSpec) { throw "Expected $PnpmSpec, got pnpm@$PnpmVersion" }
 
     Invoke-Native -FilePath $NodeExe -Arguments @($PnpmJs, '--dir', 'ui', 'install', '--frozen-lockfile') -Step 'pnpm install'
     Invoke-Native -FilePath $CargoExe -Arguments @('fmt', '--all', '--', '--check') -Step 'cargo fmt'

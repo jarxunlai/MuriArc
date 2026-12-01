@@ -4,7 +4,7 @@ Builds a production-mode MuriArc Windows desktop installer and signed updater ar
 
 .DESCRIPTION
 Runs from a clean Windows checkout at the exact freshly fetched canonical
-origin/main commit, pins pnpm 11.5.0, always executes every release check,
+origin/main commit, uses the pinned UI package manager, always executes every release check,
 and publishes MSI/NSIS artifacts plus SHA-256 evidence outside the repository.
 
 No AI model is downloaded or invoked by this script.
@@ -177,12 +177,18 @@ try {
     & $CorepackExe --version
     Assert-CommandSucceeded 'corepack --version' $?
 
-    & $CorepackExe prepare pnpm@11.5.0 --activate
-    Assert-CommandSucceeded 'activate pnpm 11.5.0' $?
+    Push-Location -LiteralPath (Join-Path $RepoRoot 'ui')
+    try {
+        $PnpmSpec = (Get-Content -LiteralPath 'package.json' -Raw -Encoding UTF8 | ConvertFrom-Json).packageManager
+        & $CorepackExe prepare --activate
+        Assert-CommandSucceeded 'activate pinned pnpm' $?
+    } finally {
+        Pop-Location
+    }
     $PnpmVersion = (& $PnpmExe --version).Trim()
     Assert-CommandSucceeded 'pnpm --version' $?
-    if ($PnpmVersion -ne '11.5.0') {
-        throw "pnpm 11.5.0 is required, got $PnpmVersion"
+    if ("pnpm@$PnpmVersion" -cne $PnpmSpec) {
+        throw "Expected $PnpmSpec, got pnpm@$PnpmVersion"
     }
 
     & $PnpmExe --dir ui install --frozen-lockfile

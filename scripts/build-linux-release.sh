@@ -134,7 +134,7 @@ evidence="$output_root/evidence"
 mkdir -p "$staging" "$artifacts" "$evidence"
 
 corepack enable
-corepack prepare pnpm@11.5.0 --activate
+(cd ui && corepack prepare --activate)
 pnpm --dir ui install --frozen-lockfile
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings

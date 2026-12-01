@@ -5,15 +5,15 @@ use muriarc_ai::{
     AiExportFormat, AiExportResource, AiSourceImportKind, Citation, DomainToolOutput,
     DomainToolRequest, DraftKind, ExportCreateArguments, FieldChange, ImportCommitDraftArguments,
     ImportCommitDraftPayload, ImportDraftPreviewSummary, ImportPreviewArguments, ProposalActor,
-    SOURCE_IMPORT_JOB_BINDING_KEY, SourceImportJobBinding, SourceImportPreviewArguments,
-    ToolExecutionError, ToolName, WriteDraft, valid_sha256,
+    SourceImportJobBinding, SourceImportPreviewArguments, ToolExecutionError, ToolName, WriteDraft,
+    valid_sha256,
 };
 use muriarc_core::{
     Actor, ActorType, AiConversationSourceStatus, AiImportResolution, AiOperationStore,
-    ApprovalDecision as StoredApprovalDecision, AuditContext, EntityType, ImportCommitResult,
-    ImportSourceArchive, Job, JobKind, JobStatus, LOCAL_LAB_ID, LOCAL_USER_ID, MuriArcStore,
-    ProvenanceFilter, RecordMeta, StoreError, ToolRunStatus, WorkspaceStore, WriteSource,
-    canonical_import_receipt, completed_ai_import_tool_run,
+    ApprovalDecision as StoredApprovalDecision, AuditContext, EntityType, ImportCommitResult, Job,
+    JobKind, JobStatus, LOCAL_LAB_ID, LOCAL_USER_ID, MuriArcStore, ProvenanceFilter, RecordMeta,
+    StoreError, ToolRunStatus, WorkspaceStore, WriteSource, canonical_import_receipt,
+    completed_ai_import_tool_run,
 };
 use muriarc_data::{
     AiSourceImportValidationError, AnimalImportPreviewResponse, ArtifactKind, ArtifactMetadata,
@@ -145,14 +145,7 @@ impl DesktopAiDataTools {
             .await
             .map_err(map_store_error)?
         {
-            ensure_source_import_job(
-                &existing,
-                access,
-                project_id,
-                &idempotency_key,
-                &binding,
-                false,
-            )?;
+            binding.validate_job(&existing, access, project_id, &idempotency_key, false)?;
             return self.source_import_output(&existing, &binding).await;
         }
 
@@ -181,19 +174,12 @@ impl DesktopAiDataTools {
                     .await
                     .map_err(map_store_error)?
             {
-                ensure_source_import_job(
-                    &existing,
-                    access,
-                    project_id,
-                    &idempotency_key,
-                    &binding,
-                    false,
-                )?;
+                binding.validate_job(&existing, access, project_id, &idempotency_key, false)?;
                 return self.source_import_output(&existing, &binding).await;
             }
             return Err(map_store_error(error));
         }
-        ensure_source_import_job(&job, access, project_id, &idempotency_key, &binding, true)?;
+        binding.validate_job(&job, access, project_id, &idempotency_key, true)?;
 
         let operation = async {
             self.data
@@ -224,7 +210,7 @@ impl DesktopAiDataTools {
 
         match operation {
             Ok(preview) => {
-                let result = source_import_job_result(&preview, &binding)?;
+                let result = binding.job_result(&preview)?;
                 if transition_job(
                     self.data.store_ref(),
                     &mut job,
@@ -267,22 +253,19 @@ impl DesktopAiDataTools {
         job: &Job,
         expected_binding: &SourceImportJobBinding,
     ) -> Result<DomainToolOutput, ToolExecutionError> {
-        let stored_binding = source_import_binding(job)?;
-        if &stored_binding != expected_binding {
-            return Err(rejected("source_import_job_conflict"));
-        }
+        expected_binding.require_match(job)?;
         let (_, mut preview) = self.pending_preview(job).await?;
         let preview_object = preview
             .as_object_mut()
             .ok_or(ToolExecutionError::Unavailable)?;
-        preview_object.insert("source_id".to_owned(), json!(stored_binding.source_id));
+        preview_object.insert("source_id".to_owned(), json!(expected_binding.source_id));
         Ok(DomainToolOutput::read(
             preview,
             vec![
                 Citation::new(
                     EntityType::AiConversationSource,
-                    stored_binding.source_id,
-                    Some(stored_binding.source_revision),
+                    expected_binding.source_id,
+                    Some(expected_binding.source_revision),
                 ),
                 Citation::new(EntityType::Job, job.id, Some(job.meta.revision)),
             ],
@@ -741,7 +724,7 @@ impl DesktopAiDataTools {
         job: &Job,
         receipt: &ImportCommitResult,
     ) -> Result<(), ToolExecutionError> {
-        let Some(binding) = optional_source_import_binding(job)? else {
+        let Some(binding) = SourceImportJobBinding::from_job(job)? else {
             return Ok(());
         };
         let source = self
@@ -895,9 +878,11 @@ impl AiDataToolBackend for DesktopAiDataTools {
 
         // The normal DataFiles confirmation is the single owner of parse/plan/
         // transaction rules. This adapter only revalidates the immutable binding.
-        let source_binding = optional_source_import_binding(&job)?;
+        let source_binding = SourceImportJobBinding::from_job(&job)?;
         let confirm_options = ImportConfirmOptions {
-            source_archive: source_binding.as_ref().map(import_source_archive),
+            source_archive: source_binding
+                .as_ref()
+                .map(SourceImportJobBinding::archive_intent),
             ai_resolution: Some(resolution.clone()),
         };
         let receipt = if job.project_id.is_some() {
@@ -933,97 +918,6 @@ impl AiDataToolBackend for DesktopAiDataTools {
             result: serde_json::to_value(receipt).map_err(|_| ToolExecutionError::Unavailable)?,
         })
     }
-}
-
-fn source_import_job_result(
-    preview: &AnimalImportPreviewResponse,
-    binding: &SourceImportJobBinding,
-) -> Result<Value, ToolExecutionError> {
-    let mut result = serde_json::to_value(preview).map_err(|_| ToolExecutionError::Unavailable)?;
-    result
-        .as_object_mut()
-        .ok_or(ToolExecutionError::Unavailable)?
-        .insert(
-            SOURCE_IMPORT_JOB_BINDING_KEY.to_owned(),
-            serde_json::to_value(binding).map_err(|_| ToolExecutionError::Unavailable)?,
-        );
-    Ok(result)
-}
-
-fn source_import_binding(job: &Job) -> Result<SourceImportJobBinding, ToolExecutionError> {
-    let binding = job
-        .result
-        .as_ref()
-        .and_then(|value| value.get(SOURCE_IMPORT_JOB_BINDING_KEY))
-        .cloned()
-        .ok_or_else(|| rejected("source_import_job_conflict"))?;
-    let binding: SourceImportJobBinding =
-        serde_json::from_value(binding).map_err(|_| rejected("source_import_job_conflict"))?;
-    if binding.validate() {
-        Ok(binding)
-    } else {
-        Err(rejected("source_import_job_conflict"))
-    }
-}
-
-fn optional_source_import_binding(
-    job: &Job,
-) -> Result<Option<SourceImportJobBinding>, ToolExecutionError> {
-    let Some(value) = job
-        .result
-        .as_ref()
-        .and_then(|value| value.get(SOURCE_IMPORT_JOB_BINDING_KEY))
-        .cloned()
-    else {
-        return Ok(None);
-    };
-    let binding: SourceImportJobBinding =
-        serde_json::from_value(value).map_err(|_| rejected("source_import_job_conflict"))?;
-    if binding.validate() {
-        Ok(Some(binding))
-    } else {
-        Err(rejected("source_import_job_conflict"))
-    }
-}
-
-fn import_source_archive(binding: &SourceImportJobBinding) -> ImportSourceArchive {
-    ImportSourceArchive {
-        source_id: binding.source_id,
-        expected_revision: binding.source_revision,
-        attachment_id: binding.attachment_id,
-        expected_attachment_revision: binding.attachment_revision,
-        conversation_id: binding.conversation_id,
-        project_id: binding.source_project_id,
-    }
-}
-
-fn ensure_source_import_job(
-    job: &Job,
-    access: &AiDataAccessContext,
-    project_id: Option<Uuid>,
-    idempotency_key: &str,
-    binding: &SourceImportJobBinding,
-    created: bool,
-) -> Result<(), ToolExecutionError> {
-    if job.lab_id != access.lab_id()
-        || job.created_by != access.user_id()
-        || job.project_id != project_id
-        || job.kind != JobKind::Import
-        || job.idempotency_key != idempotency_key
-        || job.cancellation_requested
-    {
-        return Err(rejected("source_import_job_conflict"));
-    }
-    if created {
-        if job.status != JobStatus::Parsing || job.result.is_some() {
-            return Err(rejected("source_import_job_conflict"));
-        }
-    } else if job.status != JobStatus::AwaitingConfirmation
-        || source_import_binding(job)? != *binding
-    {
-        return Err(rejected("source_import_job_conflict"));
-    }
-    Ok(())
 }
 
 fn map_source_validation_error(error: AiSourceImportValidationError) -> ToolExecutionError {

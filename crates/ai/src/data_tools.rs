@@ -2,7 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use muriarc_core::{AiImportResolution, AuditContext};
+use muriarc_core::{
+    AiImportResolution, AuditContext, ImportSourceArchive, Job, JobKind, JobStatus,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -92,12 +94,83 @@ impl SourceImportJobBinding {
     }
 
     pub fn validate(&self) -> bool {
-        self.schema_version == Self::SCHEMA_VERSION
-            && !self.source_id.is_nil()
-            && self.source_revision > 0
-            && !self.attachment_id.is_nil()
-            && self.attachment_revision > 0
-            && !self.conversation_id.is_nil()
+        self.schema_version == Self::SCHEMA_VERSION && self.archive_intent().validate().is_ok()
+    }
+
+    pub fn archive_intent(&self) -> ImportSourceArchive {
+        ImportSourceArchive {
+            source_id: self.source_id,
+            expected_revision: self.source_revision,
+            attachment_id: self.attachment_id,
+            expected_attachment_revision: self.attachment_revision,
+            conversation_id: self.conversation_id,
+            project_id: self.source_project_id,
+        }
+    }
+
+    /// Store the trusted binding alongside (not inside) the public preview fields.
+    pub fn job_result(&self, preview: &impl Serialize) -> Result<Value, ToolExecutionError> {
+        let mut result =
+            serde_json::to_value(preview).map_err(|_| ToolExecutionError::Unavailable)?;
+        result
+            .as_object_mut()
+            .ok_or(ToolExecutionError::Unavailable)?
+            .insert(
+                SOURCE_IMPORT_JOB_BINDING_KEY.to_owned(),
+                serde_json::to_value(self).map_err(|_| ToolExecutionError::Unavailable)?,
+            );
+        Ok(result)
+    }
+
+    /// Ordinary imports have no binding; a present but invalid binding is never ordinary.
+    pub fn from_job(job: &Job) -> Result<Option<Self>, ToolExecutionError> {
+        let Some(value) = job
+            .result
+            .as_ref()
+            .and_then(|v| v.get(SOURCE_IMPORT_JOB_BINDING_KEY))
+        else {
+            return Ok(None);
+        };
+        let binding =
+            Self::deserialize(value).map_err(|_| rejected("source_import_job_conflict"))?;
+        if binding.validate() {
+            Ok(Some(binding))
+        } else {
+            Err(rejected("source_import_job_conflict"))
+        }
+    }
+
+    pub fn require_match(&self, job: &Job) -> Result<(), ToolExecutionError> {
+        if Self::from_job(job)?.as_ref() == Some(self) {
+            Ok(())
+        } else {
+            Err(rejected("source_import_job_conflict"))
+        }
+    }
+
+    /// A new job must be pristine; an idempotent replay must match its stored binding.
+    pub fn validate_job(
+        &self,
+        job: &Job,
+        access: &AiDataAccessContext,
+        project_id: Option<Uuid>,
+        idempotency_key: &str,
+        created: bool,
+    ) -> Result<(), ToolExecutionError> {
+        if job.lab_id != access.lab_id()
+            || job.created_by != access.user_id()
+            || job.project_id != project_id
+            || job.kind != JobKind::Import
+            || job.idempotency_key != idempotency_key
+            || job.cancellation_requested
+        {
+            return Err(rejected("source_import_job_conflict"));
+        }
+        match (created, job.status) {
+            (true, JobStatus::Parsing) if job.result.is_none() => Ok(()),
+            (false, JobStatus::AwaitingConfirmation) => self.require_match(job),
+            _ => Err(rejected("source_import_job_conflict")),
+        }
     }
 }
 
@@ -497,6 +570,148 @@ pub trait AiDataToolBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source_import_job() -> (SourceImportJobBinding, Job) {
+        let project = Some(Uuid::new_v4());
+        let binding = SourceImportJobBinding::new(
+            Uuid::new_v4(),
+            2,
+            project,
+            Uuid::new_v4(),
+            3,
+            Uuid::new_v4(),
+        );
+        let job = Job {
+            id: Uuid::new_v4(),
+            lab_id: Uuid::new_v4(),
+            created_by: Uuid::new_v4(),
+            project_id: project,
+            kind: JobKind::Import,
+            status: JobStatus::Parsing,
+            idempotency_key: "source-import-test".into(),
+            progress_current: 0,
+            progress_total: Some(3),
+            result: None,
+            error_report: None,
+            cancellation_requested: false,
+            meta: muriarc_core::RecordMeta::new(Utc::now()),
+        };
+        (binding, job)
+    }
+
+    #[test]
+    fn source_import_binding_round_trips_without_changing_the_preview_or_wire_shape() {
+        let (binding, mut job) = source_import_job();
+        let result = binding
+            .job_result(&serde_json::json!({"rows": 10}))
+            .unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "rows": 10,
+                "_muriarc_ai_source_binding": {
+                    "schema_version": 1, "source_id": binding.source_id,
+                    "source_revision": 2, "source_project_id": job.project_id,
+                    "attachment_id": binding.attachment_id, "attachment_revision": 3,
+                    "conversation_id": binding.conversation_id,
+                }
+            })
+        );
+        job.result = Some(result);
+        assert_eq!(
+            SourceImportJobBinding::from_job(&job),
+            Ok(Some(binding.clone()))
+        );
+        assert_eq!(
+            binding.archive_intent(),
+            ImportSourceArchive {
+                source_id: binding.source_id,
+                expected_revision: 2,
+                attachment_id: binding.attachment_id,
+                expected_attachment_revision: 3,
+                conversation_id: binding.conversation_id,
+                project_id: job.project_id,
+            }
+        );
+        assert_eq!(
+            binding.job_result(&Value::Null),
+            Err(ToolExecutionError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn source_import_binding_distinguishes_ordinary_missing_and_invalid_metadata() {
+        let (binding, mut job) = source_import_job();
+        job.result = Some(serde_json::json!({"rows": 10}));
+        assert_eq!(SourceImportJobBinding::from_job(&job), Ok(None));
+        assert_eq!(
+            binding.require_match(&job),
+            Err(rejected("source_import_job_conflict"))
+        );
+
+        let mut unknown_version = serde_json::to_value(&binding).unwrap();
+        unknown_version["schema_version"] = Value::from(2);
+        let mut stale_revision = serde_json::to_value(&binding).unwrap();
+        stale_revision["source_revision"] = Value::from(0);
+        for value in [Value::Null, unknown_version, stale_revision] {
+            job.result = Some(serde_json::json!({ (SOURCE_IMPORT_JOB_BINDING_KEY): value }));
+            assert_eq!(
+                SourceImportJobBinding::from_job(&job),
+                Err(rejected("source_import_job_conflict"))
+            );
+        }
+    }
+
+    #[test]
+    fn source_import_job_requires_pristine_creation_or_matching_pending_replay() {
+        let (binding, mut job) = source_import_job();
+        let access = AiDataAccessContext::none(job.lab_id, job.created_by);
+        let project = job.project_id;
+        let key = job.idempotency_key.clone();
+        let check = |job: &Job, created| binding.validate_job(job, &access, project, &key, created);
+        let conflict = Err(rejected("source_import_job_conflict"));
+        assert_eq!(check(&job, true), Ok(()));
+        assert_eq!(check(&job, false), conflict);
+        job.result = Some(binding.job_result(&serde_json::json!({})).unwrap());
+        assert_eq!(check(&job, true), conflict);
+        job.status = JobStatus::AwaitingConfirmation;
+        assert_eq!(check(&job, false), Ok(()));
+        for changed in [
+            Job {
+                lab_id: Uuid::nil(),
+                ..job.clone()
+            },
+            Job {
+                created_by: Uuid::nil(),
+                ..job.clone()
+            },
+            Job {
+                project_id: None,
+                ..job.clone()
+            },
+            Job {
+                kind: JobKind::Export,
+                ..job.clone()
+            },
+            Job {
+                idempotency_key: String::new(),
+                ..job.clone()
+            },
+            Job {
+                cancellation_requested: true,
+                ..job.clone()
+            },
+            Job {
+                status: JobStatus::Completed,
+                ..job.clone()
+            },
+        ] {
+            assert_eq!(check(&changed, false), conflict);
+        }
+        job.result.as_mut().unwrap()[SOURCE_IMPORT_JOB_BINDING_KEY]["attachment_revision"] =
+            Value::from(4);
+        assert_eq!(check(&job, false), conflict);
+    }
 
     fn valid_import_preview() -> ImportDraftPreviewSummary {
         ImportDraftPreviewSummary {

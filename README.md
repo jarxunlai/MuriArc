@@ -10,9 +10,24 @@
 
 ## Product positioning
 
-MuriArc is an animal lifecycle, breeding, experiment-data, and AI-service management platform for research settings. It connects cages, animals, pedigrees, breeding facts, experiments, observations, measurements, samples, attachments, Audit, and Provenance through explicit domain relationships instead of unconstrained tables or raw SQL.
+MuriArc helps a lab manage cages, follow each animal through breeding and experiments, and link its measurements, samples and attachments. AI can query existing records; research signing and high-risk writes still require human confirmation.
 
 MuriArc is independently developed and maintained by `jarxunlai`, with AI-assisted engineering implementation. AI is not a legal author or copyright holder.
+
+## Quick start
+
+For an individual Windows trial, use Desktop. To share records across a lab, use Server. Joining an existing lab? Ask its administrator for the address and an account; you do not need to deploy another server.
+
+> [!WARNING]
+> Both Tester deliveries are unsigned, not for production, and not formal RC evidence. The Server Tester is `linux/amd64`, defaults to an empty database, and loads synthetic standard-v1 only through explicit `init-demo`. It is not supported on the public Internet.
+
+| Entry | Use it when | Start here |
+| --- | --- | --- |
+| **Windows Desktop Tester** | One researcher wants a local Windows app with synthetic standard-v1 data | [Download Windows Tester](https://github.com/jarxunlai/MuriArc/releases/tag/tester-v1.0.0-standard-v1-fd6f4c3e25df) and read [Configuration](docs/CONFIGURATION.md#3-windows-desktop-first-start) |
+| **Server Docker Tester** | One or more users want to evaluate the shared Web UI on a trusted local machine, LAN, or VPN | [Find the latest Server Tester prerelease](https://github.com/jarxunlai/MuriArc/releases) and read [Configuration](docs/CONFIGURATION.md#4-server-docker-prerequisites) |
+| **Developer source build** | You are changing or reviewing MuriArc | Follow [Environments](docs/ENVIRONMENTS.md) and [Server deployment](docs/DEPLOYMENT.md) |
+
+The complete bilingual setup, environment-variable, Root account, AI Provider, backup, recovery, and troubleshooting instructions live in the **[Configuration guide](docs/CONFIGURATION.md)**. GitHub release files and container images are separate parts of the Server Tester: download the small Compose ZIP, then its built-in verifier pulls the public digest-pinned GHCR image. No floating `latest` tag is published.
 
 ## Release status
 
@@ -53,22 +68,7 @@ Desktop is not delivered through VNC/noVNC or a browser desktop. Server is not a
 
 See [Security](docs/SECURITY.md) for the complete trust model.
 
-## Quick start
-
-Choose the runtime before downloading or configuring anything:
-
-| Entry | Use it when | Start here |
-| --- | --- | --- |
-| **Windows Desktop Tester** | One researcher wants a local Windows app with synthetic standard-v1 data | [Download Windows Tester](https://github.com/jarxunlai/MuriArc/releases/tag/tester-v1.0.0-standard-v1-fd6f4c3e25df) and read [Configuration](docs/CONFIGURATION.md#windows-desktop-first-start) |
-| **Server Docker Tester** | One or more users want to evaluate the shared Web UI on a trusted local machine, LAN, or VPN | [Find the latest Server Tester prerelease](https://github.com/jarxunlai/MuriArc/releases) and read [Configuration](docs/CONFIGURATION.md#server-docker-prerequisites) |
-| **Developer source build** | You are changing or reviewing MuriArc | Follow [Environments](docs/ENVIRONMENTS.md) and [Server deployment](docs/DEPLOYMENT.md) |
-
-> [!WARNING]
-> Both Tester deliveries are unsigned, not for production, and not formal RC evidence. The Server Tester is `linux/amd64`, defaults to an empty database, and loads synthetic standard-v1 only through explicit `init-demo`. It is not supported on the public Internet.
-
-The complete bilingual setup, environment-variable, Root account, AI Provider, backup, recovery, and troubleshooting instructions live in the **[Configuration guide](docs/CONFIGURATION.md)**. GitHub release files and container images are separate parts of the Server Tester: download the small Compose ZIP, then its built-in verifier pulls the public digest-pinned GHCR image. No floating `latest` tag is published.
-
-### Developer prerequisites and verification
+## Developer prerequisites and verification
 
 - Rust `1.88`
 - Node.js `>=22.13`

@@ -5283,6 +5283,19 @@ where
         "a failed rebind attempt must not append an audit record"
     );
 
+    // A malformed conversation fails before grant or database reference checks.
+    let mut invalid_title = atomic_conversation.clone();
+    invalid_title.id = uuid::Uuid::new_v4();
+    invalid_title.title = "研".repeat(257);
+    let mut invalid_grant = initial_ask_grant(&invalid_title, now);
+    invalid_grant.batch_limit = 0;
+    assert!(matches!(
+        store.create_ai_conversation_with_autonomy(&invalid_title, &invalid_grant, &audit).await,
+        Err(StoreError::Validation(reason)) if reason ==
+            "new AI conversations require a valid immutable model profile binding and a 1-256 character title"
+    ));
+    assert_atomic_ai_start_absent(store, &invalid_title, &invalid_grant, "invalid title").await;
+
     let mut rejected_starts = Vec::new();
 
     let mut unavailable_model_conversation = atomic_conversation.clone();
@@ -5922,7 +5935,7 @@ where
                 &audit,
             )
             .await,
-        Err(StoreError::Validation(_))
+        Err(StoreError::Validation(reason)) if reason == "every awaiting AI tool run must have exactly one approval"
     ));
     assert!(matches!(
         store.get_tool_run(missing_approval_tool.id).await,

@@ -190,8 +190,8 @@ onUnmounted(releaseLocalPreviews)
               <strong>{{ statusLabel(draft.status) }}</strong>
               <small>
                 {{ draft.evidence.length }} 张证据
-                · 模型 v{{ draft.modelTrace?.profileVersion ?? '—' }}
-                · revision {{ draft.revision }}
+                · 模型配置 v{{ draft.modelTrace?.profileVersion ?? '—' }}
+                · 草稿版本 {{ draft.revision }}
               </small>
             </div>
             <n-tag
@@ -209,7 +209,7 @@ onUnmounted(releaseLocalPreviews)
             />
           </div>
           <p v-if="draft.status === 'pending_approval'">
-            请回到对应实验的“录入实验数据”窗口编辑并批准；此页面不会绕过当前数据单元确认。
+            请回到对应实验的“录入实验数据”窗口核对候选值，编辑后由你决定是否批准。此页仅供查看。
           </p>
         </article>
         <n-empty v-if="!drafts.length" description="尚无图片识别候选" />

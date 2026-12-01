@@ -6,6 +6,7 @@ import {
   NForm,
   NFormItem,
   NInput,
+  NPopconfirm,
   NSelect,
   NSwitch,
   NTag,
@@ -27,15 +28,7 @@ const loading = ref(false)
 const policySaving = ref(false)
 const endpointSaving = ref(false)
 const diagnostics = ref<AiDiagnostics>()
-const settings = reactive<AiLabSettings>({
-  enabled: true,
-  customUrlApprovalRequired: true,
-  configuredUserCount: 0,
-  enabledUserCount: 0,
-  visionUserCount: 0,
-  revision: 0,
-  maxAutonomyMode: 'full',
-})
+const settings = ref<AiLabSettings>()
 const endpoints = ref<AiProviderEndpoint[]>([])
 const presets = ref<AiProviderPreset[]>([])
 const editingId = ref<string>()
@@ -55,6 +48,8 @@ const autonomyOptions = [
   { label: 'Auto', value: 'auto' },
   { label: 'Full', value: 'full' },
 ]
+const endpointToDisableOnSave = computed(() => !draft.enabled && editingId.value
+  ? endpoints.value.find((item) => item.id === editingId.value && item.enabled) : undefined)
 const enabledEndpointCount = computed(() => endpoints.value.filter((item) => item.enabled).length)
 
 function errorMessage(error: unknown) {
@@ -82,10 +77,11 @@ async function load() {
       gateway.listAiProviderPresets?.(),
     ])
     diagnostics.value = loadedDiagnostics
-    if (loadedSettings) Object.assign(settings, loadedSettings)
+    settings.value = loadedSettings
     endpoints.value = loadedEndpoints ?? []
     presets.value = loadedPresets ?? []
   } catch (error) {
+    settings.value = undefined
     msg.error(`无法读取 AI 管理状态：${errorMessage(error)}`)
   } finally {
     loading.value = false
@@ -93,14 +89,14 @@ async function load() {
 }
 
 async function savePolicy() {
-  if (!gateway.saveAiLabSettings) return
+  if (!settings.value || loading.value || policySaving.value || !gateway.saveAiLabSettings) return
   policySaving.value = true
   try {
-    Object.assign(settings, await gateway.saveAiLabSettings({
-      enabled: settings.enabled,
-      customUrlApprovalRequired: settings.customUrlApprovalRequired,
-      maxAutonomyMode: settings.maxAutonomyMode,
-    }))
+    settings.value = await gateway.saveAiLabSettings({
+      enabled: settings.value.enabled,
+      customUrlApprovalRequired: settings.value.customUrlApprovalRequired,
+      maxAutonomyMode: settings.value.maxAutonomyMode,
+    })
     msg.success('实验室 AI 策略已保存')
   } catch (error) {
     msg.error(`保存策略失败：${errorMessage(error)}`)
@@ -122,7 +118,7 @@ function editEndpoint(endpoint: AiProviderEndpoint) {
 }
 
 async function saveEndpoint() {
-  if (!gateway.saveAiProviderEndpoint) return
+  if (endpointSaving.value || !gateway.saveAiProviderEndpoint) return
   const input = {
     enabled: draft.enabled,
     providerKind: draft.providerKind,
@@ -148,7 +144,7 @@ async function saveEndpoint() {
 }
 
 async function disableEndpoint(endpoint: AiProviderEndpoint) {
-  if (!gateway.disableAiProviderEndpoint || endpoint.builtin) return
+  if (endpointSaving.value || !gateway.disableAiProviderEndpoint || endpoint.builtin || !endpoint.enabled) return
   endpointSaving.value = true
   try {
     await gateway.disableAiProviderEndpoint(endpoint.id)
@@ -179,18 +175,18 @@ onMounted(load)
     <section class="cards">
       <article class="surface">
         <span>运行时</span>
-        <strong>{{ diagnostics?.runtimeConfigured ? '已配置' : '未配置' }}</strong>
-        <small>master key 仅显示状态</small>
+        <strong>{{ diagnostics ? (diagnostics.runtimeConfigured ? '已配置' : '未配置') : '—' }}</strong>
+        <small>只显示密钥配置状态，不显示密钥内容</small>
       </article>
       <article class="surface">
         <span>用户配置</span>
-        <strong>{{ settings.enabledUserCount }} / {{ settings.configuredUserCount }}</strong>
+        <strong>{{ settings?.enabledUserCount ?? '—' }} / {{ settings?.configuredUserCount ?? '—' }}</strong>
         <small>已启用 / 已配置</small>
       </article>
       <article class="surface">
         <span>视觉用户</span>
-        <strong>{{ settings.visionUserCount }}</strong>
-        <small>启用 supports_vision</small>
+        <strong>{{ settings?.visionUserCount ?? '—' }}</strong>
+        <small>已启用图像识别的用户</small>
       </article>
       <article class="surface">
         <span>Provider 预设</span>
@@ -204,7 +200,7 @@ onMounted(load)
       </article>
     </section>
 
-    <section class="policy surface">
+    <section v-if="settings" class="policy surface">
       <div class="section-title">
         <h2>实验室 AI 策略</h2>
       </div>
@@ -224,6 +220,12 @@ onMounted(load)
         <template #icon><Save :size="16" /></template>
         保存策略
       </n-button>
+    </section>
+
+    <section v-else class="policy surface" role="status">
+      <h2>实验室 AI 策略</h2>
+      <p>{{ loading ? '正在读取策略…' : '尚未取得实验室当前策略，无法编辑。' }}</p>
+      <n-button v-if="!loading && gateway.getAiLabSettings" secondary @click="load">重新读取</n-button>
     </section>
 
     <section class="preset-catalog surface">
@@ -262,7 +264,15 @@ onMounted(load)
         </n-form-item>
       </n-form>
       <div class="button-row">
-        <n-button type="primary" :loading="endpointSaving" :disabled="!gateway.saveAiProviderEndpoint" @click="saveEndpoint">
+        <n-popconfirm v-if="endpointToDisableOnSave" positive-text="确认保存并停用" negative-text="返回编辑" @positive-click="saveEndpoint">
+          <template #trigger>
+            <n-button type="primary" :loading="endpointSaving" :disabled="!gateway.saveAiProviderEndpoint">
+              <template #icon><Save :size="16" /></template>保存并停用
+            </n-button>
+          </template>
+          保存对“{{ endpointToDisableOnSave.label }}”的修改并停用？使用此地址的实验室成员可能无法继续调用模型。
+        </n-popconfirm>
+        <n-button v-else type="primary" :loading="endpointSaving" :disabled="!gateway.saveAiProviderEndpoint" @click="saveEndpoint">
           <template #icon><Save :size="16" /></template>
           保存出口
         </n-button>
@@ -286,7 +296,10 @@ onMounted(load)
         </div>
         <div class="row-actions">
           <n-button v-if="!endpoint.builtin" secondary size="small" :disabled="endpointSaving" @click="editEndpoint(endpoint)">编辑</n-button>
-          <n-button v-if="!endpoint.builtin && endpoint.enabled" secondary type="warning" size="small" :disabled="endpointSaving" @click="disableEndpoint(endpoint)">停用</n-button>
+          <n-popconfirm v-if="!endpoint.builtin && endpoint.enabled && gateway.disableAiProviderEndpoint" positive-text="确认停用" negative-text="保留" @positive-click="disableEndpoint(endpoint)">
+            <template #trigger><n-button secondary type="warning" size="small" :disabled="endpointSaving">停用</n-button></template>
+            停用“{{ endpoint.label }}”？使用此地址的实验室成员可能无法继续调用模型。
+          </n-popconfirm>
         </div>
       </article>
     </section>

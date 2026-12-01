@@ -1,4 +1,5 @@
 import { flushPromises, shallowMount } from '@vue/test-utils'
+import { NPopconfirm } from 'naive-ui'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { AiProviderEndpoint, SaveAiProviderEndpointInput } from '@/services/gateway'
@@ -49,6 +50,56 @@ describe('AiAdminView provider endpoint editing', () => {
     gatewayMock.saveAiProviderEndpoint.mockReset().mockResolvedValue(responsesEndpoint)
     gatewayMock.saveAiLabSettings.mockReset()
     gatewayMock.disableAiProviderEndpoint.mockReset()
+  })
+
+  it('never saves a fabricated policy after a load failure; retry restores the actual settings', async () => {
+    const saved = { enabled: false, customUrlApprovalRequired: true, maxAutonomyMode: 'ask', revision: 9 }
+    gatewayMock.getAiLabSettings.mockRejectedValueOnce(new Error('temporarily unavailable')).mockResolvedValueOnce(saved)
+    gatewayMock.saveAiLabSettings.mockResolvedValue(saved)
+    const wrapper = shallowMount(AiAdminView)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { load(): Promise<void>; savePolicy(): Promise<void> }
+    expect(wrapper.get('.policy').text()).toContain('无法编辑')
+    await vm.savePolicy()
+    expect(gatewayMock.saveAiLabSettings).not.toHaveBeenCalled()
+    await vm.load()
+    await vm.savePolicy()
+    expect(gatewayMock.saveAiLabSettings).toHaveBeenCalledExactlyOnceWith({
+      enabled: false, customUrlApprovalRequired: true, maxAutonomyMode: 'ask',
+    })
+  })
+
+  it('disables a shared endpoint only on explicit confirmation', async () => {
+    const wrapper = shallowMount(AiAdminView)
+    await flushPromises()
+    const confirmation = wrapper.getComponent(NPopconfirm)
+    confirmation.vm.$emit('negative-click')
+    expect(gatewayMock.disableAiProviderEndpoint).not.toHaveBeenCalled()
+    confirmation.vm.$emit('positive-click')
+    await flushPromises()
+    expect(gatewayMock.disableAiProviderEndpoint).toHaveBeenCalledExactlyOnceWith(responsesEndpoint.id)
+  })
+
+  it('requires confirmation before saving edits that turn off an enabled endpoint', async () => {
+    const wrapper = shallowMount(AiAdminView)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as AiAdminVm
+    vm.editEndpoint(responsesEndpoint)
+    vm.draft.enabled = false
+    vm.draft.label = '修改并停用'
+    await wrapper.vm.$nextTick()
+    const editor = wrapper.get('.endpoint-editor')
+    const confirm = editor.getComponent(NPopconfirm)
+    confirm.vm.$emit('negative-click')
+    expect(gatewayMock.saveAiProviderEndpoint).not.toHaveBeenCalled()
+    expect(vm.draft.label).toBe('修改并停用')
+    confirm.vm.$emit('positive-click')
+    await flushPromises()
+    expect(gatewayMock.saveAiProviderEndpoint).toHaveBeenCalledExactlyOnceWith({
+      enabled: false, providerKind: 'open_ai_compatible', protocol: 'openai_responses',
+      label: '修改并停用', baseUrl: responsesEndpoint.baseUrl,
+    }, responsesEndpoint.id)
+    expect(gatewayMock.disableAiProviderEndpoint).not.toHaveBeenCalled()
   })
 
   it('preserves a non-default protocol when only the endpoint label changes', async () => {

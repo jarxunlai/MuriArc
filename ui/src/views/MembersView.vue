@@ -441,7 +441,7 @@ watch(currentProjectId, () => {
 
 <template>
   <div class="page members-page">
-    <PageHeader title="成员管理" :description="projectAdminMode ? '管理当前项目成员及项目角色；不能修改实验室账号或其他项目。' : '按 Environment Root、LabAdmin 与项目层级管理共享实验室账号。'">
+    <PageHeader title="成员管理" :description="projectAdminMode ? '管理当前项目成员及项目角色；不能修改实验室账号或其他项目。' : '管理实验室账号、角色以及成员可以访问的项目。'">
       <template #actions>
         <n-button secondary :loading="loading" @click="load"><template #icon><RefreshCw :size="16" /></template>刷新</n-button>
         <n-button v-if="labAdminMode" type="primary" :disabled="!available" @click="createOpen = true"><template #icon><UserPlus :size="16" /></template>新建成员</n-button>
@@ -450,8 +450,8 @@ watch(currentProjectId, () => {
 
     <n-alert type="info" :bordered="false" class="security-alert">
       {{ projectAdminMode
-        ? '项目权限变更要求当前密码并写入审计；最后一名有效 ProjectAdmin 不能被移除或降级。'
-        : '账号治理要求当前管理员密码。只有 Environment Root 能创建或治理 LabAdmin；管理员永远不能查看任何用户的现有密码。' }}
+        ? '项目权限变更要求当前密码并写入审计；最后一名有效项目管理员 不能被移除或降级。'
+        : '账号治理要求当前管理员密码。只有环境管理员能创建或管理实验室管理员；管理员永远不能查看任何用户的现有密码。' }}
     </n-alert>
 
     <section class="toolbar surface">
@@ -539,7 +539,7 @@ watch(currentProjectId, () => {
     </n-modal>
 
     <n-modal :show="Boolean(resetTarget)" preset="card" title="强制重置密码" class="confirm-card" :mask-closable="!resetSaving" @update:show="(show: boolean) => { if (!show) closePasswordReset() }">
-      <n-alert type="warning" :bordered="false" class="reset-alert">重置会立即撤销该用户全部 Session 与 external token，并要求下次登录修改临时密码。管理员不能查看原密码。</n-alert>
+      <n-alert type="warning" :bordered="false" class="reset-alert">重置会立即撤销该用户全部登录会话和外部访问令牌，并要求下次登录修改临时密码。管理员不能查看原密码。</n-alert>
       <n-form label-placement="top">
         <n-form-item label="新临时密码"><n-input v-model:value="resetTemporaryPassword" type="password" show-password-on="click" autocomplete="new-password" maxlength="1024" /></n-form-item>
         <div class="password-strength"><span>建议强度：{{ resetPasswordStrength.label }}</span><n-progress type="line" :show-indicator="false" :percentage="resetPasswordStrength.percentage" :status="resetPasswordStrength.status" /></div>

@@ -5,18 +5,18 @@ use muriarc_core::{
     ActorType, AiAutonomyGrant, AiConversation, AiConversationArchiveFilter, AiConversationFilter,
     AiConversationMessage, AiConversationMessageRole, AiConversationUpdate,
     AiExperimentGroupingApplication, AiOperationStore, AnimalEvent, AnimalEventKind, Approval,
-    ApprovalDecision, AuditAction, AuditContext, EntityType, ExperimentStatus,
-    GenotypeSnapshotEntry, GenotypingRecord, Measurement, Participation, ProjectStatus, Provenance,
-    ProvenanceSource, RecordMeta, RecordStatus, StoreError, StoreResult, ToolRun, ToolRunStatus,
-    WriteSource, ai_source_ref_safe_audit_snapshot,
+    ApprovalDecision, AuditAction, AuditContext, EntityType, ExperimentStatus, Measurement,
+    Participation, ProjectStatus, Provenance, ProvenanceSource, RecordMeta, RecordStatus,
+    StoreError, StoreResult, ToolRun, ToolRunStatus, WriteSource,
+    ai_source_ref_safe_audit_snapshot,
 };
 use sqlx::{Postgres, QueryBuilder, Row, postgres::PgRow};
 use uuid::Uuid;
 
 use super::{
-    GENOTYPING_RECORD_COLUMNS, PgTransaction, PostgresStore, append_derived_animal_event, encode,
-    insert_measurement, insert_provenance, lock_and_reject_duplicate_measurement, map_sqlx, meta,
-    snapshot, validate_measurement_relationships, write_audit,
+    PgTransaction, PostgresStore, append_derived_animal_event, encode, insert_measurement,
+    insert_participation_with_snapshot, insert_provenance, lock_and_reject_duplicate_measurement,
+    map_sqlx, meta, snapshot, validate_measurement_relationships, write_audit,
 };
 
 const CONVERSATION_COLUMNS: &str = "id, lab_id, project_id, user_id, title, model_profile_id, model_profile_version, legacy_read_only, pinned_at, archived_at, created_at, updated_at, deleted_at, revision";
@@ -1656,48 +1656,7 @@ impl AiOperationStore for PostgresStore {
 
         let mut applied = Vec::with_capacity(application.participations.len());
         for proposed in &application.participations {
-            let rows = sqlx::query(&format!(
-                "SELECT {GENOTYPING_RECORD_COLUMNS} FROM genotyping_records WHERE animal_id = $1 AND deleted_at IS NULL AND voided_at IS NULL ORDER BY created_at, id"
-            ))
-            .bind(proposed.animal_id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-            let mut latest = BTreeMap::<Uuid, GenotypingRecord>::new();
-            for row in &rows {
-                let record = super::genotyping_record_from_row(row)?;
-                latest.insert(record.genotype_definition_id, record);
-            }
-            let mut participation = proposed.clone();
-            participation.genotype_snapshot = latest
-                .into_values()
-                .map(|record| GenotypeSnapshotEntry {
-                    genotyping_record_id: record.id,
-                    genotype_definition_id: record.genotype_definition_id,
-                    state: record.state,
-                    assessed_at: record.assessed_at,
-                })
-                .collect();
-            let genotype_snapshot = serde_json::to_value(&participation.genotype_snapshot)
-                .map_err(|error| StoreError::Serialization(error.to_string()))?;
-            sqlx::query(
-                "INSERT INTO experiment_participations (id, experiment_id, animal_id, cohort_id, status, enrolled_at, exited_at, genotype_snapshot_json, created_at, updated_at, deleted_at, revision) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-            )
-            .bind(participation.id)
-            .bind(participation.experiment_id)
-            .bind(participation.animal_id)
-            .bind(participation.cohort_id)
-            .bind(encode(&participation.status)?)
-            .bind(participation.enrolled_at)
-            .bind(participation.exited_at)
-            .bind(genotype_snapshot)
-            .bind(participation.meta.created_at)
-            .bind(participation.meta.updated_at)
-            .bind(participation.meta.deleted_at)
-            .bind(participation.meta.revision)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
+            let participation = insert_participation_with_snapshot(&mut tx, proposed).await?;
             write_audit(
                 &mut tx,
                 application.lab_id,

@@ -409,6 +409,54 @@ fn genotype_component_from_row(row: &PgRow) -> StoreResult<GenotypeComponent> {
     })
 }
 
+async fn current_genotyping_records(
+    connection: &mut sqlx::PgConnection,
+    animal_id: Uuid,
+) -> StoreResult<Vec<GenotypingRecord>> {
+    let rows = sqlx::query(&format!(
+        "SELECT {GENOTYPING_RECORD_COLUMNS} FROM genotyping_records WHERE animal_id = $1 AND deleted_at IS NULL AND voided_at IS NULL ORDER BY created_at, id"
+    ))
+    .bind(animal_id)
+    .fetch_all(connection)
+    .await
+    .map_err(map_sqlx)?;
+    current_genotypes_from_ordered_history(rows.iter().map(genotyping_record_from_row))
+}
+
+/// The caller holds the animal's genotyping write lock in this transaction.
+async fn insert_participation_with_snapshot(
+    tx: &mut PgTransaction<'_>,
+    proposed: &Participation,
+) -> StoreResult<Participation> {
+    let mut participation = proposed.clone();
+    participation.genotype_snapshot = current_genotyping_records(tx, proposed.animal_id)
+        .await?
+        .into_iter()
+        .map(GenotypeSnapshotEntry::from)
+        .collect();
+    let genotype_snapshot = serde_json::to_value(&participation.genotype_snapshot)
+        .map_err(|error| StoreError::Serialization(error.to_string()))?;
+    sqlx::query(
+        "INSERT INTO experiment_participations (id, experiment_id, animal_id, cohort_id, status, enrolled_at, exited_at, genotype_snapshot_json, created_at, updated_at, deleted_at, revision) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    )
+    .bind(participation.id)
+    .bind(participation.experiment_id)
+    .bind(participation.animal_id)
+    .bind(participation.cohort_id)
+    .bind(encode(&participation.status)?)
+    .bind(participation.enrolled_at)
+    .bind(participation.exited_at)
+    .bind(genotype_snapshot)
+    .bind(participation.meta.created_at)
+    .bind(participation.meta.updated_at)
+    .bind(participation.meta.deleted_at)
+    .bind(participation.meta.revision)
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx)?;
+    Ok(participation)
+}
+
 fn genotyping_record_from_row(row: &PgRow) -> StoreResult<GenotypingRecord> {
     Ok(GenotypingRecord {
         id: row.try_get("id").map_err(map_sqlx)?,
@@ -4048,58 +4096,7 @@ impl MuriArcStore for PostgresStore {
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx)?;
-        let genotype_rows = sqlx::query(&format!(
-            "SELECT {GENOTYPING_RECORD_COLUMNS} FROM genotyping_records WHERE animal_id = $1 AND deleted_at IS NULL AND voided_at IS NULL ORDER BY created_at, id"
-        ))
-        .bind(participation.animal_id)
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_sqlx)?;
-        let mut latest = BTreeMap::<Uuid, GenotypingRecord>::new();
-        for row in &genotype_rows {
-            let record = genotyping_record_from_row(row)?;
-            latest.insert(record.genotype_definition_id, record);
-        }
-        let mut participation = participation.clone();
-        participation.genotype_snapshot = latest
-            .into_values()
-            .map(|record| GenotypeSnapshotEntry {
-                genotyping_record_id: record.id,
-                genotype_definition_id: record.genotype_definition_id,
-                state: record.state,
-                assessed_at: record.assessed_at,
-            })
-            .collect();
-        let genotype_snapshot = serde_json::to_value(&participation.genotype_snapshot)
-            .map_err(|error| StoreError::Serialization(error.to_string()))?;
-        let mut q = QueryBuilder::<Postgres>::new(
-            "INSERT INTO experiment_participations (id, experiment_id, animal_id, cohort_id, status, enrolled_at, exited_at, genotype_snapshot_json, created_at, updated_at, deleted_at, revision) VALUES (",
-        );
-        q.push_bind(participation.id)
-            .push(", ")
-            .push_bind(participation.experiment_id)
-            .push(", ")
-            .push_bind(participation.animal_id)
-            .push(", ")
-            .push_bind(participation.cohort_id)
-            .push(", ")
-            .push_bind(encode(&participation.status)?)
-            .push(", ")
-            .push_bind(participation.enrolled_at)
-            .push(", ")
-            .push_bind(participation.exited_at)
-            .push(", ")
-            .push_bind(genotype_snapshot)
-            .push(", ")
-            .push_bind(participation.meta.created_at)
-            .push(", ")
-            .push_bind(participation.meta.updated_at)
-            .push(", ")
-            .push_bind(participation.meta.deleted_at)
-            .push(", ")
-            .push_bind(participation.meta.revision)
-            .push(")");
-        q.build().execute(&mut *tx).await.map_err(map_sqlx)?;
+        let participation = insert_participation_with_snapshot(&mut tx, participation).await?;
         write_audit(
             &mut tx,
             lab_id,
@@ -5564,19 +5561,8 @@ impl MuriArcStore for PostgresStore {
         &self,
         animal_id: Uuid,
     ) -> StoreResult<Vec<GenotypingRecord>> {
-        let rows = sqlx::query(&format!(
-            "SELECT {GENOTYPING_RECORD_COLUMNS} FROM genotyping_records WHERE animal_id = $1 AND deleted_at IS NULL AND voided_at IS NULL ORDER BY created_at, id"
-        ))
-        .bind(animal_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
-        let mut latest = BTreeMap::<Uuid, GenotypingRecord>::new();
-        for row in &rows {
-            let record = genotyping_record_from_row(row)?;
-            latest.insert(record.genotype_definition_id, record);
-        }
-        Ok(latest.into_values().collect())
+        let mut connection = self.pool.acquire().await.map_err(map_sqlx)?;
+        current_genotyping_records(&mut connection, animal_id).await
     }
 
     async fn list_current_genotyping_record_overviews(

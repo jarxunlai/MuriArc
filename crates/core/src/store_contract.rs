@@ -7302,10 +7302,29 @@ where
     )
     .unwrap();
     genotype.project_id = Some(project.id);
+    // Use a fresh pair of adjacent UUIDs so even repeated contract runs do
+    // not collide. Insert the greater ID first at the same creation time.
+    genotype.id = uuid::Uuid::from_u128(genotype.id.as_u128() | 1);
     store
         .create_animal_with_genotyping_records(&first, std::slice::from_ref(&genotype), &bootstrap)
         .await
         .unwrap();
+    let mut tied = genotype.clone();
+    tied.id = uuid::Uuid::from_u128(genotype.id.as_u128() - 1);
+    tied.state = GenotypingState::Confirmed;
+    tied.assessed_at = Some(now);
+    store
+        .create_genotyping_record(&tied, &bootstrap)
+        .await
+        .unwrap();
+    let current = store
+        .list_current_genotyping_records(first.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        current.iter().map(|r| (r.id, r.state)).collect::<Vec<_>>(),
+        [(genotype.id, GenotypingState::Expected)]
+    );
     let second = Animal::new_mouse(lab.id, "GRP-002", Sex::Male, now).unwrap();
     store.create_animal(&second, &bootstrap).await.unwrap();
     for animal_id in [first.id, second.id] {
@@ -7380,6 +7399,28 @@ where
             state: GenotypingState::Expected,
             assessed_at: None,
         }]
+    );
+    let empty = applied
+        .iter()
+        .find(|p| p.animal_id != genotype.animal_id)
+        .unwrap();
+    assert!(empty.genotype_snapshot.is_empty());
+
+    let manual_experiment = Experiment::new(lab.id, project.id, "Manual enrollment", now).unwrap();
+    store
+        .create_experiment(&manual_experiment, &bootstrap)
+        .await
+        .unwrap();
+    let manual = store
+        .create_participation(
+            &Participation::enroll(manual_experiment.id, genotype.animal_id, now),
+            &human_audit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        manual.genotype_snapshot,
+        first_participation.genotype_snapshot
     );
     assert_eq!(
         store.get_approval(approval.id).await.unwrap().decision,

@@ -2909,7 +2909,7 @@ describe('browser demo gateway', () => {
     expect((await gateway.listAnimals()).some((animal) => animal.code === 'M-DEMO-DRAFT-1')).toBe(true)
   })
 
-  it('captures enrollment genotype snapshot and appends observation versions', async () => {
+  it('freezes the latest non-voided genotype by creation order when enrolling', async () => {
     const gateway = new DemoGateway()
     const locus = await gateway.createGeneLocus({ symbol: 'Rosa26' })
     const allele = await gateway.createAllele({
@@ -2922,13 +2922,33 @@ describe('browser demo gateway', () => {
         mode: 'transgene_presence', displayOrder: 0,
       }],
     })
-    const record = await gateway.createGenotypingRecord({
-      animalId: 'animal-006', genotypeDefinitionId: definition.id,
-      state: 'confirmed', assessedAt: '2026-07-18T08:00:00Z', method: 'PCR',
+    const input = { animalId: 'animal-006', genotypeDefinitionId: definition.id }
+    const first = await gateway.createGenotypingRecord({
+      ...input, state: 'expected', assessedAt: '2026-07-18T08:00:00Z',
     })
-    const participation = await gateway.enrollAnimal({
-      experimentId: 'exp-001', animalId: 'animal-006',
+    // A backdated assessment is still the latest recorded fact.
+    const second = await gateway.createGenotypingRecord({
+      ...input, state: 'confirmed', assessedAt: '2026-07-10T08:00:00Z',
     })
+    const enrollment = await gateway.enrollAnimal({ experimentId: 'exp-001', animalId: input.animalId })
+    const expectedSnapshot = [{
+      genotypingRecordId: second.id, genotypeDefinitionId: definition.id,
+      state: 'confirmed', assessedAt: second.assessedAt,
+    }]
+    expect(enrollment.genotypeSnapshot).toEqual(expectedSnapshot)
+
+    await gateway.voidGenotypingRecord({
+      recordId: second.id, expectedRevision: second.revision, reason: 'sample mismatch',
+    })
+    const next = await gateway.enrollAnimal({ experimentId: 'exp-003', animalId: input.animalId })
+    expect(next.genotypeSnapshot.map((entry) => entry.genotypingRecordId)).toEqual([first.id])
+    const history = await gateway.listParticipations('demo-project-1', 'exp-001')
+    expect(history.find((entry) => entry.id === enrollment.id)?.genotypeSnapshot).toEqual(expectedSnapshot)
+  })
+
+  it('appends observation versions', async () => {
+    const gateway = new DemoGateway()
+    await gateway.enrollAnimal({ experimentId: 'exp-001', animalId: 'animal-006' })
     const event = await gateway.createExperimentEvent({
       experimentId: 'exp-001', eventKey: 'day_7', label: 'Day 7',
     })
@@ -2947,11 +2967,6 @@ describe('browser demo gateway', () => {
       value: { type: 'number', value: 23.4 }, notes: '复核电子秤读数',
     })
 
-    expect(participation.genotypeSnapshot).toEqual([expect.objectContaining({
-      genotypingRecordId: record.id,
-      genotypeDefinitionId: definition.id,
-      state: 'confirmed',
-    })])
     expect(second.observation.currentValueVersion).toBe(2)
     expect((await gateway.listObservationValues(first.observation.id)).map((value) => value.version))
       .toEqual([1, 2])

@@ -21,6 +21,14 @@ function record(
 }
 
 describe('currentGenotypingRecords', () => {
+  it('breaks creation-time ties by record id, independently of assessment or input order', () => {
+    const at = '2026-07-01T00:00:00Z'
+    const winner = record('record-b', 'definition', at, { assessedAt: '2026-06-01T00:00:00Z' })
+    const other = record('record-a', 'definition', at, { assessedAt: at })
+    expect(currentGenotypingRecords([winner, other])).toEqual([winner])
+    expect(currentGenotypingRecords([other, winner])).toEqual([winner])
+  })
+
   it('keeps the latest non-void record for each definition', () => {
     const rows = currentGenotypingRecords([
       record('record-a1', 'definition-a', '2026-07-01T00:00:00Z'),

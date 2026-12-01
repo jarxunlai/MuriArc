@@ -54,6 +54,7 @@ import type {
   TimelineEvent,
   WorkspaceSettings,
 } from '@/domain/models'
+import { currentGenotypingRecords } from '@/domain/genetics'
 import { defaultAiAutonomy } from '@/domain/aiAutonomy'
 import { isAiSourceImage } from '@/domain/aiFiles'
 import { builtinAiProviderPresets } from './aiProviderPresets'
@@ -1015,17 +1016,13 @@ export class DemoGateway implements MuriArcGateway {
   }
   async enrollAnimal(input: EnrollAnimalInput) {
     await pause(20)
-    const latestByDefinition = new Map<string, GenotypingRecord>()
-    this.store.genotypingRecords
-      .filter((record) => record.animalId === input.animalId)
-      .sort((left, right) => (left.assessedAt ?? left.createdAt).localeCompare(
-        right.assessedAt ?? right.createdAt,
-      ))
-      .forEach((record) => latestByDefinition.set(record.genotypeDefinitionId, record))
+    const currentRecords = currentGenotypingRecords(
+      this.store.genotypingRecords.filter((record) => record.animalId === input.animalId),
+    )
     const participation: Participation = {
       id: crypto.randomUUID(), experimentId: input.experimentId, animalId: input.animalId,
       cohortId: input.cohortId, status: 'enrolled', enrolledAt: new Date().toISOString(),
-      genotypeSnapshot: [...latestByDefinition.values()].map((record) => ({
+      genotypeSnapshot: currentRecords.map((record) => ({
         genotypingRecordId: record.id,
         genotypeDefinitionId: record.genotypeDefinitionId,
         state: record.state,

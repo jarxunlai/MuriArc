@@ -16,10 +16,8 @@ import { useRouter } from 'vue-router'
 import {
   Archive,
   Bot,
-  ChevronRight,
   Database,
   Download,
-  Dna,
   FolderKanban,
   FolderOpen,
   HardDrive,
@@ -28,7 +26,6 @@ import {
   RefreshCw,
   Save,
   ShieldCheck,
-  Users,
 } from '@lucide/vue'
 import { branding } from '@/branding'
 import { currentAuthSession, currentRuntimeCapabilities, gateway } from '@/services/gateway'
@@ -38,13 +35,10 @@ import type {
   LocalStorageStatus,
 } from '@/services/gateway'
 import type { WorkspaceSettings } from '@/domain/models'
+import { useArtifactDownload } from '@/composables/useArtifactDownload'
 import { createDataGateway } from '@/services/dataGateway'
 import { passwordPolicyError, passwordStrength } from '@/services/passwordStrength'
-import {
-  canAdministerAi,
-  canManageMembers as sessionCanManageMembers,
-  hasLabRegistryAccess,
-} from '@/services/projectContext'
+import { hasLabRegistryAccess } from '@/services/projectContext'
 import AiModelProfilesSettings from '@/components/AiModelProfilesSettings.vue'
 import PageHeader from '@/components/PageHeader.vue'
 
@@ -65,7 +59,7 @@ const workspace = reactive<WorkspaceSettings>({
 const loadingWorkspace = ref(false)
 const savingWorkspace = ref(false)
 const loggingOut = ref(false)
-const snapshotting = ref(false)
+const { pendingDownload, downloading: snapshotting, createAndDownload, retryDownload, dismissDownload } = useArtifactDownload(dataGateway)
 const storageStatus = ref<LocalStorageStatus>()
 const storageSelection = ref<LocalStorageSelection>()
 const loadingStorage = ref(false)
@@ -95,8 +89,6 @@ const localStorageAvailable = gateway.mode === 'local'
 const desktopUpdaterAvailable = gateway.mode === 'local'
   && typeof gateway.checkDesktopUpdate === 'function'
   && typeof gateway.applyDesktopUpdate === 'function'
-const canManageMembers = computed(() => gateway.mode === 'remote' && sessionCanManageMembers())
-const canManageLabAi = computed(() => gateway.mode === 'remote' && canAdministerAi())
 const labRegistryAvailable = gateway.mode === 'local' || hasLabRegistryAccess()
 const menu = computed(() => [
   { key: 'workspace', label: '工作空间', icon: Database },
@@ -227,18 +219,8 @@ async function changeAccountPassword() {
   }
 }
 
-async function createSnapshot() {
-  if (snapshotting.value) return
-  snapshotting.value = true
-  try {
-    const artifact = await dataGateway.createSnapshot()
-    await dataGateway.downloadArtifact(artifact)
-    message.success(`校验快照已生成（SHA-256 ${artifact.sha256.slice(0, 12)}…）`)
-  } catch (error) {
-    message.error(`创建快照失败：${errorMessage(error)}`)
-  } finally {
-    snapshotting.value = false
-  }
+function createSnapshot() {
+  return createAndDownload(() => dataGateway.createSnapshot(), '归档快照已生成')
 }
 
 async function loadLocalStorageStatus() {
@@ -388,16 +370,6 @@ onMounted(() => {
   <div class="page settings-page">
     <PageHeader title="设置" description="管理工作空间、账号安全、个人 AI 凭据与数据保护。" />
 
-    <section class="more-links mobile-only">
-      <router-link v-if="labRegistryAvailable" to="/breeding" class="surface"><Dna :size="18" /><span>繁育管理</span><ChevronRight :size="16" /></router-link>
-      <router-link to="/data" class="surface"><Database :size="18" /><span>数据中心</span><ChevronRight :size="16" /></router-link>
-      <router-link to="/library" class="surface"><FolderKanban :size="18" /><span>项目资料库</span><ChevronRight :size="16" /></router-link>
-      <router-link to="/operations" class="surface"><ShieldCheck :size="18" /><span>活动记录</span><ChevronRight :size="16" /></router-link>
-      <router-link to="/ai/images" class="surface"><Bot :size="18" /><span>私人 AI 图片</span><ChevronRight :size="16" /></router-link>
-      <router-link v-if="canManageMembers" to="/members" class="surface"><Users :size="18" /><span>成员管理</span><ChevronRight :size="16" /></router-link>
-      <router-link v-if="canManageLabAi" to="/admin/ai" class="surface"><Bot :size="18" /><span>AI 管理</span><ChevronRight :size="16" /></router-link>
-    </section>
-
     <section class="settings-layout surface">
       <nav aria-label="设置导航">
         <button v-for="item in menu" :key="item.key" type="button" :class="{ active: active === item.key }" @click="active = item.key"><component :is="item.icon" :size="17" /><span>{{ item.label }}</span></button>
@@ -405,14 +377,14 @@ onMounted(() => {
 
       <div class="settings-content">
         <template v-if="active === 'workspace'">
-          <div class="section-heading"><h2>工作空间</h2><p>本地版无需登录，操作者资料用于事件和审计记录。</p></div>
-          <n-alert v-if="!canManageWorkspace" type="info" :bordered="false" class="availability-alert">共享 Server 的实验室与个人资料由账号和权限页管理，当前 Web 出口不会伪造本地设置。</n-alert>
-          <n-form label-placement="top" class="settings-form" :disabled="loadingWorkspace || !canManageWorkspace">
+          <div class="section-heading"><h2>工作空间</h2><p>{{ canManageWorkspace ? '操作者名称用于标记事件和审计记录。' : '这里显示当前工作空间的连接方式。' }}</p></div>
+          <n-alert v-if="!canManageWorkspace" type="info" :bordered="false" class="availability-alert">共享实验室的账号资料在“账号与安全”中管理；实验室名称由管理员维护。</n-alert>
+          <n-form v-if="canManageWorkspace" label-placement="top" class="settings-form" :disabled="loadingWorkspace">
             <n-form-item label="操作者名称"><n-input v-model:value="workspace.operatorName" maxlength="128" /></n-form-item>
             <n-form-item label="实验室显示名称"><n-input v-model:value="workspace.labName" maxlength="128" /></n-form-item>
           </n-form>
-          <div class="mode-info"><span class="status-dot" /><div><strong>{{ gateway.displayName }}</strong><span>{{ gateway.mode === 'local' ? '数据存储在本机 SQLite，完全离线可用。' : '通过 HTTPS 连接共享 MuriArc Server。' }}</span></div></div>
-          <n-button type="primary" :disabled="!canManageWorkspace" :loading="savingWorkspace || loadingWorkspace" @click="saveWorkspace"><template #icon><Save :size="16" /></template>保存设置</n-button>
+          <div class="mode-info"><span class="status-dot" /><div><strong>{{ gateway.displayName }}</strong><span>{{ gateway.mode === 'local' ? '动物资料保存在本机。' : '当前使用共享实验室服务。' }}</span></div></div>
+          <n-button type="primary" v-if="canManageWorkspace" :loading="savingWorkspace || loadingWorkspace" @click="saveWorkspace"><template #icon><Save :size="16" /></template>保存设置</n-button>
         </template>
 
         <template v-else-if="active === 'account'">
@@ -455,7 +427,7 @@ onMounted(() => {
         </template>
 
         <template v-else-if="active === 'backup'">
-          <div class="section-heading"><h2>备份与迁移</h2><p>快照包含版本化 manifest、完整业务 JSONL、附件和 SHA-256 校验；当前版本不支持 restore/apply。</p></div>
+          <div class="section-heading"><h2>备份与迁移</h2><p>快照包含完整业务记录、附件、版本清单和校验值，可离线留存并检查文件是否完整，但不能恢复数据库。</p></div>
           <section v-if="localStorageAvailable" class="storage-card" aria-label="Desktop 本地数据位置">
             <div class="storage-card-heading">
               <HardDrive :size="22" />
@@ -531,7 +503,12 @@ onMounted(() => {
               </div>
             </template>
           </section>
-          <div class="action-card"><Archive :size="22" /><div><strong>创建完整业务归档快照</strong><span>用于完整性校验与离线留存；当前不能导入、恢复或直接迁移到 Server，正式恢复仍需数据库与附件联合备份。</span></div><n-button v-if="labRegistryAvailable" type="primary" secondary :loading="snapshotting" @click="createSnapshot">创建快照</n-button></div>
+          <div class="action-card"><Archive :size="22" /><div><strong>创建完整业务归档快照</strong><span>快照不能直接导入共享服务器。要恢复整个实验室，请使用包含数据库和附件在内的完整备份。</span></div><n-button v-if="labRegistryAvailable" type="primary" secondary :disabled="!!pendingDownload" :loading="snapshotting" @click="createSnapshot">创建快照</n-button></div>
+          <n-alert v-if="pendingDownload" class="download-recovery" type="warning" title="快照已生成，但未下载">
+            {{ pendingDownload.fileName }}
+            <n-button secondary size="small" :loading="snapshotting" @click="retryDownload">重新下载</n-button>
+            <n-button text size="small" :disabled="snapshotting" @click="dismissDownload">不再重试</n-button>
+          </n-alert>
         </template>
 
         <template v-else-if="active === 'update'">
@@ -590,9 +567,9 @@ onMounted(() => {
         <template v-else-if="active === 'security'">
           <div class="section-heading"><h2>安全与审计</h2><p>正式记录默认软删除，写入包含操作者、来源、revision 与时间。</p></div>
           <n-alert v-if="gateway.mode === 'local'" type="info" :bordered="false" title="本地个人模式">本地版使用操作者资料而非完整账号体系；共享 Server 会额外实施角色与项目权限。</n-alert>
-          <n-alert v-else type="info" :bordered="false" title="共享实验室模式">Server 使用实时角色、项目权限、HttpOnly Session、CSRF 与可撤销 external token。</n-alert>
-          <div class="policy-list"><div><ShieldCheck :size="18" /><span><strong>AI 写入保护</strong>普通写入先显示 diff，科研测量先保存为草稿。</span></div><div><ShieldCheck :size="18" /><span><strong>冲突阻断</strong>UUID 相同但内容不同不会被静默覆盖。</span></div><div><ShieldCheck :size="18" /><span><strong>来源留痕</strong>人工、导入和 AI 生成的数据均记录 provenance。</span></div></div>
-          <div v-if="gateway.logout" class="session-actions"><div><strong>共享 Server 会话</strong><span>退出会撤销当前 HttpOnly Cookie 会话。</span></div><n-button secondary :loading="loggingOut" @click="logout">退出登录</n-button></div>
+          <n-alert v-else type="info" :bordered="false" title="共享实验室模式">服务器按账号角色和项目权限限制访问；外部访问令牌可以撤销。</n-alert>
+          <div class="policy-list"><div><ShieldCheck :size="18" /><span><strong>AI 写入保护</strong>写入前先展示变更内容，科研测量先保存为草稿。</span></div><div><ShieldCheck :size="18" /><span><strong>冲突阻断</strong>标识相同但内容不同的记录不会被自动覆盖。</span></div><div><ShieldCheck :size="18" /><span><strong>来源留痕</strong>人工录入、导入和 AI 生成的数据均保留来源记录。</span></div></div>
+          <div v-if="gateway.logout" class="session-actions"><div><strong>共享 Server 会话</strong><span>退出会结束当前浏览器的登录状态。</span></div><n-button secondary :loading="loggingOut" @click="logout">退出登录</n-button></div>
         </template>
 
         <template v-else>
@@ -604,7 +581,6 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.more-links { display: none; flex-direction: column; gap: 8px; margin-bottom: 12px; }.more-links a { display: grid; grid-template-columns: 24px 1fr auto; align-items: center; min-height: 48px; padding: 0 13px; }.more-links svg:first-child { color: var(--muri-primary); }
 .settings-layout { display: grid; min-height: 560px; grid-template-columns: 210px minmax(0, 1fr); overflow: hidden; }
 .settings-layout > nav { padding: 12px; border-right: 1px solid var(--muri-border); background: var(--muri-surface-muted); }.settings-layout nav button { display: flex; width: 100%; min-height: 40px; align-items: center; gap: 9px; padding: 0 10px; text-align: left; border: 0; border-radius: var(--muri-radius-sm); color: var(--muri-text-secondary); background: transparent; cursor: pointer; }.settings-layout nav button.active { color: var(--muri-primary); background: white; box-shadow: 0 1px 5px rgba(30,53,76,.08); }
 .settings-content { width: 100%; max-width: 920px; min-width: 0; padding: 24px 28px; }.section-heading { margin-bottom: 20px; }.section-heading h2 { margin: 0 0 4px; font-size: 18px; }.section-heading p { margin: 0; color: var(--muri-text-secondary); }

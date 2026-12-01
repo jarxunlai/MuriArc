@@ -244,6 +244,7 @@ pub enum AssistantModelCallPurpose {
     FinalAnswer,
     VisionAndFinal,
     VisionObservation,
+    HistorySummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -323,6 +324,50 @@ impl From<&WriteDraft> for WriteDraftSummary {
     }
 }
 
+impl AssistantResponse {
+    // Prior relay calls were made outside AssistantService. The optional summary was
+    // made inside, so subtract its contribution before attributing the final stage.
+    pub(crate) fn append_model_stages(
+        &self,
+        calls: &mut Vec<AssistantModelCallTrace>,
+        binding: AiModelProfileBinding,
+        purpose: AssistantModelCallPurpose,
+    ) {
+        let mut final_usage = self.usage;
+        if let Some(summary) = self.summary_usage {
+            calls.push(AssistantModelCallTrace::new(
+                AssistantModelCallPurpose::HistorySummary,
+                binding,
+                self.provider_id.clone(),
+                self.model.clone(),
+                summary,
+            ));
+            final_usage = AssistantUsage {
+                provider_calls: final_usage
+                    .provider_calls
+                    .saturating_sub(summary.provider_calls),
+                tool_calls: final_usage.tool_calls.saturating_sub(summary.tool_calls),
+                input_tokens: final_usage
+                    .input_tokens
+                    .saturating_sub(summary.input_tokens),
+                output_tokens: final_usage
+                    .output_tokens
+                    .saturating_sub(summary.output_tokens),
+                total_tokens: final_usage
+                    .total_tokens
+                    .saturating_sub(summary.total_tokens),
+            };
+        }
+        calls.push(AssistantModelCallTrace::new(
+            purpose,
+            binding,
+            self.provider_id.clone(),
+            self.model.clone(),
+            final_usage,
+        ));
+    }
+}
+
 impl AssistantTurnResponse {
     pub fn from_service(
         conversation_id: Uuid,
@@ -351,13 +396,7 @@ impl AssistantTurnResponse {
                 .total_tokens
                 .saturating_add(call.usage.total_tokens);
         }
-        prior_model_calls.push(AssistantModelCallTrace::new(
-            purpose,
-            model_profile,
-            response.provider_id.clone(),
-            response.model.clone(),
-            response.usage,
-        ));
+        response.append_model_stages(&mut prior_model_calls, model_profile, purpose);
         Self {
             conversation_id,
             content: response.content,
@@ -447,6 +486,131 @@ mod tests {
             serde_json::to_value(AssistantIncompleteReason::ToolCallLimitExceeded).unwrap(),
             "tool_call_limit_exceeded"
         );
+    }
+
+    #[test]
+    fn stage_usage_partitions_summary_without_double_counting_or_changing_legacy_calls() {
+        let main = AiModelProfileBinding {
+            profile_id: Uuid::new_v4(),
+            profile_version: 7,
+        };
+        let vision = AiModelProfileBinding {
+            profile_id: Uuid::new_v4(),
+            profile_version: 2,
+        };
+        for with_summary in [false, true] {
+            for purpose in [
+                AssistantModelCallPurpose::FinalAnswer,
+                AssistantModelCallPurpose::VisionAndFinal,
+            ] {
+                // A direct vision/final call has no separate relay call.
+                let relay = purpose == AssistantModelCallPurpose::FinalAnswer;
+                let summary = AssistantUsage {
+                    provider_calls: 1,
+                    tool_calls: 0,
+                    input_tokens: 7,
+                    output_tokens: 3,
+                    total_tokens: 10,
+                };
+                let relay_usage = AssistantUsage {
+                    provider_calls: 1,
+                    tool_calls: 0,
+                    input_tokens: 20,
+                    output_tokens: 4,
+                    total_tokens: 24,
+                };
+                let total = AssistantUsage {
+                    provider_calls: 3,
+                    tool_calls: 2,
+                    input_tokens: 38,
+                    output_tokens: 6,
+                    total_tokens: 44,
+                };
+                let service = AssistantResponse {
+                    content: "unchanged".into(),
+                    citations: vec![],
+                    tool_runs: vec![],
+                    drafts: vec![],
+                    provider_id: "primary".into(),
+                    model: "main-model".into(),
+                    usage: total,
+                    summary_usage: with_summary.then_some(summary),
+                    context: ContextManagementTrace::default(),
+                    incomplete_reason: None,
+                };
+                let prior = if relay {
+                    vec![AssistantModelCallTrace::new(
+                        AssistantModelCallPurpose::VisionObservation,
+                        vision,
+                        "vision",
+                        "relay",
+                        relay_usage,
+                    )]
+                } else {
+                    vec![]
+                };
+                let public = AssistantTurnResponse::from_service(
+                    Uuid::new_v4(),
+                    service,
+                    AiAutonomyView::default(),
+                    main,
+                    purpose,
+                    prior,
+                    vec![],
+                );
+                let expected = if relay {
+                    AssistantUsage {
+                        provider_calls: 4,
+                        tool_calls: 2,
+                        input_tokens: 58,
+                        output_tokens: 10,
+                        total_tokens: 68,
+                    }
+                } else {
+                    total
+                };
+                assert_eq!(public.trace.usage, expected);
+                let stages = &public.trace.model_calls;
+                assert_eq!(
+                    stages.len(),
+                    1 + usize::from(with_summary) + usize::from(relay)
+                );
+                if relay {
+                    assert_eq!(stages[0].model_profile_id, vision.profile_id);
+                    assert_eq!(stages[0].usage, relay_usage);
+                }
+                if with_summary {
+                    let history = &stages[usize::from(relay)];
+                    assert_eq!(history.purpose, AssistantModelCallPurpose::HistorySummary);
+                    assert_eq!(history.usage, summary);
+                    assert_eq!(history.model_profile_id, main.profile_id);
+                    assert_eq!(history.model_profile_version, main.profile_version);
+                }
+                let last = stages.last().unwrap();
+                assert_eq!(last.purpose, purpose);
+                assert_eq!(
+                    last.usage,
+                    if with_summary {
+                        AssistantUsage {
+                            provider_calls: 2,
+                            tool_calls: 2,
+                            input_tokens: 31,
+                            output_tokens: 3,
+                            total_tokens: 34,
+                        }
+                    } else {
+                        total
+                    }
+                );
+                let wire = serde_json::to_value(&public).unwrap();
+                assert_eq!(wire["content"], "unchanged");
+                assert_eq!(wire.to_string().contains("history_summary"), with_summary);
+                assert_eq!(
+                    serde_json::from_value::<AssistantTurnResponse>(wire).unwrap(),
+                    public
+                );
+            }
+        }
     }
 
     #[test]

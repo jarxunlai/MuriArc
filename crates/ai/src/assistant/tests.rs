@@ -489,6 +489,87 @@ async fn tool_result_pressure_trims_old_history_without_splitting_the_current_to
 }
 
 #[tokio::test]
+async fn current_turn_pressure_omits_only_old_results_and_never_repeats_a_call() {
+    let tool_call = |id| call(id, ToolName::AnimalSearch.as_str(), json!({"query": id}));
+    let provider = MockProvider::new(
+        "mock",
+        "model",
+        [
+            Ok(completion(None, vec![tool_call("old")])),
+            Ok(completion(
+                None,
+                vec![tool_call("latest-a"), tool_call("latest-b")],
+            )),
+            Ok(completion(Some("done"), vec![])),
+        ],
+    );
+    let probe = provider.clone();
+    let executor = TestExecutor::new(|request| {
+        Ok(DomainToolOutput::read(
+            json!({"id": request.provider_call_id, "payload": "x".repeat(if request.provider_call_id == "old" { 12_000 } else { 6_000 })}),
+            vec![Citation::new(EntityType::Animal, Uuid::new_v4(), Some(1))],
+        ))
+    });
+    let calls = executor.clone();
+    let service = AssistantService::new(provider, executor);
+    let access = read_access();
+    let initial = estimate_request_tokens(
+        &[
+            ChatMessage::system(SYSTEM_PROMPT),
+            ChatMessage::user("review"),
+        ],
+        &service.visible_tools(&access),
+    );
+    let budget = u32::try_from(initial + 5_000).unwrap();
+    let service = service
+        .with_runtime_config(AssistantRuntimeConfig {
+            max_input_tokens: budget,
+            history_token_budget: 0,
+            ..AssistantRuntimeConfig::default()
+        })
+        .unwrap();
+    let result = service
+        .run(
+            AssistantRequest::new(Uuid::new_v4(), "review"),
+            &access,
+            ProviderCredentials::none(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.incomplete_reason, None);
+    assert_eq!(calls.requests().len(), 3);
+    assert_eq!(result.citations.len(), 3);
+    assert_eq!(result.tool_runs.len(), 3);
+    assert_eq!(result.context.trimmed_history_turns, 0);
+    assert!(
+        result
+            .context
+            .trim_reasons
+            .iter()
+            .any(|r| r == "earlier_tool_result_omitted")
+    );
+    let requests = probe.requests().unwrap();
+    assert_eq!(requests.len(), 3);
+    let last = &requests[2];
+    assert!(estimate_completion_input_tokens(last) <= u64::from(budget));
+    let tools: Vec<_> = last
+        .messages
+        .iter()
+        .filter(|m| m.role == ChatRole::Tool)
+        .collect();
+    assert_eq!(tools.len(), 3);
+    assert_eq!(tools[0].tool_call_id.as_deref(), Some("old"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&tools[0].content).unwrap()["status"],
+        "omitted_for_budget"
+    );
+    for (message, id) in tools[1..].iter().zip(["latest-a", "latest-b"]) {
+        assert_eq!(message.tool_call_id.as_deref(), Some(id));
+        assert!(message.content.contains(&"x".repeat(6_000)));
+    }
+}
+
+#[tokio::test]
 async fn malformed_history_is_rejected_before_provider_access() {
     let provider = MockProvider::new("mock", "model", []);
     let probe = provider.clone();
@@ -1667,6 +1748,15 @@ async fn iteration_limit_without_a_successful_tool_run_returns_persistable_feedb
 
 #[tokio::test]
 async fn tool_call_limit_preserves_a_successful_write_draft() {
+    assert_bounded_write_draft(false).await;
+}
+
+#[tokio::test]
+async fn context_budget_stop_preserves_cited_write_draft_without_replaying_it() {
+    assert_bounded_write_draft(true).await;
+}
+
+async fn assert_bounded_write_draft(overflow: bool) {
     let user_id = Uuid::new_v4();
     let project_id = Uuid::new_v4();
     let animal_id = Uuid::new_v4();
@@ -1686,7 +1776,10 @@ async fn tool_call_limit_preserves_a_successful_write_draft() {
         "mock",
         "model",
         [
-            Ok(completion(None, vec![mutation_call("call-1")])),
+            Ok(completion(
+                overflow.then_some("x".repeat(100_000)).as_deref(),
+                vec![mutation_call("call-1")],
+            )),
             Ok(completion(None, vec![mutation_call("call-2")])),
         ],
     );
@@ -1710,13 +1803,27 @@ async fn tool_call_limit_preserves_a_successful_write_draft() {
             now + Duration::hours(1),
         )
         .unwrap();
-        Ok(DomainToolOutput::write_draft(draft, vec![]))
+        Ok(DomainToolOutput::write_draft(
+            draft,
+            vec![Citation::new(EntityType::Animal, animal_id, Some(1))],
+        ))
     });
     let limits = AssistantLimits {
         max_tool_calls: 1,
         ..AssistantLimits::default()
     };
     let service = AssistantService::with_limits(provider, executor, limits).unwrap();
+    let service = if overflow {
+        service
+            .with_runtime_config(AssistantRuntimeConfig {
+                max_input_tokens: 16_384,
+                history_token_budget: 0,
+                ..AssistantRuntimeConfig::default()
+            })
+            .unwrap()
+    } else {
+        service
+    };
     let access = AccessGrant::local_user(ScopeSet::new([ToolScope::Read, ToolScope::WriteDraft]));
 
     let response = service
@@ -1730,16 +1837,25 @@ async fn tool_call_limit_preserves_a_successful_write_draft() {
 
     assert_eq!(
         response.incomplete_reason,
-        Some(AssistantIncompleteReason::ToolCallLimitExceeded)
+        Some(if overflow {
+            AssistantIncompleteReason::ContextBudgetExceeded
+        } else {
+            AssistantIncompleteReason::ToolCallLimitExceeded
+        })
     );
-    assert!(response.content.contains("tool-call limit"));
+    assert!(response.content.contains(if overflow {
+        "model input budget"
+    } else {
+        "tool-call limit"
+    }));
+    assert_eq!(response.citations.len(), 1);
     assert_eq!(response.tool_runs.len(), 1);
     assert_eq!(response.drafts.len(), 1);
     assert_eq!(
         response.tool_runs[0].draft_id,
         Some(response.drafts[0].id())
     );
-    assert_eq!(response.usage.provider_calls, 2);
+    assert_eq!(response.usage.provider_calls, if overflow { 1 } else { 2 });
     assert_eq!(response.usage.tool_calls, 1);
 }
 
@@ -2058,4 +2174,355 @@ async fn write_tool_can_only_return_a_pending_diff_draft() {
         response.tool_runs[0].draft_id,
         Some(response.drafts[0].id())
     );
+}
+
+fn history_under_pressure() -> (AssistantRuntimeConfig, AssistantRequest) {
+    let runtime = AssistantRuntimeConfig {
+        history_turns: 3,
+        history_token_budget: 2000,
+        ..AssistantRuntimeConfig::default()
+    };
+    let request = AssistantRequest::new(Uuid::new_v4(), "CURRENT question")
+        .with_images(vec![VisionImageInput {
+            media_type: "image/png".into(),
+            data_base64: "iVBORw0KGgo=".into(),
+        }])
+        .with_history(vec![
+            ChatMessage::user("OUTSIDE-HISTORY"),
+            ChatMessage::assistant("OUTSIDE-ANSWER"),
+            ChatMessage::user("Older question"),
+            ChatMessage::assistant("旧记录甲".repeat(1800)),
+            ChatMessage::user("Earlier project discussion"),
+            ChatMessage::assistant(format!("{}末尾决定", "旧记录乙".repeat(2000))),
+            ChatMessage::user("Latest intact question"),
+            ChatMessage::assistant("Latest intact answer"),
+        ]);
+    (runtime, request)
+}
+
+#[tokio::test]
+async fn summary_sees_only_bounded_past_text_and_preserves_current_evidence() {
+    let provider = MockProvider::new(
+        "mock",
+        "bound",
+        [
+            Ok(completion(Some("Past decision, still unverified."), vec![])),
+            Ok(completion(Some("final answer"), vec![])),
+        ],
+    );
+    let (runtime, request) = history_under_pressure();
+    let response = AssistantService::new(provider.clone(), empty_read_executor())
+        .with_runtime_config(runtime)
+        .unwrap()
+        .run(request, &read_access(), ProviderCredentials::none())
+        .await
+        .unwrap();
+    let requests = provider.requests().unwrap();
+    let [summary, answer] = requests.as_slice() else {
+        panic!("expected separate summary and answer")
+    };
+    assert!(summary.tools.is_empty());
+    assert!(summary.messages.iter().all(|m| m.images.is_empty()
+        && !m.content.contains("CURRENT")
+        && !m.content.contains("OUTSIDE-")
+        && !m.content.contains("Latest intact")));
+    assert!(
+        summary
+            .messages
+            .iter()
+            .any(|m| m.content.contains("旧记录乙"))
+    );
+    assert!(
+        summary
+            .messages
+            .iter()
+            .any(|m| m.content.contains(" […] ") && m.content.ends_with("末尾决定"))
+    );
+    assert!(estimate_completion_input_tokens(summary) <= 2000);
+    assert!(summary.max_output_tokens.unwrap() <= 512);
+    assert!(
+        answer
+            .messages
+            .iter()
+            .any(|m| m.role == ChatRole::Assistant
+                && m.content == "Past decision, still unverified.")
+    );
+    assert!(
+        !answer
+            .messages
+            .iter()
+            .any(|m| m.content.contains("旧记录") || m.content.contains("OUTSIDE-"))
+    );
+    assert_eq!(
+        answer.messages[answer.messages.len() - 2].content,
+        "Latest intact answer"
+    );
+    assert_eq!(answer.messages.last().unwrap().images.len(), 1);
+    assert!(answer.messages.last().unwrap().content.contains("CURRENT"));
+    assert!(
+        response
+            .context
+            .trim_reasons
+            .iter()
+            .any(|r| r == "history_summarized")
+    );
+    assert_eq!(response.context.trimmed_history_turns, 3);
+    assert_eq!(response.usage.total_tokens, 30);
+    assert_eq!(response.usage.provider_calls, 2);
+    assert_eq!(response.summary_usage.unwrap().total_tokens, 15);
+}
+
+#[tokio::test]
+async fn failed_or_unusable_summary_falls_back_without_using_it_or_executing_its_tools() {
+    let mut refused = completion(Some("Filtered answer"), vec![]);
+    refused.finish_reason = Some("content_filter".to_owned());
+    let replies = [
+        Err(ProviderError::ContextWindowExceeded),
+        Ok(completion(
+            None,
+            vec![call(
+                "bad",
+                ToolName::AnimalSearch.as_str(),
+                json!({"query":"x"}),
+            )],
+        )),
+        Ok(completion(Some("x".repeat(4000).as_str()), vec![])),
+        Ok(completion(Some("<THINK>private</THINK>"), vec![])),
+        Ok(refused),
+    ];
+    for reply in replies {
+        let provider = MockProvider::new(
+            "mock",
+            "bound",
+            [reply, Ok(completion(Some("done"), vec![]))],
+        );
+        let (runtime, request) = history_under_pressure();
+        let executor = empty_read_executor();
+        let res = AssistantService::new(provider.clone(), executor.clone())
+            .with_runtime_config(runtime)
+            .unwrap()
+            .run(request, &read_access(), ProviderCredentials::none())
+            .await
+            .unwrap();
+        assert!(executor.requests().is_empty());
+        assert!(
+            res.context
+                .trim_reasons
+                .iter()
+                .any(|r| r == "history_summary_fallback")
+        );
+        assert_eq!(res.usage.provider_calls, 2);
+        let requests = provider.requests().unwrap();
+        assert_eq!(requests[1].messages.len(), 4);
+        assert_eq!(requests[1].messages[1].content, "Latest intact question");
+    }
+}
+
+#[tokio::test]
+async fn history_off_or_tight_iteration_limit_does_not_call_the_summarizer() {
+    for disable_history in [true, false] {
+        let (mut runtime, request) = history_under_pressure();
+        if disable_history {
+            runtime.history_turns = 0;
+        }
+        let provider = MockProvider::new(
+            "mock",
+            "bound",
+            [
+                Ok(completion(
+                    None,
+                    vec![call(
+                        "read",
+                        ToolName::AnimalSearch.as_str(),
+                        json!({"query":"M001"}),
+                    )],
+                )),
+                Ok(completion(Some("grounded answer"), vec![])),
+            ],
+        );
+        let executor = empty_read_executor();
+        let limits = AssistantLimits {
+            max_iterations: if disable_history { 8 } else { 2 },
+            ..Default::default()
+        };
+        let res = AssistantService::with_limits(provider.clone(), executor.clone(), limits)
+            .unwrap()
+            .with_runtime_config(runtime)
+            .unwrap()
+            .run(request, &read_access(), ProviderCredentials::none())
+            .await
+            .unwrap();
+        assert!(res.summary_usage.is_none());
+        assert_eq!(res.content, "grounded answer");
+        assert_eq!(executor.requests().len(), 1);
+        let requests = provider.requests().unwrap();
+        assert_eq!(
+            requests[0].messages.len(),
+            if disable_history { 2 } else { 4 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_remote_overflow_drops_synthetic_notes_without_double_counting_turns() {
+    let (runtime, request) = history_under_pressure();
+    let provider = MockProvider::new(
+        "mock",
+        "bound",
+        [
+            Ok(completion(Some("Notes"), vec![])),
+            Err(ProviderError::ContextWindowExceeded),
+            Ok(completion(Some("done"), vec![])),
+        ],
+    );
+    let res = AssistantService::new(provider.clone(), empty_read_executor())
+        .with_runtime_config(runtime)
+        .unwrap()
+        .run(request, &read_access(), ProviderCredentials::none())
+        .await
+        .unwrap();
+    assert_eq!(res.context.trimmed_history_turns, 4);
+    assert!(
+        res.context
+            .trim_reasons
+            .iter()
+            .any(|r| r == "history_summary_omitted")
+    );
+    assert!(
+        res.context
+            .trim_reasons
+            .iter()
+            .any(|r| r == "provider_context_retry")
+    );
+    assert_eq!(res.usage.provider_calls, 3);
+    let requests = provider.requests().unwrap();
+    let reduced = &requests[2].messages;
+    assert_eq!(reduced.len(), 2);
+    assert_eq!(reduced.last(), requests[1].messages.last());
+}
+
+#[tokio::test]
+async fn unchanged_inputs_and_unrelated_provider_errors_are_never_retried() {
+    for (err, history) in [
+        (ProviderError::ContextWindowExceeded, vec![]),
+        (
+            ProviderError::HttpStatus {
+                status: 429,
+                request_id: None,
+            },
+            vec![
+                ChatMessage::user("before"),
+                ChatMessage::assistant("answer"),
+            ],
+        ),
+    ] {
+        let code = err.code();
+        let provider = MockProvider::new("mock", "bound", [Err(err)]);
+        let error = AssistantService::new(provider.clone(), empty_read_executor())
+            .run(
+                AssistantRequest::new(Uuid::new_v4(), "question").with_history(history),
+                &read_access(),
+                ProviderCredentials::none(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code);
+        assert_eq!(provider.requests().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn provider_context_retry_can_shrink_an_earlier_tool_result_and_never_dispatch_it_twice() {
+    let read = |id| {
+        Ok(completion(
+            None,
+            vec![call(
+                id,
+                ToolName::AnimalSearch.as_str(),
+                json!({"query":id}),
+            )],
+        ))
+    };
+    let provider = MockProvider::new(
+        "mock",
+        "bound",
+        [
+            read("first"),
+            read("latest"),
+            Err(ProviderError::ContextWindowExceeded),
+            Err(ProviderError::ContextWindowExceeded),
+        ],
+    );
+    let executor = TestExecutor::new(|_| {
+        Ok(DomainToolOutput::read(
+            json!({"evidence":"证据".repeat(500)}),
+            vec![],
+        ))
+    });
+    let res = AssistantService::new(provider.clone(), executor.clone())
+        .run(
+            AssistantRequest::new(Uuid::new_v4(), "question"),
+            &read_access(),
+            ProviderCredentials::none(),
+        )
+        .await
+        .unwrap();
+    let requests = provider.requests().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(executor.requests().len(), 2);
+    assert_eq!(res.usage.provider_calls, 4);
+    assert_eq!(
+        res.incomplete_reason,
+        Some(AssistantIncompleteReason::ContextBudgetExceeded)
+    );
+    assert_eq!(res.context.trimmed_history_turns, 0);
+    assert!(
+        requests[3]
+            .messages
+            .iter()
+            .any(|m| m.tool_call_id.as_deref() == Some("first")
+                && m.content.contains("omitted_for_budget"))
+    );
+    assert_eq!(requests[3].messages.last(), requests[2].messages.last());
+}
+
+#[tokio::test]
+async fn stalled_summary_gives_the_main_task_time_to_answer() {
+    struct NoSummary;
+    #[async_trait]
+    impl AiProvider for NoSummary {
+        fn provider_id(&self) -> &str {
+            "synthetic"
+        }
+        fn model(&self) -> &str {
+            "slow-summary"
+        }
+        async fn complete(
+            &self,
+            request: CompletionRequest,
+            _: ProviderCredentials<'_>,
+        ) -> Result<CompletionResponse, ProviderError> {
+            if request.tools.is_empty() {
+                return std::future::pending().await;
+            }
+            Ok(completion(Some("answered after fallback"), vec![]))
+        }
+    }
+    let (mut runtime, request) = history_under_pressure();
+    runtime.timeout_ms = 1500;
+    let res = AssistantService::new(NoSummary, empty_read_executor())
+        .with_runtime_config(runtime)
+        .unwrap()
+        .run(request, &read_access(), ProviderCredentials::none())
+        .await
+        .unwrap();
+    assert_eq!(res.content, "answered after fallback");
+    assert!(
+        res.context
+            .trim_reasons
+            .iter()
+            .any(|r| r == "history_summary_fallback")
+    );
+    assert_eq!(res.summary_usage.unwrap().provider_calls, 1);
+    assert_eq!(res.usage.total_tokens, 15); // no invented token usage for the timed-out attempt
 }

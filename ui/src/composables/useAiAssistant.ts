@@ -76,6 +76,7 @@ const archivingSourceIds = ref(new Set<string>())
 const releasingMessageSourceIds = ref(new Set<string>())
 const releasedMessageSourceIds = ref(new Set<string>())
 const sources = ref<AiComposerSource[]>([])
+const sourceRestoreLimited = ref(false)
 const sourceFiles = new Map<string, File>()
 let conversationScopeVersion = 0
 let conversationListRequest = 0
@@ -154,6 +155,7 @@ function resetAssistantStateForIdentityChange() {
   releasingMessageSourceIds.value = new Set()
   releasedMessageSourceIds.value = new Set()
   sources.value = []
+  sourceRestoreLimited.value = false
   sourceFiles.clear()
 }
 
@@ -187,6 +189,13 @@ function readableError(error: unknown): string {
     if (typeof value.message === 'string') return value.message
   }
   return 'AI 请求失败，请检查模型设置或稍后重试'
+}
+
+function turnFailureMessage(error: unknown): string {
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+  if (code === 'context_exceeded') return '本轮输入超过模型能处理的长度。请缩短问题或减少本次附件后再发送。'
+  if (code === 'output_budget_exhausted') return '模型在答完前已达到输出上限。可以先问其中一部分，或要求更简短的回答。'
+  return readableError(error)
 }
 
 function conversationTitleFromMessage(message: string): string {
@@ -544,6 +553,7 @@ export function useAiAssistant() {
     conversationId.value = undefined
     currentConversation.value = undefined
     messages.value = [welcomeMessage()]
+    sourceRestoreLimited.value = false
     conversationDrafts.value = []
     selectedModelProfileId.value = profileId
     selectedModelWasExplicit.value = explicitModelSelection
@@ -644,6 +654,7 @@ export function useAiAssistant() {
 
   function clearSources() {
     sources.value = []
+    sourceRestoreLimited.value = false
     sourceFiles.clear()
   }
 
@@ -863,7 +874,11 @@ export function useAiAssistant() {
       mergePendingDrafts(restoredDrafts)
       conversationDrafts.value = []
       mergeConversationDrafts(restoredDrafts)
-      if (gateway.listAiSources && !detail.conversation.archivedAt) {
+      // A ready source can already have been sent. Only infer the pending
+      // set from a complete prefix, never from the last 200 messages alone.
+      const canRestoreSources = Boolean(gateway.listAiSources && !detail.conversation.archivedAt)
+      sourceRestoreLimited.value = canRestoreSources && !detail.messages.every((m, i) => m.sequence === i + 1)
+      if (gateway.listAiSources && canRestoreSources && !sourceRestoreLimited.value) {
         const submittedSourceIds = new Set(detail.messages.flatMap((message) =>
           message.sourceRefs?.map((source) => source.sourceId) ?? []))
         const available = await gateway.listAiSources({
@@ -1362,7 +1377,7 @@ export function useAiAssistant() {
           messages.value[index] = {
             id: pendingId,
             role: 'assistant',
-            content: readableError(error),
+            content: turnFailureMessage(error),
             createdAt: new Date().toISOString(),
             error: true,
           }
@@ -1520,6 +1535,7 @@ export function useAiAssistant() {
     autonomyBusy,
     busy,
     sources,
+    sourceRestoreLimited,
     sourceUploading,
     readySourceCount,
     hasPersistedMessages,

@@ -147,6 +147,7 @@ function assistantFixture(mode: 'local' | 'remote' = 'local') {
     startingConversation: ref(false),
     busy: ref(false),
     sources: ref<AiComposerSource[]>([]),
+    sourceRestoreLimited: ref(false),
     sourceUploading: ref(false),
     readySourceCount: ref(0),
     disabledReason,
@@ -355,6 +356,80 @@ describe('AiConversation reinforced approval', () => {
     expect(wrapper.get('[aria-label="AI 部分结果提示"]').text()).toContain(
       '已保留本轮成功查询的部分结果',
     )
+  })
+
+  it('labels history-summary metering distinctly from the final model stage', () => {
+    mocks.assistant = assistantFixture()
+    const stage = { profileId: 'primary', profileVersion: 5, modelId: 'model', inputTokens: 7, outputTokens: 3, totalTokens: 10 }
+    mocks.assistant.messages.value = [{
+      id: 'traced', role: 'assistant', content: '合成答复', createdAt: '2026-07-23T10:00:00Z',
+      trace: { providerId: 'provider', model: 'model',
+        usage: { providerCalls: 2, toolCalls: 0, inputTokens: 14, outputTokens: 6, totalTokens: 20 },
+        context: { estimatedInputTokens: 7, inputTokenCountIsEstimate: true, contextTrimmed: true, trimmedHistoryTurns: 1, trimReasons: [] },
+        stages: [
+          { ...stage, purpose: 'history_summary', totalTokens: 0 }, { ...stage, purpose: 'final_answer' },
+      ] },
+    }]
+    const wrapper = mount(AiConversation, { global: { plugins: [naive], stubs: { RouterLink: true } } })
+    const trace = wrapper.get('details.tool-trace')
+    expect(trace.text()).toContain('历史摘要')
+    expect(trace.text()).toContain('最终回答')
+    expect(trace.text()).not.toContain('0 张证据')
+    expect(trace.text()).toContain('用量未提供或为零')
+  })
+
+  it.each([
+    { reasons: ['history_summarized', 'max_input_tokens'], expected: '模型摘要' },
+    { reasons: ['history_summary_fallback'], expected: '未采用摘要' },
+    { reasons: ['earlier_tool_result_omitted'], expected: '省略了较早工具结果的内容' },
+    { reasons: ['provider_context_retry'], expected: '模型服务报告输入过长' },
+    { reasons: ['history_summarized', 'history_summary_omitted', 'provider_context_retry'], expected: '后续请求省略了先前的摘要' },
+    { reasons: ['stored_history_window'], expected: '只读取了最近一段对话' },
+    { reasons: ['opaque-internal-code'], expected: '精简了模型输入' },
+  ])('shows only the recorded context adjustment: $expected', ({ reasons, expected }) => {
+    mocks.assistant = assistantFixture()
+    const trace = {
+      providerId: 'test', model: 'test',
+      usage: { providerCalls: 1, toolCalls: 0, inputTokens: 20, outputTokens: 2, totalTokens: 22 },
+      context: { contextTrimmed: true, estimatedInputTokens: 17, inputTokenCountIsEstimate: true,
+        trimmedHistoryTurns: 2, trimReasons: reasons },
+    }
+    const message: AiMessage = { id: 'trimmed', role: 'assistant', content: '答复',
+      createdAt: '2026-07-23T10:00:00Z', trace }
+    mocks.assistant.messages.value = [
+      message, { ...message, id: 'user', role: 'user' },
+      { ...message, id: 'untrimmed', trace: { ...trace, context: { ...trace.context, contextTrimmed: false } } },
+      { ...message, id: 'legacy', trace: undefined },
+    ]
+    const wrapper = mount(AiConversation, { global: { plugins: [naive], stubs: { RouterLink: true } } })
+    const notices = wrapper.findAll('[aria-label="本轮模型输入调整"]')
+    expect(notices).toHaveLength(1)
+    const notice = notices[0]!.text()
+    expect(notice).toContain(expected)
+    expect(notice).toContain('原对话未删除')
+    expect(notice).toMatch(/约 17 tokens.*非实际用量/)
+    expect(notice).not.toContain('opaque-internal-code')
+  })
+
+  it('explains why a partial conversation did not restore files into an empty composer', async () => {
+    mocks.assistant = assistantFixture()
+    const wrapper = mount(AiConversation, { global: { plugins: [naive], stubs: { RouterLink: true } } })
+    expect(wrapper.text()).not.toContain('未自动附加以前的文件')
+    mocks.assistant.sourceRestoreLimited.value = true
+    await wrapper.vm.$nextTick()
+    expect(wrapper.text()).toContain('未自动附加以前的文件')
+  })
+
+  it('explains the context-budget stop without promising automatic tool replay', () => {
+    mocks.assistant = assistantFixture()
+    mocks.assistant.messages.value = [{
+      id: 'budget', role: 'assistant', content: '部分结果', createdAt: '2026-07-23T10:00:00Z',
+      incompleteReason: 'context_budget_exceeded',
+      toolRuns: [{ toolRunId: 'run', providerCallId: 'call', tool: 'animal_search',
+        arguments: {}, outcome: 'read', citations: [] }],
+    }]
+    const wrapper = mount(AiConversation, { global: { plugins: [naive], stubs: { RouterLink: true } } })
+    expect(wrapper.get('[aria-label="AI 部分结果提示"]').text()).toContain('不会自动重跑工具')
   })
 
   it('labels the opening location as display-only and avoids page-aware shortcut claims', async () => {

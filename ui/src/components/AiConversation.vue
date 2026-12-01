@@ -45,6 +45,20 @@ const dragDepth = ref(0)
 const dragActive = computed(() => dragDepth.value > 0)
 const imageInput = ref<HTMLInputElement | null>(null)
 const releaseImageComposer = ai.retainImageComposer()
+
+function contextAdjustment(reasons: string[]): string {
+  const notes: string[] = []
+  if (reasons.includes('history_summarized')) notes.push('本轮曾使用模型摘要整理较早的对话')
+  else if (reasons.includes('history_summary_fallback')) notes.push('未采用摘要，省略了部分较早对话')
+  else if (reasons.includes('stored_history_window')) notes.push('本轮只读取了最近一段对话')
+  else if (reasons.some((r) => ['history_turn_limit', 'history_token_budget', 'max_input_tokens'].includes(r))) {
+    notes.push('为满足输入限制，省略了部分较早对话')
+  }
+  if (reasons.includes('earlier_tool_result_omitted')) notes.push('省略了较早工具结果的内容')
+  if (reasons.includes('history_summary_omitted')) notes.push('后续请求省略了先前的摘要')
+  if (reasons.includes('provider_context_retry')) notes.push('模型服务报告输入过长，缩短输入后重试')
+  return notes.length ? notes.join('；') : '本轮精简了模型输入'
+}
 const statements = reactive<Record<string, string>>({})
 const signed = reactive<Record<string, boolean>>({})
 const reinforcedConfirmed = reactive<Record<string, boolean>>({})
@@ -580,6 +594,12 @@ onUnmounted(releaseImageComposer)
         <div class="bubble" :class="{ pending: entry.pending, error: entry.error }">
           <AiMarkdown v-if="entry.role === 'assistant'" :content="entry.content" />
           <p v-else class="user-content">{{ entry.content }}</p>
+          <p v-if="entry.role === 'assistant' && entry.trace?.context?.contextTrimmed" class="context-adjustment" aria-label="本轮模型输入调整">
+            {{ contextAdjustment(entry.trace.context.trimReasons) }}。原对话未删除。
+            <span v-if="entry.trace.context.inputTokenCountIsEstimate && entry.trace.context.estimatedInputTokens > 0">
+              输入估算约 {{ entry.trace.context.estimatedInputTokens }} tokens，非实际用量。
+            </span>
+          </p>
           <n-alert
             v-if="entry.incompleteReason"
             class="incomplete-notice"
@@ -587,7 +607,8 @@ onUnmounted(releaseImageComposer)
             :bordered="false"
             :aria-label="entry.toolRuns?.length ? 'AI 部分结果提示' : 'AI 未完成提示'"
           >
-            <template v-if="entry.toolRuns?.length">
+            <template v-if="entry.incompleteReason === 'context_budget_exceeded'">本轮已执行的工具记录、引用和草稿已保留，但上下文超出模型预算。请核对后缩小范围继续提问；不会自动重跑工具。</template>
+            <template v-else-if="entry.toolRuns?.length">
               已保留本轮成功查询的部分结果。请缩小范围或基于现有结果继续提问。
             </template>
             <template v-else>
@@ -663,8 +684,8 @@ onUnmounted(releaseImageComposer)
           >
             <summary>
               <ChevronDown :size="14" />
-              视觉与最终模型 Trace
-              <small>{{ entry.trace.imageEvidence?.length ?? 0 }} 张证据</small>
+              模型调用阶段
+              <small v-if="entry.trace.imageEvidence?.length">{{ entry.trace.imageEvidence.length }} 张证据</small>
             </summary>
             <div class="tool-list">
               <span v-for="stage in entry.trace.stages ?? []" :key="`${stage.profileId}-${stage.purpose}`">
@@ -672,9 +693,9 @@ onUnmounted(releaseImageComposer)
                   ? '直接视觉'
                   : stage.purpose === 'vision_observation'
                     ? '视觉观察'
-                    : '最终回答' }}
+                    : stage.purpose === 'history_summary' ? '历史摘要' : '最终回答' }}
                 · v{{ stage.profileVersion }}
-                · {{ stage.totalTokens }} tokens
+                · {{ stage.totalTokens > 0 ? `${stage.totalTokens} tokens` : '用量未提供或为零' }}
               </span>
               <span v-for="evidence in entry.trace.imageEvidence ?? []" :key="evidence.imageId">
                 图片 {{ evidence.displayOrder + 1 }} · SHA {{ evidence.sha256.slice(0, 12) }}
@@ -1006,6 +1027,7 @@ onUnmounted(releaseImageComposer)
         <AlertTriangle :size="15" />
         <span>{{ ai.composerDisabledReason.value }}</span>
       </div>
+      <p v-if="ai.sourceRestoreLimited.value && !ai.sources.value.length" class="context-adjustment" role="status">当前只加载了部分会话记录，未自动附加以前的文件。如需引用，请重新选择文件。</p>
       <div v-if="ai.sources.value.length" class="source-list" aria-label="待发送文件" aria-live="polite">
         <article
           v-for="source in ai.sources.value"
@@ -1249,6 +1271,7 @@ onUnmounted(releaseImageComposer)
 </template>
 
 <style scoped>
+.context-adjustment { margin: 8px 0 0; color: var(--muri-text-secondary); font-size: 12px; line-height: 1.5; }
 .ai-conversation { display: grid; grid-template-rows: minmax(0, 1fr) auto; min-height: 0; height: 100%; background: var(--muri-surface); }
 .message-list { overflow: auto; padding: 20px; }
 .context-strip { display: flex; align-items: center; gap: 6px; width: fit-content; margin: 0 auto 20px; padding: 6px 10px; border: 1px solid var(--muri-border); border-radius: 999px; color: var(--muri-text-secondary); background: var(--muri-surface-muted); font-size: 12px; }.scope-divider { color: var(--muri-border-strong); }.autonomy-select { width: 82px; }

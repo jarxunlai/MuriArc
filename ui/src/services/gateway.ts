@@ -2205,7 +2205,7 @@ interface RawAiTurnResponse {
       trimReasons?: string[]
     }
     modelCalls?: Array<{
-      purpose: 'final_answer' | 'vision_and_final' | 'vision_observation'
+      purpose: 'final_answer' | 'vision_and_final' | 'vision_observation' | 'history_summary'
       modelProfileId: string
       modelProfileVersion: number
       providerId: string
@@ -2229,6 +2229,7 @@ interface RawAiTurnResponse {
     | 'total_timeout_exceeded'
     | 'provider_failure'
     | 'tool_execution_failure'
+    | 'context_budget_exceeded'
     | null
   autonomy?: AiAutonomyView
 }

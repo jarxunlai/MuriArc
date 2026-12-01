@@ -816,7 +816,7 @@ export interface AiAssistantTrace {
 export interface AiModelStageTrace {
   profileId: string
   profileVersion: number
-  purpose: 'vision_and_final' | 'vision_observation' | 'final_answer'
+  purpose: 'vision_and_final' | 'vision_observation' | 'final_answer' | 'history_summary'
   modelId?: string
   inputTokens: number
   outputTokens: number
@@ -861,6 +861,7 @@ export interface AiTurnResponse {
     | 'total_timeout_exceeded'
     | 'provider_failure'
     | 'tool_execution_failure'
+    | 'context_budget_exceeded'
   autonomy?: AiAutonomyView
 }
 
@@ -1034,6 +1035,7 @@ export interface AiMessage {
     | 'total_timeout_exceeded'
     | 'provider_failure'
     | 'tool_execution_failure'
+    | 'context_budget_exceeded'
   pending?: boolean
   error?: boolean
   sources?: AiMessageSource[]

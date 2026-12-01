@@ -7,8 +7,9 @@ export const currentAuthSession = shallowRef<AuthSession>()
 export const availableProjects = shallowRef<ProjectSummary[]>([])
 export const currentProjectId = shallowRef<string>()
 
-let initializedUserId: string | undefined
-let initialization: Promise<void> | undefined
+// A successful load remains reusable for its owner until the context is cleared.
+// The promise itself identifies the generation, even on a reload for the same user.
+let projectLoad: { userId: string; ready: Promise<boolean> } | undefined
 
 export const currentProject = computed(() => availableProjects.value.find(
   (project) => project.id === currentProjectId.value,
@@ -123,14 +124,15 @@ export function setCurrentProject(projectId?: string): void {
 export async function initializeProjectContext(
   session: AuthSession,
   loadProjects: () => Promise<ProjectSummary[]>,
-): Promise<void> {
+): Promise<boolean> {
   currentAuthSession.value = session
-  if (initializedUserId === session.user.id) return
-  if (initialization) return initialization
+  if (projectLoad?.userId === session.user.id) return projectLoad.ready
 
-  initialization = (async () => {
-    const projects = await loadProjects()
-    availableProjects.value = projects
+  projectLoad = undefined
+  availableProjects.value = []
+  currentProjectId.value = undefined
+  const ready: Promise<boolean> = loadProjects().then((projects) => {
+    if (projectLoad?.ready !== ready) return false
     let stored: string | null = null
     try {
       stored = sessionStorage.getItem(`${STORAGE_PREFIX}${session.user.id}`)
@@ -146,17 +148,20 @@ export async function initializeProjectContext(
     if (!next && !hasLabRegistryAccess(session)) {
       throw new Error('当前账号没有可访问的科研项目，请联系实验室管理员')
     }
+    availableProjects.value = projects
     currentProjectId.value = next
-    initializedUserId = session.user.id
-  })().finally(() => {
-    initialization = undefined
+    return true
+  }).catch((error: unknown) => {
+    if (projectLoad?.ready !== ready) return false
+    projectLoad = undefined
+    throw error
   })
-  return initialization
+  projectLoad = { userId: session.user.id, ready }
+  return ready
 }
 
 export function clearProjectContext(): void {
-  initializedUserId = undefined
-  initialization = undefined
+  projectLoad = undefined
   availableProjects.value = []
   currentProjectId.value = undefined
   currentAuthSession.value = undefined

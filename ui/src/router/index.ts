@@ -93,7 +93,7 @@ router.beforeEach(async (to) => {
     }
     if (to.name === 'change-password') return safeRedirect(to.query.redirect, fallback)
 
-    await initializeProjectContext(session, () => gateway.listProjects())
+    if (!await initializeProjectContext(session, () => gateway.listProjects())) return false
     const requestedProjectId = typeof to.query.project_id === 'string'
       ? to.query.project_id
       : undefined

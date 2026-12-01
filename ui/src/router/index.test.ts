@@ -51,6 +51,29 @@ describe('remote route authentication guard', () => {
     auth.gateway.restoreSession.mockClear()
   })
 
+  it.each(['success', 'failure'])('aborts a cleared navigation on late %s', async (outcome) => {
+    auth.gateway.restoreSession.mockResolvedValue({
+      user: {
+        id: 'test-manager', labId: 'lab-1', displayName: 'Manager', labRoles: ['animal_manager'],
+        projectRoles: [], authentication: 'session', mustChangePassword: false, isEnvironmentRoot: false,
+      },
+      csrfAvailable: true,
+    })
+    let finish!: () => void
+    auth.gateway.listProjects.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === 'success'
+        ? resolve([{ id: 'project-1', name: 'Project one' }])
+        : reject(new HttpGatewayError(401, 'expired synthetic request'))
+    }))
+    const navigation = router.push('/animals?project_id=project-1')
+    await vi.waitFor(() => expect(auth.gateway.listProjects).toHaveBeenCalled())
+    clearProjectContext()
+    finish()
+    await navigation
+    expect(router.currentRoute.value.name).toBe('login')
+    expect(currentProjectId.value).toBeUndefined()
+  })
+
   it('returns an unauthenticated remote user to login and then resumes the safe route', async () => {
     auth.gateway.restoreSession.mockRejectedValue(new HttpGatewayError(401, '请先登录'))
 

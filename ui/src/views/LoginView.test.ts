@@ -54,6 +54,19 @@ describe('Remote LoginView', () => {
     storage.mockRestore()
   })
 
+  it('keeps a typed password when only the email is missing before a request', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/login', component: LoginView }] })
+    await router.push('/login')
+    const wrapper = mount(LoginView, { attachTo: document.body, global: { plugins: [naive, router] } })
+    const password = wrapper.get('input[autocomplete="current-password"]')
+    await password.setValue('local-form-only')
+    await wrapper.get('form').trigger('submit')
+    expect(gatewayMock.login).not.toHaveBeenCalled()
+    expect(password.element).toHaveProperty('value', 'local-form-only')
+    expect(document.activeElement).toBe(wrapper.get('input[autocomplete="username"]').element)
+    wrapper.unmount()
+  })
+
   it('rejects an external redirect target', async () => {
     const router = createRouter({
       history: createMemoryHistory(),

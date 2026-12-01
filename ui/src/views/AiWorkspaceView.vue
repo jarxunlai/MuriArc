@@ -23,11 +23,11 @@ onMounted(async () => {
   <div class="page ai-page">
     <PageHeader
       title="AI 工作台"
-      description="查询当前权限内的正式业务数据；实验室级会话只读，项目内 AI 来源导入仅生成实验测量草稿并由人确认。"
+      description="查询动物与实验记录，或准备待你确认的测量草稿。"
       :show-ask-ai="false"
     >
       <template #actions>
-        <n-button type="primary" secondary :disabled="ai.busy.value" @click="ai.newConversation">
+        <n-button v-if="ai.conversationId.value" type="primary" secondary :disabled="ai.busy.value" @click="ai.newConversation">
           <template #icon><MessageSquarePlus :size="17" /></template>
           新会话
         </n-button>

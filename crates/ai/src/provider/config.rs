@@ -275,6 +275,9 @@ pub enum ProviderError {
     MalformedResponse,
     #[error("provider returned neither content nor a tool call")]
     EmptyResponse,
+    /// The remote service explicitly rejected the input context (not a local byte limit).
+    #[error("provider input exceeds its context window")]
+    ContextWindowExceeded,
     #[error("provider exhausted the output token budget before returning final content")]
     OutputBudgetExhausted,
     #[error("mock provider has no queued response")]
@@ -291,7 +294,7 @@ impl ProviderError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::InvalidConfig(_) | Self::InvalidRequest(_) => "invalid_provider",
-            Self::RequestTooLarge { .. } => "context_exceeded",
+            Self::RequestTooLarge { .. } | Self::ContextWindowExceeded => "context_exceeded",
             Self::ResponseTooLarge { .. } => "response_too_large",
             Self::Transport {
                 kind: TransportFailure::Timeout,

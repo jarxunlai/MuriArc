@@ -96,7 +96,7 @@ describe('AnimalImportGuideView', () => {
     expect(wrapper.findAll('.example-table-scroll tbody tr')).toHaveLength(4)
     expect(wrapper.text()).toContain('示例可编辑，但不能当作真实实验室数据直接提交')
     expect(wrapper.text()).toContain('EXAMPLE-PUP-002')
-    expect(wrapper.text()).toContain('来自当前生产导入契约')
+    expect(wrapper.text()).toContain('正式导入使用的字段规则')
     expect(wrapper.get('[data-testid="download-csv-blank"]').attributes('aria-label')).toBe('下载 空白 CSV')
     expect(wrapper.get('[data-testid="download-csv-example"]').attributes('aria-label')).toBe('下载 示例 CSV')
     expect(wrapper.get('[data-testid="download-xlsx-blank"]').attributes('aria-label')).toBe('下载 空白 XLSX')
@@ -126,7 +126,7 @@ describe('AnimalImportGuideView', () => {
     expect(wrapper.get('[data-testid="download-xlsx-blank"]').attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="download-xlsx-example"]').attributes('disabled')).toBeDefined()
     expect(wrapper.text()).toContain('当前运行环境仅提供 CSV 模板')
-    expect(wrapper.text()).toContain('浏览器演示使用内置契约副本')
+    expect(wrapper.text()).toContain('此处展示演示版模板')
 
     await wrapper.get('[data-testid="download-xlsx-example"]').trigger('click')
     expect(mocks.dataGateway.downloadAnimalImportTemplate).not.toHaveBeenCalled()

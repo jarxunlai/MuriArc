@@ -127,6 +127,9 @@ class CompatibilityDriverContractTests(unittest.TestCase):
             compatibility.require_backend_profile("postgres", "native-system"),
             "postgres",
         )
+        self.assertEqual(compatibility.require_backend_profile("postgres", "managed-compose"), "postgres")
+        with self.assertRaisesRegex(common.DriverError, "incompatible"):
+            compatibility.require_backend_profile("sqlite", "native-system")
         with self.assertRaisesRegex(common.DriverError, "incompatible"):
             compatibility.require_backend_profile("sqlite", "managed-compose")
         with self.assertRaisesRegex(common.DriverError, "incompatible"):
@@ -156,6 +159,7 @@ class CompatibilityDriverContractTests(unittest.TestCase):
         )
         self.assertEqual(parsed.fixture_manifest_digest, digest("b"))
         for path in (
+            "scripts/release_json.py",
             "scripts/release_driver_common.py",
             "scripts/release_compatibility_driver.py",
             "scripts/release_rc_driver.py",

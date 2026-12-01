@@ -12,16 +12,13 @@ from pathlib import Path
 from typing import Any
 
 import release_driver_common as common
+from compatibility_matrix import BACKEND_PROFILES
 
 
 PROFILE_RUNNERS = {
     "native-system": "MURIARC_COMPATIBILITY_NATIVE_RUNNER",
     "managed-compose": "MURIARC_COMPATIBILITY_COMPOSE_RUNNER",
     "desktop-windows": "MURIARC_COMPATIBILITY_WINDOWS_RUNNER",
-}
-BACKEND_PROFILES = {
-    "sqlite": {"desktop-windows"},
-    "postgres": {"native-system", "managed-compose"},
 }
 LAYER_FILES = {
     "storage": "storage.json",

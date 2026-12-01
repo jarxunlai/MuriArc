@@ -52,7 +52,7 @@ onMounted(async () => {
     <section class="welcome-card surface" aria-labelledby="welcome-title">
       <div class="brand-block">
         <img :src="branding.logoMarkPath" alt="" />
-        <div><strong>{{ branding.productName }}</strong><span>Desktop · SQLite 本地空间</span></div>
+        <div><strong>{{ branding.productName }}</strong><span>本机工作空间</span></div>
       </div>
       <div class="heading">
         <h1 id="welcome-title">进入本地空间</h1>
@@ -64,7 +64,7 @@ onMounted(async () => {
       </div>
       <n-alert v-if="error" type="warning" :bordered="false" class="welcome-alert">{{ error }}；仍可进入并在设置中检查。</n-alert>
       <n-alert type="info" :bordered="false" class="welcome-alert">
-        这是无密码的本地欢迎步骤，用于确认工作空间，不是安全锁。能够访问本机账号和数据目录的人仍可能访问本地数据。
+        记录会署上这里的操作者姓名。此入口不设密码；请用操作系统账号保护本机数据。
       </n-alert>
       <n-button data-testid="enter-local-space" type="primary" block :loading="loading" @click="enter">进入本地空间</n-button>
     </section>

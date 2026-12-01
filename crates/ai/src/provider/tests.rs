@@ -24,37 +24,47 @@ fn spawn_http_server(
     body: String,
     delay: Duration,
 ) -> (String, Receiver<String>, thread::JoinHandle<()>) {
+    spawn_http_sequence(status, vec![body], delay)
+}
+
+fn spawn_http_sequence(
+    status: &str,
+    bodies: Vec<String>,
+    delay: Duration,
+) -> (String, Receiver<String>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let status = status.to_owned();
     let (sender, receiver) = mpsc::channel();
     let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        loop {
-            let read = stream.read(&mut buffer).unwrap_or(0);
-            if read == 0 {
-                break;
+        for body in bodies {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 4096];
+            loop {
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request_complete(&request) {
+                    break;
+                }
             }
-            request.extend_from_slice(&buffer[..read]);
-            if request_complete(&request) {
-                break;
-            }
+            sender
+                .send(String::from_utf8_lossy(&request).into_owned())
+                .unwrap();
+            thread::sleep(delay);
+            let headers = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Request-ID: safe-request-id\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(headers.as_bytes());
+            let _ = stream.write_all(body.as_bytes());
         }
-        sender
-            .send(String::from_utf8_lossy(&request).into_owned())
-            .unwrap();
-        thread::sleep(delay);
-        let headers = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nX-Request-ID: safe-request-id\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        let _ = stream.write_all(headers.as_bytes());
-        let _ = stream.write_all(body.as_bytes());
     });
     (format!("http://{address}/v1"), receiver, handle)
 }
@@ -974,4 +984,316 @@ async fn raw_sql_tool_shapes_are_rejected_before_provider_call() {
             "invalid or unsafe tool definition"
         ))
     ));
+}
+
+/// Exercise the actual bounded HTTP adapter and protocol decoder, not a direct parser call.
+async fn complete_http_fixture(
+    protocol: AiProviderProtocol,
+    status: &str,
+    body: serde_json::Value,
+) -> Result<CompletionResponse, ProviderError> {
+    let (base_url, captured, server) = spawn_http_server(status, body.to_string(), Duration::ZERO);
+    let provider = LocalHttpProvider::new(
+        ProviderConfig::local_http("test", "model", base_url).with_protocol(protocol),
+    )
+    .unwrap();
+    let result = provider
+        .complete(
+            CompletionRequest::new(vec![ChatMessage::user("ping")]),
+            ProviderCredentials::none(),
+        )
+        .await;
+    captured.recv_timeout(Duration::from_secs(2)).unwrap();
+    server.join().unwrap();
+    result
+}
+
+#[tokio::test]
+async fn explicit_output_limit_rejects_partial_content_and_calls_for_all_protocols() {
+    use AiProviderProtocol::*;
+    use serde_json::json;
+    for (protocol, body) in [
+        (
+            OpenaiChatCompletions,
+            json!({"choices":[{"finish_reason":"length","message":{"content":"partial"}}]}),
+        ),
+        (
+            OpenaiResponses,
+            json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]}),
+        ),
+        (
+            AnthropicMessages,
+            json!({"stop_reason":"max_tokens","content":[{"type":"text","text":"partial"}]}),
+        ),
+        (
+            OpenaiChatCompletions,
+            json!({"choices":[{"finish_reason":"length","message":{"content":"partial","tool_calls":[{"id":"c","function":{"name":"example","arguments":"{"}}]}}]}),
+        ),
+        (
+            OpenaiResponses,
+            json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]},{"type":"function_call","call_id":"c","name":"example","arguments":"{"}]}),
+        ),
+        (
+            AnthropicMessages,
+            json!({"stop_reason":"max_tokens","content":[{"type":"text","text":"partial"},{"type":"tool_use","id":"c","name":"example","input":{}}]}),
+        ),
+    ] {
+        assert_eq!(
+            complete_http_fixture(protocol, "200 OK", body).await,
+            Err(ProviderError::OutputBudgetExhausted)
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_explicit_protocol_specific_input_limits_are_classified_as_context_rejections() {
+    use AiProviderProtocol::*;
+    use serde_json::json;
+    let openai = json!({"error":{"code":"context_length_exceeded","message":"private diagnostic"}});
+    let anthropic = json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 220000 tokens > 200000 maximum"}});
+    for (protocol, status, body) in [
+        (OpenaiChatCompletions, "400 Bad Request", openai.clone()),
+        (OpenaiResponses, "400 Bad Request", openai.clone()),
+        (AnthropicMessages, "400 Bad Request", anthropic.clone()),
+        (
+            AnthropicMessages,
+            "413 Content Too Large",
+            anthropic.clone(),
+        ),
+    ] {
+        let error = complete_http_fixture(protocol, status, body)
+            .await
+            .unwrap_err();
+        assert_eq!(error, ProviderError::ContextWindowExceeded);
+        assert_eq!(error.code(), "context_exceeded");
+    }
+    for (protocol, status, body, expected) in [
+        (
+            OpenaiResponses,
+            "400 Bad Request",
+            json!({"error":{"code":"invalid_request","message":"context_length_exceeded"}}),
+            400,
+        ),
+        (
+            OpenaiChatCompletions,
+            "413 Content Too Large",
+            json!({"error":{"message":"file too large"}}),
+            413,
+        ),
+        (AnthropicMessages, "400 Bad Request", openai.clone(), 400),
+        (
+            AnthropicMessages,
+            "400 Bad Request",
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"max_tokens is too large"}}),
+            400,
+        ),
+        (
+            AnthropicMessages,
+            "400 Bad Request",
+            json!({"type":"error","error":{"type":"invalid_request_error","message":"echoed sample: prompt is too long"}}),
+            400,
+        ),
+        (
+            AnthropicMessages,
+            "400 Bad Request",
+            json!({"type":"error","error":{"type":"other_error","message":"prompt is too long"}}),
+            400,
+        ),
+        (
+            OpenaiChatCompletions,
+            "429 Too Many Requests",
+            openai.clone(),
+            429,
+        ),
+        (OpenaiResponses, "503 Unavailable", openai, 503),
+        (
+            OpenaiResponses,
+            "400 Bad Request",
+            json!({"error":{"code":"context_length_exceeded","message":"private".repeat(2048)}}),
+            400,
+        ),
+    ] {
+        let error = complete_http_fixture(protocol, status, body)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            ProviderError::HttpStatus {
+                status: expected,
+                request_id: Some("safe-request-id".to_owned())
+            }
+        );
+        assert!(!format!("{error:?}").contains("private"));
+    }
+}
+
+#[tokio::test]
+async fn chat_usage_falls_back_to_the_saturating_sum_only_when_total_is_absent() {
+    use serde_json::json;
+    for (input, output, reported, expected) in [
+        (10, 7, None, 17),
+        (u64::MAX, 1, None, u64::MAX),
+        (10, 7, Some(0), 0),
+        (10, 7, Some(23), 23),
+    ] {
+        let mut usage = json!({"prompt_tokens":input,"completion_tokens":output});
+        if let Some(reported) = reported {
+            usage["total_tokens"] = json!(reported);
+        }
+        let response = complete_http_fixture(
+            AiProviderProtocol::OpenaiChatCompletions,
+            "200 OK",
+            json!({"choices":[{"finish_reason":"stop","message":{"content":"ok"}}],"usage":usage}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.content.as_deref(), Some("ok"));
+        assert_eq!(response.usage.unwrap().total_tokens, expected);
+    }
+}
+
+#[tokio::test]
+async fn explicit_protocol_refusals_remain_displayable_but_are_not_normal_completions() {
+    use AiProviderProtocol::{OpenaiChatCompletions, OpenaiResponses};
+    use serde_json::json;
+    for (protocol, body, text) in [
+        (
+            OpenaiChatCompletions,
+            json!({"choices":[{"finish_reason":"stop","message":{"content":"","refusal":"Cannot summarize this."}}]}),
+            "Cannot summarize this.",
+        ),
+        (
+            OpenaiResponses,
+            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Sorry. "},{"type":"refusal","refusal":"Cannot summarize this."}]}]}),
+            "Sorry. Cannot summarize this.",
+        ),
+    ] {
+        let response = complete_http_fixture(protocol, "200 OK", body)
+            .await
+            .unwrap();
+        assert_eq!(response.content.as_deref(), Some(text));
+        assert_eq!(response.finish_reason.as_deref(), Some("refusal"));
+    }
+    for (protocol, body) in [
+        (
+            OpenaiChatCompletions,
+            json!({"choices":[{"finish_reason":"length","message":{"refusal":"partial"}}]}),
+        ),
+        (
+            OpenaiResponses,
+            json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"refusal","refusal":"partial"}]}]}),
+        ),
+    ] {
+        assert_eq!(
+            complete_http_fixture(protocol, "200 OK", body).await,
+            Err(ProviderError::OutputBudgetExhausted)
+        );
+    }
+}
+
+#[tokio::test]
+async fn assistant_compacts_history_over_two_real_http_requests_for_each_protocol() {
+    use crate::{
+        AccessGrant, AssistantRequest, AssistantRuntimeConfig, AssistantService,
+        DomainToolExecutor, DomainToolOutput, DomainToolRequest, ScopeSet, ToolExecutionError,
+        ToolScope,
+    };
+    use AiProviderProtocol::*;
+    use serde_json::json;
+
+    struct NeverDispatch;
+    #[async_trait::async_trait]
+    impl DomainToolExecutor for NeverDispatch {
+        async fn execute(
+            &self,
+            _: DomainToolRequest,
+        ) -> Result<DomainToolOutput, ToolExecutionError> {
+            panic!("these text-only fixture replies must never dispatch a tool")
+        }
+    }
+
+    for (protocol, path) in [
+        (OpenaiChatCompletions, "/v1/chat/completions"),
+        (OpenaiResponses, "/v1/responses"),
+        (AnthropicMessages, "/v1/messages"),
+    ] {
+        let replies = ["Synthetic older decision", "Synthetic final answer"].map(|text| {
+            match protocol {
+                OpenaiChatCompletions => json!({"choices":[{"message":{"content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":3}}),
+                OpenaiResponses => json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":text}]}],"usage":{"input_tokens":11,"output_tokens":3}}),
+                AnthropicMessages => json!({"stop_reason":"end_turn","content":[{"type":"text","text":text}],"usage":{"input_tokens":11,"output_tokens":3}}),
+            }.to_string()
+        });
+        let (base, requests, server) =
+            spawn_http_sequence("200 OK", replies.into(), Duration::ZERO);
+        let provider = LocalHttpProvider::new(
+            ProviderConfig::local_http("local-fixture", "fixture-model", base)
+                .with_protocol(protocol),
+        )
+        .unwrap();
+        let service = AssistantService::new(provider, NeverDispatch)
+            .with_runtime_config(AssistantRuntimeConfig {
+                history_turns: 2,
+                history_token_budget: 2000,
+                ..AssistantRuntimeConfig::default()
+            })
+            .unwrap();
+        let input =
+            AssistantRequest::new(uuid::Uuid::new_v4(), "CURRENT question").with_history(vec![
+                ChatMessage::user("Archived turn"),
+                ChatMessage::assistant("long detail ".repeat(800)),
+                ChatMessage::user("Recent turn"),
+                ChatMessage::assistant("Recent answer"),
+            ]);
+        let result = service
+            .run(
+                input,
+                &AccessGrant::local_user(ScopeSet::new([ToolScope::Read])),
+                ProviderCredentials::none(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.content, "Synthetic final answer");
+        assert!(
+            result
+                .context
+                .trim_reasons
+                .iter()
+                .any(|reason| reason == "history_summarized")
+        );
+        assert_eq!(result.usage.provider_calls, 2);
+        assert_eq!(result.usage.total_tokens, 28);
+        assert_eq!(result.summary_usage.unwrap().total_tokens, 14);
+        assert!(result.tool_runs.is_empty());
+
+        let summary = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        let final_call = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        server.join().unwrap();
+        assert!(requests.try_recv().is_err());
+        for request in [&summary, &final_call] {
+            assert!(request.starts_with(&format!("POST {path} HTTP/1.1")));
+            assert_eq!(captured_payload(request)["model"], "fixture-model");
+        }
+        let summary = captured_payload(&summary);
+        assert!(
+            summary
+                .get("tools")
+                .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+        );
+        assert!(summary.to_string().contains("Archived turn"));
+        assert!(!summary.to_string().contains("CURRENT question"));
+        let final_call = captured_payload(&final_call);
+        assert!(
+            final_call["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        );
+        let final_call = final_call.to_string();
+        assert!(
+            final_call.contains("Synthetic older decision")
+                && final_call.contains("Recent answer")
+                && final_call.contains("CURRENT question")
+        );
+        assert!(!final_call.contains("long detail"));
+    }
 }

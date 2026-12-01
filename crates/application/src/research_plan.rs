@@ -6,10 +6,10 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+use muriarc_core::MIN_GROUPING_COHORTS;
+pub use muriarc_core::{MAX_GROUPING_CANDIDATES, MAX_GROUPING_COHORTS};
+
 pub const RESEARCH_GROUPING_SCHEMA_VERSION: u32 = 1;
-/// Keeps one plan below SQLite's bounded-query and human-review limits.
-pub const MAX_GROUPING_CANDIDATES: usize = 200;
-pub const MAX_GROUPING_COHORTS: usize = 20;
 pub const MAX_GROUPING_FACTORS: usize = 16;
 
 /// One authorized animal snapshot used to create a deterministic grouping
@@ -260,7 +260,7 @@ fn validate_request(request: &ExperimentGroupingRequest) -> Result<(), ResearchP
     {
         return Err(ResearchPlanError::InvalidScope);
     }
-    if !(2..=MAX_GROUPING_COHORTS).contains(&request.cohort_names.len()) {
+    if !(MIN_GROUPING_COHORTS..=MAX_GROUPING_COHORTS).contains(&request.cohort_names.len()) {
         return Err(ResearchPlanError::InvalidCohorts);
     }
     let cohort_names = request

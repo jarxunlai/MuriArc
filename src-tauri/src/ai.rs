@@ -11,8 +11,8 @@ use muriarc_ai::{
     AiWorkflowService, ApprovalDecision, ApprovalRequirement, AssistantConversationDetail,
     AssistantConversationStartRequest, AssistantConversationStartResponse,
     AssistantConversationSummary, AssistantTurnMedia, AssistantTurnRequest, AssistantTurnResponse,
-    DraftDecisionRequest, DraftDecisionResponse, DraftStatus, ScopeSet, ToolScope,
-    WriteDraftSummary,
+    AttachmentSourceResolver, DraftDecisionRequest, DraftDecisionResponse, DraftStatus, ScopeSet,
+    ToolScope, WriteDraftSummary,
 };
 use muriarc_core::{
     Actor, AiAutonomyMode, AiConversationArchiveFilter, AiConversationChange, AiExtractionDraft,
@@ -31,7 +31,6 @@ use crate::{
         DesktopAiImages, PrivateImageContent, PrivateImageView, RejectAiExtractionInput,
         UploadPrivateAiImageInput,
     },
-    ai_source_resolver::DesktopAiSourceResolver,
     data::DesktopDataState,
     settings::{SettingsError, SettingsService},
 };
@@ -88,7 +87,10 @@ impl DesktopAiState {
         let store = Arc::new(data.store_ref().clone());
         let domain_store: Arc<dyn MuriArcStore> = store.clone();
         let operation_store: Arc<dyn AiOperationStore> = store.clone();
-        let source_resolver = Arc::new(DesktopAiSourceResolver::new(data.clone()));
+        let source_resolver = Arc::new(AttachmentSourceResolver::new(
+            domain_store.clone(),
+            data.attachments_ref().clone(),
+        ));
         let model_profiles: Arc<dyn AiModelProfileStore> = store.clone();
         let data_tools = Arc::new(DesktopAiDataTools::new(data.clone()));
         let images = DesktopAiImages::new(

@@ -54,9 +54,10 @@ import type {
   TimelineEvent,
   WorkspaceSettings,
 } from '@/domain/models'
+import { currentGenotypingRecords } from '@/domain/genetics'
+import { defaultAiAutonomy } from '@/domain/aiAutonomy'
+import { isAiSourceImage } from '@/domain/aiFiles'
 import { builtinAiProviderPresets } from './aiProviderPresets'
-// Only used inside method bodies, so the gateway.ts <-> demoGateway.ts cycle is safe at module init.
-import { defaultAiAutonomy, valueRecord } from './gateway'
 import type {
   AiExtractionRecord,
   AiModelDefaultsView,
@@ -108,24 +109,6 @@ import type {
 import { seedAnimals, seedCages, seedDataJobs, seedExperiments } from './mock-data'
 
 const clone = <T>(value: T): T => structuredClone(value)
-const DEMO_AI_SOURCE_IMAGE_MEDIA_TYPES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/tiff',
-])
-
-function isDemoAiSourceImage(source: AiSource): boolean {
-  const mediaType = source.mediaType.split(';', 1)[0]?.trim().toLowerCase() ?? ''
-  if (DEMO_AI_SOURCE_IMAGE_MEDIA_TYPES.has(mediaType)) return true
-  if (mediaType && mediaType !== 'application/octet-stream') return false
-  const extension = source.fileName.split('.').at(-1)?.toLowerCase()
-  return extension === 'png'
-    || extension === 'jpg'
-    || extension === 'jpeg'
-    || extension === 'tif'
-    || extension === 'tiff'
-}
-
 class DemoDomainStore {
   cages = clone(seedCages)
   animals = clone(seedAnimals)
@@ -1033,17 +1016,13 @@ export class DemoGateway implements MuriArcGateway {
   }
   async enrollAnimal(input: EnrollAnimalInput) {
     await pause(20)
-    const latestByDefinition = new Map<string, GenotypingRecord>()
-    this.store.genotypingRecords
-      .filter((record) => record.animalId === input.animalId)
-      .sort((left, right) => (left.assessedAt ?? left.createdAt).localeCompare(
-        right.assessedAt ?? right.createdAt,
-      ))
-      .forEach((record) => latestByDefinition.set(record.genotypeDefinitionId, record))
+    const currentRecords = currentGenotypingRecords(
+      this.store.genotypingRecords.filter((record) => record.animalId === input.animalId),
+    )
     const participation: Participation = {
       id: crypto.randomUUID(), experimentId: input.experimentId, animalId: input.animalId,
       cohortId: input.cohortId, status: 'enrolled', enrolledAt: new Date().toISOString(),
-      genotypeSnapshot: [...latestByDefinition.values()].map((record) => ({
+      genotypeSnapshot: currentRecords.map((record) => ({
         genotypingRecordId: record.id,
         genotypeDefinitionId: record.genotypeDefinitionId,
         state: record.state,
@@ -1759,7 +1738,7 @@ export class DemoGateway implements MuriArcGateway {
       if (!image) throw new Error('图片证据不存在或不属于当前会话')
       return { imageId: id, sha256: image.sha256, displayOrder }
     })
-    const sourceImageCount = selectedSources.filter(isDemoAiSourceImage).length
+    const sourceImageCount = selectedSources.filter(isAiSourceImage).length
     const visualInputCount = imageIds.length + sourceImageCount
     if (visualInputCount > 8) {
       throw new Error('每轮最多使用 8 个图片输入')

@@ -219,3 +219,33 @@ fn membership_role_changes_preserve_scope_and_revision() {
     assert!(project_membership.meta.deleted_at.is_some());
     assert_eq!(project_membership.meta.revision, 3);
 }
+
+#[test]
+fn current_genotypes_follow_definition_order_and_preserve_decode_errors() {
+    let lab = Uuid::new_v4();
+    let animal = Uuid::new_v4();
+    let record = |definition| {
+        GenotypingRecord::new(
+            lab,
+            animal,
+            Uuid::from_u128(definition),
+            GenotypingState::Expected,
+            None,
+            now(),
+        )
+        .unwrap()
+    };
+    let a = record(1);
+    let b = record(2);
+    assert_eq!(
+        current_genotypes_from_ordered_history([Ok(b.clone()), Ok(a.clone())]).unwrap(),
+        vec![a.clone(), b]
+    );
+    assert!(matches!(
+        current_genotypes_from_ordered_history([
+            Err(StoreError::Serialization("invalid historical row".into())),
+            Ok(a),
+        ]),
+        Err(StoreError::Serialization(_))
+    ));
+}

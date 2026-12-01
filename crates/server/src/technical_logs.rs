@@ -157,28 +157,30 @@ mod postgres {
             Self { store }
         }
 
+        async fn read_policy(
+            connection: &mut sqlx::PgConnection,
+            lab_id: Uuid,
+        ) -> Result<TechnicalLogPolicyView, TechnicalLogError> {
+            let row = sqlx::query("SELECT max_rows, min_retention_days, revision FROM technical_log_policies WHERE lab_id = $1")
+                .bind(lab_id).fetch_optional(connection).await.map_err(|_| TechnicalLogError::Unavailable)?;
+            Ok(row.map_or_else(TechnicalLogPolicyView::default, |row| {
+                TechnicalLogPolicyView {
+                    max_rows: row.try_get("max_rows").unwrap_or(DEFAULT_MAX_ROWS),
+                    min_retention_days: row
+                        .try_get("min_retention_days")
+                        .unwrap_or(DEFAULT_MIN_RETENTION_DAYS),
+                    revision: row.try_get("revision").unwrap_or(0),
+                }
+            }))
+        }
+
         async fn preview_in(
             &self,
             transaction: &mut Transaction<'_, Postgres>,
             lab_id: Uuid,
         ) -> Result<TechnicalLogCleanupPreview, TechnicalLogError> {
-            let policy = sqlx::query(
-                "SELECT max_rows, min_retention_days, revision FROM technical_log_policies WHERE lab_id = $1",
-            )
-            .bind(lab_id)
-            .fetch_optional(&mut **transaction)
-            .await
-            .map_err(|_| TechnicalLogError::Unavailable)?;
-            let (max_rows, min_retention_days, revision) =
-                policy.map_or((DEFAULT_MAX_ROWS, DEFAULT_MIN_RETENTION_DAYS, 0), |row| {
-                    (
-                        row.try_get("max_rows").unwrap_or(DEFAULT_MAX_ROWS),
-                        row.try_get("min_retention_days")
-                            .unwrap_or(DEFAULT_MIN_RETENTION_DAYS),
-                        row.try_get("revision").unwrap_or(0),
-                    )
-                });
-            let cutoff = Utc::now() - chrono::Duration::days(i64::from(min_retention_days));
+            let policy = Self::read_policy(transaction, lab_id).await?;
+            let cutoff = Utc::now() - chrono::Duration::days(i64::from(policy.min_retention_days));
             let total_rows: i64 = sqlx::query_scalar(
                 "SELECT count(*)::bigint FROM technical_log_events WHERE lab_id = $1",
             )
@@ -190,7 +192,7 @@ mod postgres {
                 "WITH ranked AS (SELECT occurred_at, row_number() OVER (ORDER BY occurred_at DESC, id DESC) AS row_number FROM technical_log_events WHERE lab_id = $1) SELECT count(*)::bigint FROM ranked WHERE row_number > $2 AND occurred_at < $3",
             )
             .bind(lab_id)
-            .bind(max_rows)
+            .bind(policy.max_rows)
             .bind(cutoff)
             .fetch_one(&mut **transaction)
             .await
@@ -199,7 +201,7 @@ mod postgres {
                 total_rows,
                 eligible_rows,
                 cutoff,
-                policy_revision: revision,
+                policy_revision: policy.revision,
             })
         }
 
@@ -241,8 +243,8 @@ mod postgres {
             lab_id: Uuid,
             cutoff: DateTime<Utc>,
         ) -> Result<i64, TechnicalLogError> {
-            let deleted = sqlx::query("WITH ranked AS (SELECT id, occurred_at, row_number() OVER (ORDER BY occurred_at DESC, id DESC) AS row_number FROM technical_log_events WHERE lab_id = $1), eligible AS (SELECT id FROM ranked WHERE row_number > COALESCE((SELECT max_rows FROM technical_log_policies WHERE lab_id = $1), 20000) AND occurred_at < $2) DELETE FROM technical_log_events t USING eligible e WHERE t.id = e.id")
-                .bind(lab_id).bind(cutoff).execute(&mut **transaction).await
+            let deleted = sqlx::query("WITH ranked AS (SELECT id, occurred_at, row_number() OVER (ORDER BY occurred_at DESC, id DESC) AS row_number FROM technical_log_events WHERE lab_id = $1), eligible AS (SELECT id FROM ranked WHERE row_number > COALESCE((SELECT max_rows FROM technical_log_policies WHERE lab_id = $1), $3) AND occurred_at < $2) DELETE FROM technical_log_events t USING eligible e WHERE t.id = e.id")
+                .bind(lab_id).bind(cutoff).bind(DEFAULT_MAX_ROWS).execute(&mut **transaction).await
                 .map_err(|_| TechnicalLogError::Unavailable)?.rows_affected();
             Ok(i64::try_from(deleted).unwrap_or(i64::MAX))
         }
@@ -280,17 +282,13 @@ mod postgres {
             &self,
             lab_id: Uuid,
         ) -> Result<TechnicalLogPolicyView, TechnicalLogError> {
-            let row = sqlx::query("SELECT max_rows, min_retention_days, revision FROM technical_log_policies WHERE lab_id = $1")
-                .bind(lab_id).fetch_optional(self.store.pool()).await.map_err(|_| TechnicalLogError::Unavailable)?;
-            Ok(row.map_or_else(TechnicalLogPolicyView::default, |row| {
-                TechnicalLogPolicyView {
-                    max_rows: row.try_get("max_rows").unwrap_or(DEFAULT_MAX_ROWS),
-                    min_retention_days: row
-                        .try_get("min_retention_days")
-                        .unwrap_or(DEFAULT_MIN_RETENTION_DAYS),
-                    revision: row.try_get("revision").unwrap_or(0),
-                }
-            }))
+            let mut connection = self
+                .store
+                .pool()
+                .acquire()
+                .await
+                .map_err(|_| TechnicalLogError::Unavailable)?;
+            Self::read_policy(&mut connection, lab_id).await
         }
 
         async fn save_policy(
@@ -420,6 +418,117 @@ pub use postgres::Service as PostgresTechnicalLogService;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn postgres_retention_combines_age_and_rank_and_attributes_cleanup() {
+        use muriarc_core::{Actor, Lab, MuriArcStore, User, test_database::postgres_test_url};
+        use muriarc_store_postgres::PostgresStore;
+
+        let Some(url) = postgres_test_url() else {
+            return;
+        };
+        let store = PostgresStore::connect(&url).await.unwrap();
+        store.migrate().await.unwrap();
+        let now = Utc::now();
+        let setup = AuditContext::system(WriteSource::Migration);
+        let lab = Lab::new(format!("Retention fixture {}", Uuid::new_v4()), now).unwrap();
+        store.create_lab(&lab, &setup).await.unwrap();
+        let user = User::new(
+            lab.id,
+            format!("{}@retention.test", Uuid::new_v4()),
+            "Fixture operator",
+            now,
+        )
+        .unwrap();
+        store.create_user(&user, &setup).await.unwrap();
+        let audit = AuditContext {
+            actor: Actor::human(user.id, &user.display_name),
+            source: WriteSource::Web,
+            request_id: Some(Uuid::new_v4().to_string()),
+            reason: Some("fixture cleanup".into()),
+        };
+        let service = PostgresTechnicalLogService::new(store.clone());
+        // Seed only this synthetic lab. Bulk setup avoids firing automatic
+        // retention on each row before testing the preview and manual path.
+        sqlx::query(
+            "INSERT INTO technical_log_events (id, lab_id, method, path, status_code, occurred_at)
+            SELECT gen_random_uuid(), $1, 'GET', '/fixture', 200, $2 FROM generate_series(1, 1003)",
+        )
+        .bind(lab.id)
+        .bind(now - chrono::Duration::days(3))
+        .execute(store.pool())
+        .await
+        .unwrap();
+
+        let default = service.get_policy(lab.id).await.unwrap();
+        assert_eq!(default, TechnicalLogPolicyView::default());
+        let preview = service.preview_cleanup(lab.id).await.unwrap();
+        assert_eq!(
+            (
+                preview.total_rows,
+                preview.eligible_rows,
+                preview.policy_revision
+            ),
+            (1003, 0, 0)
+        );
+        for (expected_revision, min_retention_days, eligible) in [(0, 7, 0), (1, 1, 3)] {
+            let saved = service
+                .save_policy(
+                    lab.id,
+                    SaveTechnicalLogPolicyInput {
+                        max_rows: 1000,
+                        min_retention_days,
+                        expected_revision,
+                    },
+                    &audit,
+                )
+                .await
+                .unwrap();
+            assert_eq!(service.get_policy(lab.id).await.unwrap(), saved);
+            let preview = service.preview_cleanup(lab.id).await.unwrap();
+            assert_eq!(
+                (
+                    preview.total_rows,
+                    preview.eligible_rows,
+                    preview.policy_revision
+                ),
+                (1003, eligible, expected_revision + 1)
+            );
+        }
+        let after = service.cleanup(lab.id, 2, 3, &audit).await.unwrap();
+        assert_eq!((after.total_rows, after.eligible_rows), (1000, 0));
+
+        service
+            .record(TechnicalLogEvent {
+                id: Uuid::new_v4(),
+                lab_id: lab.id,
+                user_id: None,
+                request_id: None,
+                method: "GET".into(),
+                path: "/fixture".into(),
+                status_code: 200,
+                occurred_at: now,
+            })
+            .await
+            .unwrap();
+        let cleanups = sqlx::query_scalar::<_, serde_json::Value>(
+            "SELECT jsonb_build_array(actor_type, actor_user_id, source, request_id, after_json)
+             FROM audit_entries WHERE lab_id = $1 AND entity_type = 'technical_log_policy'
+             AND action = 'cleanup' ORDER BY actor_type",
+        )
+        .bind(lab.id)
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            cleanups,
+            [
+                serde_json::json!(["human", user.id, "web", audit.request_id, {"deletedRows": 3}]),
+                serde_json::json!(["system", null, "system", null, {"deletedRows": 1}]),
+            ]
+        );
+    }
 
     #[test]
     fn retention_defaults_and_bounds_are_explicit() {

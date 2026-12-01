@@ -100,3 +100,5 @@ The candidate source identity is `1.0.0 / E0001 / permanent-upgrade`. The perman
 ## Architecture decisions
 
 Internal Chinese ADRs record the detailed choices: [ADR-0001](adr/0001-application-layer_cn.md), [ADR-0002](adr/0002-workspace-tenancy_cn.md), [ADR-0003](adr/0003-transaction-boundaries_cn.md), [ADR-0004](adr/0004-genetics-v2-compatibility_cn.md), [ADR-0005](adr/0005-breeding-atomicity_cn.md), [ADR-0006](adr/0006-observation-version-policy_cn.md), [ADR-0007](adr/0007-enrollment-genotype-snapshot_cn.md), and [ADR-0008](adr/0008-runtime-identity-and-account-security_cn.md).
+
+For shared-rule ownership, rejected alternatives and engineering follow-up, see [ADR-0009](adr/0009-shared-contract-ownership_cn.md) and the [engineering governance workbook](log/ARCHITECTURE_GOVERNANCE_cn.md) (internal, in Chinese).

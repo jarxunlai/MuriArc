@@ -1,23 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
+use muriarc_core::ai_store_validation::{
+    validate_ai_turn_records, validate_approval, validate_autonomy_grant, validate_conversation,
+    validate_initial_conversation_autonomy, validate_message, validate_tool_run,
+};
 use muriarc_core::{
-    ActorType, AiAutonomyGrant, AiConversation, AiConversationArchiveFilter, AiConversationFilter,
-    AiConversationMessage, AiConversationMessageRole, AiConversationUpdate,
-    AiExperimentGroupingApplication, AiOperationStore, AnimalEvent, AnimalEventKind, Approval,
-    ApprovalDecision, AuditAction, AuditContext, EntityType, ExperimentStatus,
-    GenotypeSnapshotEntry, GenotypingRecord, Measurement, Participation, ParticipationStatus,
-    ProjectStatus, Provenance, ProvenanceSource, RecordMeta, RecordStatus, StoreError, StoreResult,
-    ToolRun, ToolRunStatus, WriteSource, ai_source_ref_safe_audit_snapshot,
+    AiAutonomyGrant, AiConversation, AiConversationArchiveFilter, AiConversationFilter,
+    AiConversationMessage, AiConversationUpdate, AiExperimentGroupingApplication, AiOperationStore,
+    AnimalEvent, AnimalEventKind, Approval, ApprovalDecision, AuditAction, AuditContext,
+    EntityType, ExperimentStatus, Measurement, Participation, ProjectStatus, Provenance,
+    ProvenanceSource, RecordStatus, StoreError, StoreResult, ToolRun, ToolRunStatus,
+    ai_source_ref_safe_audit_snapshot,
 };
 use serde_json::Value;
 use sqlx::{Row, Sqlite, sqlite::SqliteRow};
 use uuid::Uuid;
 
 use super::{
-    GENOTYPING_RECORD_COLUMNS, SqliteStore, append_derived_animal_event_tx, encode,
-    insert_measurement_tx, insert_provenance_tx, map_sqlx, meta, optional_uuid, snapshot, uuid,
-    write_audit,
+    SqliteStore, append_derived_animal_event_tx, encode, insert_measurement_tx,
+    insert_participation_with_snapshot, insert_provenance_tx, map_sqlx, meta, optional_uuid,
+    snapshot, uuid, write_audit,
 };
 
 const CONVERSATION_COLUMNS: &str = "id, lab_id, project_id, user_id, title, model_profile_id, model_profile_version, legacy_read_only, pinned_at, archived_at, created_at, updated_at, deleted_at, revision";
@@ -25,7 +28,6 @@ const MESSAGE_COLUMNS: &str = "id, conversation_id, lab_id, project_id, user_id,
 const TOOL_RUN_COLUMNS: &str = "id, conversation_id, lab_id, project_id, user_id, tool_name, input_json, output_json, status, source, started_at, completed_at, error, created_at, updated_at, deleted_at, revision";
 const APPROVAL_COLUMNS: &str = "id, tool_run_id, requested_diff_json, decision, decided_by, decided_at, reason, created_at, updated_at, deleted_at, revision";
 const AUTONOMY_GRANT_COLUMNS: &str = "id, conversation_id, lab_id, project_id, user_id, session_id, mode, allowed_categories_json, batch_limit, step_up_verified_at, last_used_at, expires_at, revoked_at, created_at, updated_at, deleted_at, revision";
-const MAX_AI_TURN_TOOL_RUNS: usize = 128;
 
 fn parse_json(value: &str) -> StoreResult<Value> {
     serde_json::from_str(value).map_err(|error| StoreError::Serialization(error.to_string()))
@@ -155,85 +157,6 @@ fn autonomy_grant_from_row(row: &SqliteRow) -> StoreResult<AiAutonomyGrant> {
     })
 }
 
-fn validate_autonomy_grant(value: &AiAutonomyGrant) -> StoreResult<()> {
-    let mode_metadata_is_valid = match value.mode {
-        muriarc_core::AiAutonomyMode::Full => {
-            value.session_id.is_some_and(|id| !id.is_nil())
-                && value.step_up_verified_at.is_some()
-                && value.expires_at.is_some()
-        }
-        muriarc_core::AiAutonomyMode::Ask | muriarc_core::AiAutonomyMode::Auto => {
-            value.session_id.is_none()
-                && value.step_up_verified_at.is_none()
-                && value.expires_at.is_none()
-        }
-    };
-    if value.id.is_nil()
-        || value.conversation_id.is_nil()
-        || value.lab_id.is_nil()
-        || value.user_id.is_nil()
-        || value.allowed_categories.is_empty()
-        || value.batch_limit != value.mode.batch_limit()
-        || value.batch_limit > 100
-        || !mode_metadata_is_valid
-    {
-        return Err(StoreError::Validation(
-            "invalid AI autonomy grant".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_conversation(value: &AiConversation) -> StoreResult<()> {
-    if value.id.is_nil()
-        || value.lab_id.is_nil()
-        || value.user_id.is_nil()
-        || value.project_id.is_some_and(|id| id.is_nil())
-        || value.title.trim().is_empty()
-        || value.title.chars().count() > 256
-        || value.title.chars().any(char::is_control)
-        || value
-            .model_profile
-            .is_none_or(|binding| binding.profile_id.is_nil() || binding.profile_version <= 0)
-        || value.legacy_read_only
-    {
-        return Err(StoreError::Validation(
-            "new AI conversations require a valid immutable model profile binding and a 1-256 character title"
-                .to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_initial_conversation_autonomy(
-    conversation: &AiConversation,
-    grant: &AiAutonomyGrant,
-    audit: &AuditContext,
-) -> StoreResult<()> {
-    validate_conversation(conversation)?;
-    validate_autonomy_grant(grant)?;
-    if conversation.meta.revision != 1
-        || conversation.meta.deleted_at.is_some()
-        || grant.meta.revision != 1
-        || grant.meta.deleted_at.is_some()
-        || grant.revoked_at.is_some()
-        || grant.conversation_id != conversation.id
-        || grant.lab_id != conversation.lab_id
-        || grant.project_id != conversation.project_id
-        || grant.user_id != conversation.user_id
-    {
-        return Err(StoreError::Validation(
-            "initial AI autonomy grant must match its new conversation scope and owner".to_owned(),
-        ));
-    }
-    if audit.actor.user_id != Some(conversation.user_id) {
-        return Err(StoreError::Validation(
-            "AI conversation audit actor must match its owner".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 async fn validate_conversation_references_tx(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     conversation: &AiConversation,
@@ -343,12 +266,6 @@ async fn insert_autonomy_grant_tx(
     Ok(())
 }
 
-fn validate_message(value: &AiConversationMessage) -> StoreResult<()> {
-    value
-        .validate()
-        .map_err(|error| StoreError::Validation(error.to_string()))
-}
-
 async fn insert_message_tx(
     tx: &mut sqlx::Transaction<'_, Sqlite>,
     value: &AiConversationMessage,
@@ -387,145 +304,6 @@ async fn insert_message_tx(
         ),
     )
     .await
-}
-
-fn validate_tool_run(value: &ToolRun) -> StoreResult<()> {
-    if value.tool_name.trim().is_empty()
-        || value.tool_name.len() > 64
-        || value.error.as_ref().is_some_and(|error| error.len() > 1024)
-    {
-        return Err(StoreError::Validation("invalid AI tool run".to_owned()));
-    }
-    Ok(())
-}
-
-fn validate_approval(value: &Approval) -> StoreResult<()> {
-    let decision_state_valid = match value.decision {
-        ApprovalDecision::Pending => value.decided_by.is_none() && value.decided_at.is_none(),
-        ApprovalDecision::Approved | ApprovalDecision::Rejected => {
-            value.decided_by.is_some() && value.decided_at.is_some()
-        }
-    };
-    if !decision_state_valid
-        || value
-            .reason
-            .as_ref()
-            .is_some_and(|reason| reason.len() > 1024)
-    {
-        return Err(StoreError::Validation(
-            "invalid AI approval state".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn has_initial_meta(meta: &RecordMeta) -> bool {
-    meta.revision == 1 && meta.deleted_at.is_none() && meta.created_at == meta.updated_at
-}
-
-fn validate_ai_turn_records(
-    user_message: &AiConversationMessage,
-    assistant_message: &AiConversationMessage,
-    tool_runs: &[ToolRun],
-    approvals: &[Approval],
-    expected_last_sequence: i64,
-    audit: &AuditContext,
-) -> StoreResult<()> {
-    validate_message(user_message)?;
-    validate_message(assistant_message)?;
-    if expected_last_sequence < 0
-        || user_message.role != AiConversationMessageRole::User
-        || assistant_message.role != AiConversationMessageRole::Assistant
-        || assistant_message.sequence != user_message.sequence.checked_add(1).unwrap_or(i64::MIN)
-        || user_message.id == assistant_message.id
-        || user_message.conversation_id != assistant_message.conversation_id
-        || user_message.lab_id != assistant_message.lab_id
-        || user_message.project_id != assistant_message.project_id
-        || user_message.user_id != assistant_message.user_id
-        || !has_initial_meta(&user_message.meta)
-        || !has_initial_meta(&assistant_message.meta)
-        || audit.actor.actor_type != ActorType::Ai
-        || audit.actor.user_id != Some(user_message.user_id)
-        || audit.source != WriteSource::Ai
-    {
-        return Err(StoreError::Validation(
-            "AI turn messages must be one contiguous owner-scoped user/assistant pair".to_owned(),
-        ));
-    }
-    if tool_runs.len() > MAX_AI_TURN_TOOL_RUNS
-        || approvals.len() > MAX_AI_TURN_TOOL_RUNS
-        || approvals.len() > tool_runs.len()
-    {
-        return Err(StoreError::Validation(
-            "AI turn contains too many tool or approval records".to_owned(),
-        ));
-    }
-
-    let mut tool_ids = BTreeSet::new();
-    let mut awaiting_tool_ids = BTreeSet::new();
-    for tool_run in tool_runs {
-        validate_tool_run(tool_run)?;
-        let timestamps_valid = tool_run.started_at.is_some()
-            && tool_run
-                .started_at
-                .zip(tool_run.completed_at)
-                .is_none_or(|(started_at, completed_at)| completed_at >= started_at);
-        let state_valid = tool_run.output.is_some()
-            && tool_run.source == WriteSource::Ai
-            && match tool_run.status {
-                ToolRunStatus::AwaitingApproval => {
-                    tool_run.completed_at.is_none() && tool_run.error.is_none()
-                }
-                ToolRunStatus::Completed => {
-                    tool_run.completed_at.is_some() && tool_run.error.is_none()
-                }
-                ToolRunStatus::Pending
-                | ToolRunStatus::Running
-                | ToolRunStatus::Failed
-                | ToolRunStatus::Cancelled => false,
-            };
-        if tool_run.id.is_nil()
-            || tool_run.conversation_id != Some(user_message.conversation_id)
-            || tool_run.lab_id != user_message.lab_id
-            || tool_run.project_id != user_message.project_id
-            || tool_run.user_id != user_message.user_id
-            || !has_initial_meta(&tool_run.meta)
-            || !timestamps_valid
-            || !state_valid
-            || !tool_ids.insert(tool_run.id)
-        {
-            return Err(StoreError::Validation(
-                "invalid or duplicate AI turn tool run".to_owned(),
-            ));
-        }
-        if tool_run.status == ToolRunStatus::AwaitingApproval {
-            awaiting_tool_ids.insert(tool_run.id);
-        }
-    }
-
-    let mut approval_ids = BTreeSet::new();
-    let mut approval_tool_ids = BTreeSet::new();
-    for approval in approvals {
-        validate_approval(approval)?;
-        if approval.id.is_nil()
-            || approval.tool_run_id.is_nil()
-            || approval.decision != ApprovalDecision::Pending
-            || !has_initial_meta(&approval.meta)
-            || !approval_ids.insert(approval.id)
-            || !tool_ids.contains(&approval.tool_run_id)
-            || !approval_tool_ids.insert(approval.tool_run_id)
-        {
-            return Err(StoreError::Validation(
-                "invalid or duplicate AI turn approval".to_owned(),
-            ));
-        }
-    }
-    if approval_tool_ids != awaiting_tool_ids {
-        return Err(StoreError::Validation(
-            "every awaiting AI tool run must have exactly one approval".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 async fn insert_tool_run_tx(
@@ -865,121 +643,6 @@ pub(crate) async fn validate_resolution_replay_tx(
         ));
     }
     Ok(())
-}
-
-fn validate_grouping_application(
-    application: &AiExperimentGroupingApplication,
-    tool_run: &ToolRun,
-    approval: &Approval,
-) -> StoreResult<()> {
-    let cohort_ids = application
-        .cohorts
-        .iter()
-        .map(|cohort| cohort.id)
-        .collect::<BTreeSet<_>>();
-    let participation_ids = application
-        .participations
-        .iter()
-        .map(|participation| participation.id)
-        .collect::<BTreeSet<_>>();
-    let animal_ids = application
-        .participations
-        .iter()
-        .map(|participation| participation.animal_id)
-        .collect::<BTreeSet<_>>();
-    let revision_ids = application
-        .expected_animal_revisions
-        .iter()
-        .map(|value| value.animal_id)
-        .collect::<BTreeSet<_>>();
-    let weight_ids = application
-        .expected_latest_weights
-        .iter()
-        .map(|value| value.animal_id)
-        .collect::<BTreeSet<_>>();
-    let valid_hash = application.input_snapshot_sha256.len() == 64
-        && application
-            .input_snapshot_sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit());
-    if approval.decision != ApprovalDecision::Approved
-        || tool_run.status != ToolRunStatus::Completed
-        || tool_run.tool_name != "experiment_grouping_draft"
-        || tool_run.lab_id != application.lab_id
-        || tool_run.project_id != Some(application.project_id)
-        || application.lab_id.is_nil()
-        || application.project_id.is_nil()
-        || application.experiment_id.is_nil()
-        || application.expected_project_revision <= 0
-        || application.expected_experiment_revision <= 0
-        || !(2..=20).contains(&application.cohorts.len())
-        || application.participations.is_empty()
-        || application.participations.len() > 200
-        || application.expected_animal_revisions.len() > 200
-        || cohort_ids.len() != application.cohorts.len()
-        || participation_ids.len() != application.participations.len()
-        || animal_ids.len() != application.participations.len()
-        || revision_ids.len() != application.expected_animal_revisions.len()
-        || !animal_ids.is_subset(&revision_ids)
-        || application.expected_latest_weights.len() > 200
-        || weight_ids.len() != application.expected_latest_weights.len()
-        || (!weight_ids.is_empty() && weight_ids != revision_ids)
-        || !valid_hash
-        || application.cohorts.iter().any(|cohort| {
-            cohort.experiment_id != application.experiment_id
-                || cohort.meta.revision != 1
-                || cohort.meta.deleted_at.is_some()
-                || cohort.name.trim().is_empty()
-        })
-        || application.participations.iter().any(|participation| {
-            participation.experiment_id != application.experiment_id
-                || participation.status != ParticipationStatus::Enrolled
-                || participation
-                    .cohort_id
-                    .is_none_or(|id| !cohort_ids.contains(&id))
-                || !participation.genotype_snapshot.is_empty()
-                || participation.meta.revision != 1
-                || participation.meta.deleted_at.is_some()
-        })
-        || application
-            .expected_animal_revisions
-            .iter()
-            .any(|value| value.animal_id.is_nil() || value.expected_revision <= 0)
-        || application.expected_latest_weights.iter().any(|value| {
-            value.animal_id.is_nil()
-                || value.measurement_id.is_some() != value.expected_revision.is_some()
-                || value.measurement_id.is_some_and(|id| id.is_nil())
-                || value
-                    .expected_revision
-                    .is_some_and(|revision| revision <= 0)
-        })
-    {
-        return Err(StoreError::Validation(
-            "invalid approved AI experiment grouping draft".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn ai_grouping_provenance(
-    application: &AiExperimentGroupingApplication,
-    entity_type: EntityType,
-    entity_id: Uuid,
-    tool_run: &ToolRun,
-    audit: &AuditContext,
-    recorded_at: chrono::DateTime<chrono::Utc>,
-) -> Provenance {
-    let mut provenance = Provenance::from_audit(
-        application.lab_id,
-        Some(application.project_id),
-        entity_type,
-        entity_id,
-        audit,
-        recorded_at,
-    );
-    provenance.source = ProvenanceSource::Ai;
-    provenance.tool_run_id = Some(tool_run.id);
-    provenance
 }
 
 #[async_trait]
@@ -1631,7 +1294,7 @@ impl AiOperationStore for SqliteStore {
         expected_approval_revision: i64,
         audit: &AuditContext,
     ) -> StoreResult<Vec<Participation>> {
-        validate_grouping_application(application, tool_run, approval)?;
+        application.validate_for_apply(tool_run, approval)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
 
         let project_locked = sqlx::query(
@@ -1801,8 +1464,7 @@ impl AiOperationStore for SqliteStore {
             .await?;
             insert_provenance_tx(
                 &mut tx,
-                &ai_grouping_provenance(
-                    application,
+                &application.provenance_for(
                     EntityType::Cohort,
                     cohort.id,
                     tool_run,
@@ -1815,46 +1477,7 @@ impl AiOperationStore for SqliteStore {
 
         let mut applied = Vec::with_capacity(application.participations.len());
         for proposed in &application.participations {
-            let rows = sqlx::query(&format!(
-                "SELECT {GENOTYPING_RECORD_COLUMNS} FROM genotyping_records WHERE animal_id = ? AND deleted_at IS NULL AND voided_at IS NULL ORDER BY created_at, id"
-            ))
-            .bind(proposed.animal_id.to_string())
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-            let mut latest = BTreeMap::<Uuid, GenotypingRecord>::new();
-            for row in &rows {
-                let record = super::genotyping_record_from_row(row)?;
-                latest.insert(record.genotype_definition_id, record);
-            }
-            let mut participation = proposed.clone();
-            participation.genotype_snapshot = latest
-                .into_values()
-                .map(|record| GenotypeSnapshotEntry {
-                    genotyping_record_id: record.id,
-                    genotype_definition_id: record.genotype_definition_id,
-                    state: record.state,
-                    assessed_at: record.assessed_at,
-                })
-                .collect();
-            sqlx::query(
-                "INSERT INTO experiment_participations (id, experiment_id, animal_id, cohort_id, status, enrolled_at, exited_at, genotype_snapshot_json, created_at, updated_at, deleted_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(participation.id.to_string())
-            .bind(participation.experiment_id.to_string())
-            .bind(participation.animal_id.to_string())
-            .bind(participation.cohort_id.map(|id| id.to_string()))
-            .bind(encode(&participation.status)?)
-            .bind(participation.enrolled_at)
-            .bind(participation.exited_at)
-            .bind(serde_json::to_string(&participation.genotype_snapshot).map_err(|error| StoreError::Serialization(error.to_string()))?)
-            .bind(participation.meta.created_at)
-            .bind(participation.meta.updated_at)
-            .bind(participation.meta.deleted_at)
-            .bind(participation.meta.revision)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
+            let participation = insert_participation_with_snapshot(&mut tx, proposed).await?;
             write_audit(
                 &mut tx,
                 application.lab_id,
@@ -1869,8 +1492,7 @@ impl AiOperationStore for SqliteStore {
             .await?;
             insert_provenance_tx(
                 &mut tx,
-                &ai_grouping_provenance(
-                    application,
+                &application.provenance_for(
                     EntityType::Participation,
                     participation.id,
                     tool_run,

@@ -1,5 +1,6 @@
 mod ai_models;
 mod ai_store;
+pub mod ai_store_validation;
 mod animal;
 mod breeding;
 mod common;

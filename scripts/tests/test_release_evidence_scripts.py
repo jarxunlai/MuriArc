@@ -104,6 +104,28 @@ class MatrixTests(unittest.TestCase):
                 ["11111111-1111-4111-8111-111111111111"],
             )
 
+    def test_rc_plan_preserves_catalog_and_configured_profile_order(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            postgres = entry()
+            sqlite = dict(postgres, backend="sqlite", fixture_id="22222222-2222-4222-8222-222222222222")
+            sqlite["immutable_entry_digest"] = catalog_check.canonical_digest(
+                {key: sqlite[key] for key in catalog_check.ENTRY_DIGEST_KEYS}
+            )
+            config = definition()
+            config["rc_profiles"] = ["managed-compose", "desktop-windows", "native-system"]
+            write_json(root / "catalog.json", {"format_version": 1, "entries": [postgres, sqlite]})
+            write_json(root / "matrix.json", config)
+            plan = matrix.build_plan(SimpleNamespace(
+                mode="rc", catalog=root / "catalog.json", definition=root / "matrix.json",
+                changed_file=None, changed_files_file=None,
+            ))
+            self.assertEqual(plan["runs"], [
+                {"fixture_id": postgres["fixture_id"], "profile": "managed-compose"},
+                {"fixture_id": postgres["fixture_id"], "profile": "native-system"},
+                {"fixture_id": sqlite["fixture_id"], "profile": "desktop-windows"},
+            ])
+
     def test_rc_rejects_empty_catalog_and_weakened_policy(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

@@ -10,6 +10,7 @@ import {
   NForm,
   NFormItem,
   NModal,
+  NPopconfirm,
   NRadioButton,
   NRadioGroup,
   NSelect,
@@ -18,7 +19,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
-import { Archive, BookOpen, CheckCircle2, Download, FileSpreadsheet, Plus, RefreshCw, UploadCloud, XCircle } from '@lucide/vue'
+import { Archive, BookOpen, CheckCircle2, Download, FileSpreadsheet, RefreshCw, UploadCloud, XCircle } from '@lucide/vue'
 import type { DataJob, Experiment } from '@/domain/models'
 import { gateway } from '@/services/gateway'
 import {
@@ -26,7 +27,6 @@ import {
   defaultAnimalExportOptions,
   type AnimalExportField,
   type AnimalImportSchema,
-  type DataArtifact,
   type ImportKind,
   type ImportPreview,
   type ImportReceipt,
@@ -47,6 +47,7 @@ import {
   type EditableImportMapping,
 } from '@/services/importMapping'
 import PageHeader from '@/components/PageHeader.vue'
+import { useArtifactDownload } from '@/composables/useArtifactDownload'
 import GenotypingBatchImport from '@/components/GenotypingBatchImport.vue'
 
 const message = useMessage()
@@ -56,7 +57,9 @@ const dataGateway = createDataGateway(gateway)
 const jobs = ref<DataJob[]>([])
 const experiments = ref<Experiment[]>([])
 const loading = ref(true)
+const jobsError = ref(false)
 const busy = ref(false)
+const { pendingDownload, downloading, createAndDownload, retryDownload, dismissDownload } = useArtifactDownload(dataGateway)
 const step = ref(1)
 const selectedFile = ref<File>()
 const preview = ref<ImportPreview>()
@@ -84,11 +87,11 @@ const showingGenotypingBatch = computed(() => animalDataMode.value
   && animalWorkflow.value === 'genotyping')
 const importKind = ref<ImportKind>(animalImportAllowed.value ? 'animal' : 'measurement')
 const selectedExperimentId = ref<string>()
-const stepLabels = ['选择文件', '识别字段', '检查与预览', '事务写入']
+const stepLabels = ['选择文件', '识别字段', '检查与预览', '导入完成']
 const supportsXlsxTemplates = computed(() => dataGateway.animalImportTemplateFormats.includes('xlsx'))
 const pageTitle = computed(() => animalDataMode.value ? '动物数据' : '数据中心')
 const pageDescription = computed(() => animalDataMode.value
-  ? '批量登记动物，或将一批基因鉴定结果与胶图证据绑定后原子写入并全程溯源。'
+  ? '批量登记动物，或一次保存整批基因鉴定结果及对应胶图，保留证据来源。'
   : '导入实验测量、查看任务历史并创建完整业务归档快照。')
 const jobStatusMeta: Record<DataJob['status'], { label: string; type: 'default' | 'info' | 'warning' | 'success' | 'error' }> = {
   queued: { label: '排队中', type: 'default' },
@@ -119,7 +122,7 @@ const targetLabels: Record<string, string> = {
   measured_at: '测量时间',
 }
 const exportFieldOptions: Array<{ label: string; value: AnimalExportField; disabled?: boolean }> = [
-  { label: '编号 scope（固定）', value: 'identifier_scope', disabled: true },
+  { label: '编号范围（固定）', value: 'identifier_scope', disabled: true },
   { label: '项目名称（固定）', value: 'project_name', disabled: true },
   { label: '动物显示编号（固定）', value: 'display_id', disabled: true },
   { label: '性别', value: 'sex' },
@@ -176,6 +179,9 @@ async function refreshJobs() {
   loading.value = true
   try {
     jobs.value = await gateway.listDataJobs()
+    jobsError.value = false
+  } catch {
+    jobsError.value = true
   } finally {
     loading.value = false
   }
@@ -199,7 +205,7 @@ async function selectFile(event: Event) {
     await refreshJobs()
   } catch (error) {
     message.error(error instanceof Error ? error.message : '文件解析失败')
-    await resetImport(false)
+    clearImport()
   } finally {
     busy.value = false
   }
@@ -216,7 +222,7 @@ function updateMapping(source: string, target: string | null) {
 
 async function revalidateMapping() {
   const current = preview.value
-  if (!current || !mappingDirty.value) return
+  if (busy.value || !current || !mappingDirty.value) return
   busy.value = true
   try {
     applyPreview(await dataGateway.remapImport(current.jobId, currentCanonicalMapping.value))
@@ -231,12 +237,12 @@ async function revalidateMapping() {
 
 async function confirmImport() {
   const current = preview.value
-  if (!current || !current.canConfirm || mappingDirty.value) return
+  if (busy.value || !current || !current.canConfirm || mappingDirty.value) return
   busy.value = true
   try {
     receipt.value = await dataGateway.confirmImport(current.jobId, current.previewHash)
     step.value = 4
-    message.success(`已事务写入 ${receipt.value.counts.animals + receipt.value.counts.measurements} 条核心记录`)
+    message.success(`导入完成：动物 ${receipt.value.counts.animals} 条，测量 ${receipt.value.counts.measurements} 条`)
     await refreshJobs()
   } catch (error) {
     message.error(error instanceof Error ? error.message : '确认导入失败')
@@ -245,16 +251,21 @@ async function confirmImport() {
   }
 }
 
-async function resetImport(cancelPending = true) {
-  const pendingJobId = preview.value?.jobId
-  if (cancelPending && pendingJobId && !receipt.value) {
-    try {
-      await dataGateway.cancelImport(pendingJobId)
-      await refreshJobs()
-    } catch (error) {
-      message.warning(error instanceof Error ? error.message : '未能取消导入任务')
-    }
+async function cancelPendingImport() {
+  if (busy.value || !preview.value || receipt.value) return
+  busy.value = true
+  try {
+    await dataGateway.cancelImport(preview.value.jobId)
+    clearImport()
+    await refreshJobs()
+  } catch (error) {
+    message.error(`未能取消导入，当前预览已保留。${error instanceof Error ? error.message : ''}`)
+  } finally {
+    busy.value = false
   }
+}
+
+function clearImport() {
   step.value = 1
   selectedFile.value = undefined
   preview.value = undefined
@@ -314,26 +325,15 @@ async function createExport() {
     }),
     currentProjectId.value ? '项目动物业务导出已生成' : '动物业务导出已生成',
   )
-  if (created) showExport.value = false
+  if (created) {
+    showExport.value = false
+    await refreshJobs()
+  }
 }
 
 async function createSnapshot() {
-  await createAndDownload(() => dataGateway.createSnapshot(), '完整业务归档快照已生成（当前仅供校验与留存）')
-}
-
-async function createAndDownload(factory: () => Promise<DataArtifact>, success: string): Promise<boolean> {
-  busy.value = true
-  try {
-    const artifact = await factory()
-    await dataGateway.downloadArtifact(artifact)
-    message.success(`${success}（SHA-256 ${artifact.sha256.slice(0, 12)}…）`)
+  if (await createAndDownload(() => dataGateway.createSnapshot(), '归档快照已生成，可用于离线留存与校验，不能恢复数据库')) {
     await refreshJobs()
-    return true
-  } catch (error) {
-    message.error(error instanceof Error ? error.message : '数据任务失败')
-    return false
-  } finally {
-    busy.value = false
   }
 }
 
@@ -369,14 +369,17 @@ onMounted(async () => {
   <div class="page">
     <PageHeader :title="pageTitle" :description="pageDescription">
       <template #actions>
-        <n-button v-if="exportAllowed" secondary :loading="busy" @click="showExport = true">
+        <n-button v-if="exportAllowed" secondary :loading="downloading" :disabled="busy || !!pendingDownload" @click="showExport = true">
           <template #icon><Download :size="17" /></template>配置动物导出
-        </n-button>
-        <n-button v-if="importAllowed && !showingGenotypingBatch" type="primary" :disabled="busy" @click="resetImport()">
-          <template #icon><Plus :size="17" /></template>新建导入
         </n-button>
       </template>
     </PageHeader>
+
+    <n-alert v-if="pendingDownload" class="download-recovery" type="warning" title="文件已生成，但未下载">
+      {{ pendingDownload.fileName }}
+      <n-button secondary size="small" :loading="downloading" @click="retryDownload">重新下载</n-button>
+      <n-button text size="small" :disabled="downloading" @click="dismissDownload">不再重试</n-button>
+    </n-alert>
 
     <section v-if="animalDataMode && genotypingBatchAllowed" class="workflow-switch surface" aria-label="动物数据录入类型">
       <button type="button" :class="{ active: animalWorkflow === 'registration' }" @click="animalWorkflow = 'registration'">
@@ -393,7 +396,10 @@ onMounted(async () => {
       <div v-if="importAllowed" class="import-panel surface">
         <header>
           <div><UploadCloud :size="19" /><div><strong>{{ importTitle }}</strong><span>CSV / XLSX · 最大 32 MiB</span></div></div>
-          <button v-if="step > 1" type="button" :disabled="busy" @click="resetImport()">取消并重新选择</button>
+          <n-popconfirm v-if="step === 3 && preview" positive-text="取消本次导入" negative-text="保留预览" @positive-click="cancelPendingImport">
+            <template #trigger><button type="button" :disabled="busy">取消本次导入</button></template>
+            取消 {{ preview.fileName }} 的导入？不会导入文件中的数据；如需再次导入，请重新选择文件。
+          </n-popconfirm>
         </header>
         <ol class="steps" aria-label="导入进度">
           <li
@@ -451,7 +457,7 @@ onMounted(async () => {
         </div>
         <div v-else-if="step === 2" class="processing">
           <n-spin size="small" /><strong>正在识别 {{ selectedFile?.name }}</strong>
-          <span>流式接收后检查表头、字段类型、关系和冲突…</span>
+          <span>正在检查表头、字段格式、记录关系和冲突…</span>
         </div>
         <div v-else-if="step === 3 && preview" class="mapping-preview">
           <div class="file-summary">
@@ -484,49 +490,49 @@ onMounted(async () => {
           </div>
           <div v-if="mappingDirty" class="validation-note mapping-changed">
             <strong>字段映射已修改</strong>
-            <span>旧预览已锁定，必须由后端重新解析同一文件后才能确认写入。</span>
+            <span>请重新校验字段对应关系，检查新预览后再确认导入。</span>
           </div>
           <div v-else-if="preview.issues.length" class="validation-note" :class="{ blocking: blockingCount > 0 }">
             <strong>{{ blockingCount ? `${blockingCount} 个阻断错误` : `${warningCount} 个提示` }}</strong>
             <span v-for="issue in preview.issues.slice(0, 4)" :key="`${issue.row}-${issue.code}`">{{ issue.row ? `第 ${issue.row} 行：` : '' }}{{ issue.message }}</span>
             <span v-if="preview.issues.length > 4">另有 {{ preview.issues.length - 4 }} 项，请下载完整报告。</span>
           </div>
-          <div v-else class="validation-ok"><CheckCircle2 :size="17" /><span>校验通过，可以事务写入。</span></div>
+          <div v-else class="validation-ok"><CheckCircle2 :size="17" /><span>校验通过。确认后将一次性保存本次导入的数据。</span></div>
           <div class="import-actions">
-            <n-button :disabled="!preview.issues.length || mappingDirty" @click="downloadIssueReport">下载校验报告</n-button>
-            <n-button secondary :loading="busy" :disabled="!mappingDirty" @click="revalidateMapping">按此映射重新校验</n-button>
-            <n-button type="primary" :loading="busy" :disabled="!preview.canConfirm || mappingDirty" @click="confirmImport">确认预览并事务写入</n-button>
+            <n-button v-if="preview.issues.length && !mappingDirty" @click="downloadIssueReport">下载校验报告</n-button>
+            <n-button v-if="mappingDirty" secondary :loading="busy" @click="revalidateMapping">按此映射重新校验</n-button>
+            <n-button type="primary" :loading="busy" :disabled="!preview.canConfirm || mappingDirty" @click="confirmImport">确认导入</n-button>
           </div>
         </div>
         <div v-else class="created">
           <CheckCircle2 :size="38" /><strong>导入已完成</strong>
-          <span v-if="receipt">动物 {{ receipt.counts.animals }} · 事件 {{ receipt.counts.animalEvents }} · 测量 {{ receipt.counts.measurements }}{{ receipt.replayed ? ' · 幂等重放' : '' }}</span>
-          <n-button type="primary" secondary @click="resetImport(false)">继续导入</n-button>
+          <span v-if="receipt">动物 {{ receipt.counts.animals }} · 事件 {{ receipt.counts.animalEvents }} · 测量 {{ receipt.counts.measurements }}{{ receipt.replayed ? ' · 此次请求未重复写入' : '' }}</span>
+          <n-button type="primary" secondary @click="clearImport">继续导入</n-button>
         </div>
       </div>
 
       <aside class="principles surface">
         <h3>支持范围与数据安全</h3>
         <ul>
-          <li><CheckCircle2 :size="15" />解析和校验先于写入</li>
-          <li><CheckCircle2 :size="15" />确认时校验预览哈希</li>
+          <li><CheckCircle2 :size="15" />选文件只生成预览，不会立即导入</li>
+          <li><CheckCircle2 :size="15" />确认时会核对是否仍是你查看的那份预览</li>
           <li><XCircle :size="15" />冲突不覆盖、不自动合并</li>
           <li><CheckCircle2 :size="15" />任务、操作者与来源留痕</li>
           <li><CheckCircle2 :size="15" />普通导入：{{ animalDataMode ? '动物登记' : '动物登记、实验测量' }}</li>
-          <li><CheckCircle2 :size="15" />业务导出固定不包含 animal UUID</li>
-          <li v-if="!animalDataMode"><CheckCircle2 :size="15" />快照：完整业务归档；当前不可 restore/apply</li>
+          <li><CheckCircle2 :size="15" />导出不包含系统内部的动物标识（UUID）</li>
+          <li v-if="!animalDataMode"><CheckCircle2 :size="15" />快照用于离线留存与校验，不能用于恢复数据库</li>
         </ul>
-        <n-button v-if="snapshotAllowed && !animalDataMode" block secondary :loading="busy" @click="createSnapshot">
+        <n-button v-if="snapshotAllowed && !animalDataMode" block secondary :loading="downloading" :disabled="busy || !!pendingDownload" @click="createSnapshot">
           <template #icon><Archive :size="16" /></template>创建完整归档快照
         </n-button>
       </aside>
     </section>
 
     <n-modal v-model:show="showExport" preset="card" title="配置动物业务导出" class="export-dialog" :bordered="false">
-      <n-alert type="info" :show-icon="false">普通业务导出固定不包含 animal UUID；编号 scope、项目名称和显示编号作为可理解的复合身份固定输出。</n-alert>
+      <n-alert type="info" :show-icon="false">普通导出不包含系统内部的动物标识（UUID）；编号 scope、项目名称和显示编号作为可理解的复合身份固定输出。</n-alert>
       <n-form label-placement="top">
         <div class="export-grid">
-          <n-form-item label="格式"><n-radio-group v-model:value="exportFormat"><n-radio-button value="xlsx">XLSX（多 sheet）</n-radio-button><n-radio-button value="csv">CSV（动物摘要）</n-radio-button></n-radio-group></n-form-item>
+          <n-form-item label="格式"><n-radio-group v-model:value="exportFormat"><n-radio-button value="xlsx">XLSX（多个工作表）</n-radio-button><n-radio-button value="csv">CSV（动物摘要）</n-radio-button></n-radio-group></n-form-item>
           <n-form-item label="性别"><n-select v-model:value="exportOptions.filter.sexes" multiple clearable :options="[{label:'雄',value:'male'},{label:'雌',value:'female'},{label:'未知',value:'unknown'}]" placeholder="全部" /></n-form-item>
           <n-form-item label="当前状态"><n-select v-model:value="exportOptions.filter.statuses" multiple clearable :options="exportStatusOptions" placeholder="全部" /></n-form-item>
           <n-form-item label="检测状态"><n-select v-model:value="exportOptions.filter.genotyping_states" multiple clearable :options="exportGenotypingStateOptions" placeholder="全部" /></n-form-item>
@@ -550,11 +556,11 @@ onMounted(async () => {
         </n-form-item>
         <n-checkbox v-model:checked="exportOptions.include_genotype_details" :disabled="exportFormat !== 'xlsx'">XLSX 包含 genotypes 明细 sheet（每个当前记录组件一行）</n-checkbox>
       </n-form>
-      <template #footer><div class="export-actions"><n-button @click="showExport = false">取消</n-button><n-button type="primary" :loading="busy" @click="createExport">生成并下载</n-button></div></template>
+      <template #footer><div class="export-actions"><n-button @click="showExport = false">取消</n-button><n-button type="primary" :loading="downloading" :disabled="busy || !!pendingDownload" @click="createExport">生成并下载</n-button></div></template>
     </n-modal>
 
     <section v-if="!showingGenotypingBatch" class="jobs-section">
-      <header><div><h2>最近任务</h2><span>导入、导出与快照</span></div><n-button quaternary circle :loading="loading" @click="refreshJobs"><template #icon><RefreshCw :size="16" /></template></n-button></header>
+      <header><div><h2>最近任务</h2><span>导入、导出与快照</span></div><n-button quaternary circle :loading="loading" aria-label="刷新最近任务" @click="refreshJobs"><template #icon><RefreshCw :size="16" /></template></n-button></header>
       <n-spin :show="loading">
         <div class="job-list surface">
           <article v-for="job in jobs" :key="job.id">
@@ -562,7 +568,8 @@ onMounted(async () => {
             <div><strong>{{ job.name }}</strong><span>{{ job.detail }} · {{ job.createdAt }}</span></div>
             <n-tag :type="jobStatusMeta[job.status].type" size="small" round :bordered="false">{{ jobStatusMeta[job.status].label }}</n-tag>
           </article>
-          <div v-if="!jobs.length && !loading" class="empty-jobs">尚无数据任务</div>
+          <div v-if="jobsError" role="status" class="empty-jobs">任务列表未能刷新，可点击“刷新最近任务”重试。</div>
+          <div v-else-if="!jobs.length && !loading" class="empty-jobs">尚无数据任务</div>
         </div>
       </n-spin>
     </section>

@@ -24,7 +24,7 @@ class LinuxReleaseScriptTests(unittest.TestCase):
 
     def test_postgres_suites_are_required_before_rust_tests(self) -> None:
         for marker in (
-            '"${MURIARC_TEST_DATABASE_URL-}" == *muriarc_test*',
+            '[[ -n "${MURIARC_TEST_DATABASE_URL-}" ]]',
             "command -v pg_dump",
             "export MURIARC_REQUIRE_POSTGRES_TESTS=1",
         ):

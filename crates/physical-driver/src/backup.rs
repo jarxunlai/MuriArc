@@ -1129,10 +1129,6 @@ mod postgres_tests {
                 return;
             }
         }
-        assert!(
-            database_url.contains("muriarc_test"),
-            "Physical Driver integration requires the disposable muriarc_test server"
-        );
         let source_database = format!("muriarc_recovery_{}", Uuid::new_v4().simple());
         let temporary = tempdir().expect("Physical Driver test root must be created");
         let context = DriverContext::for_test(&database_url, &source_database, temporary.path())

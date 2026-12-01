@@ -5283,6 +5283,19 @@ where
         "a failed rebind attempt must not append an audit record"
     );
 
+    // A malformed conversation fails before grant or database reference checks.
+    let mut invalid_title = atomic_conversation.clone();
+    invalid_title.id = uuid::Uuid::new_v4();
+    invalid_title.title = "研".repeat(257);
+    let mut invalid_grant = initial_ask_grant(&invalid_title, now);
+    invalid_grant.batch_limit = 0;
+    assert!(matches!(
+        store.create_ai_conversation_with_autonomy(&invalid_title, &invalid_grant, &audit).await,
+        Err(StoreError::Validation(reason)) if reason ==
+            "new AI conversations require a valid immutable model profile binding and a 1-256 character title"
+    ));
+    assert_atomic_ai_start_absent(store, &invalid_title, &invalid_grant, "invalid title").await;
+
     let mut rejected_starts = Vec::new();
 
     let mut unavailable_model_conversation = atomic_conversation.clone();
@@ -5922,7 +5935,7 @@ where
                 &audit,
             )
             .await,
-        Err(StoreError::Validation(_))
+        Err(StoreError::Validation(reason)) if reason == "every awaiting AI tool run must have exactly one approval"
     ));
     assert!(matches!(
         store.get_tool_run(missing_approval_tool.id).await,
@@ -6722,6 +6735,7 @@ where
         result: Some(serde_json::json!({
             "preview_hash": plan.preview_hash,
             "measurement_count": 1,
+            "_fixture_metadata": {"revision": 1},
         })),
         error_report: None,
         cancellation_requested: false,
@@ -7024,6 +7038,15 @@ where
         completed_job.meta.revision,
         successful.job.meta.revision + 1
     );
+    let projection = completed_job.result.as_ref().unwrap();
+    assert_eq!(
+        projection.get("_fixture_metadata"),
+        Some(&serde_json::json!({"revision": 1}))
+    );
+    assert!(
+        projection.get("measurement_count").is_none(),
+        "transient preview fields are not durable receipt fields"
+    );
     let durable_receipt =
         serde_json::from_value::<ImportCommitResult>(completed_job.result.clone().unwrap())
             .unwrap();
@@ -7302,10 +7325,29 @@ where
     )
     .unwrap();
     genotype.project_id = Some(project.id);
+    // Use a fresh pair of adjacent UUIDs so even repeated contract runs do
+    // not collide. Insert the greater ID first at the same creation time.
+    genotype.id = uuid::Uuid::from_u128(genotype.id.as_u128() | 1);
     store
         .create_animal_with_genotyping_records(&first, std::slice::from_ref(&genotype), &bootstrap)
         .await
         .unwrap();
+    let mut tied = genotype.clone();
+    tied.id = uuid::Uuid::from_u128(genotype.id.as_u128() - 1);
+    tied.state = GenotypingState::Confirmed;
+    tied.assessed_at = Some(now);
+    store
+        .create_genotyping_record(&tied, &bootstrap)
+        .await
+        .unwrap();
+    let current = store
+        .list_current_genotyping_records(first.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        current.iter().map(|r| (r.id, r.state)).collect::<Vec<_>>(),
+        [(genotype.id, GenotypingState::Expected)]
+    );
     let second = Animal::new_mouse(lab.id, "GRP-002", Sex::Male, now).unwrap();
     store.create_animal(&second, &bootstrap).await.unwrap();
     for animal_id in [first.id, second.id] {
@@ -7335,6 +7377,27 @@ where
     approval.decided_at = Some(now + Duration::seconds(1));
     approval.reason = Some("I reviewed and sign this research plan".to_owned());
     approval.meta.touch(now + Duration::seconds(1));
+    // Weight-balanced plans must snapshot every candidate, even animals
+    // with no weight. Reject a partial snapshot before consuming the approval.
+    let mut partial_weights = application.clone();
+    partial_weights.expected_latest_weights = vec![AiGroupingLatestWeightRevision {
+        animal_id: genotype.animal_id,
+        measurement_id: None,
+        expected_revision: None,
+    }];
+    assert!(matches!(
+        store
+            .apply_ai_experiment_grouping_draft(
+                &partial_weights,
+                &tool,
+                expected_tool_revision,
+                &approval,
+                expected_approval_revision,
+                &human_audit,
+            )
+            .await,
+        Err(StoreError::Validation(message)) if message == "invalid approved AI experiment grouping draft"
+    ));
     let applied = store
         .apply_ai_experiment_grouping_draft(
             &application,
@@ -7359,6 +7422,28 @@ where
             state: GenotypingState::Expected,
             assessed_at: None,
         }]
+    );
+    let empty = applied
+        .iter()
+        .find(|p| p.animal_id != genotype.animal_id)
+        .unwrap();
+    assert!(empty.genotype_snapshot.is_empty());
+
+    let manual_experiment = Experiment::new(lab.id, project.id, "Manual enrollment", now).unwrap();
+    store
+        .create_experiment(&manual_experiment, &bootstrap)
+        .await
+        .unwrap();
+    let manual = store
+        .create_participation(
+            &Participation::enroll(manual_experiment.id, genotype.animal_id, now),
+            &human_audit,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        manual.genotype_snapshot,
+        first_participation.genotype_snapshot
     );
     assert_eq!(
         store.get_approval(approval.id).await.unwrap().decision,

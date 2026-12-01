@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { defineAsyncComponent, ref } from 'vue'
+import { defineAsyncComponent, nextTick, ref, watch } from 'vue'
 import {
   ExternalLink,
   GripHorizontal,
@@ -23,6 +23,23 @@ const layout = useAiWorkbenchLayout(
   currentAuthSession.value?.user.id ?? gateway.mode,
 )
 
+let opener: HTMLElement | null = null
+watch(ai.drawerOpen, (open) => {
+  if (open) {
+    opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    void nextTick(() => panel.value?.focus({ preventScroll: true }))
+  } else if (opener?.isConnected && panel.value?.contains(document.activeElement)) {
+    opener.focus({ preventScroll: true })
+  }
+}, { flush: 'sync' })
+
+function collapseOnEscape(event: KeyboardEvent) {
+  // Let an open select, confirmation dialog, or IME close itself first.
+  if (event.isComposing || event.defaultPrevented
+    || (event.target instanceof Element && event.target.closest('[aria-expanded="true"]'))) return
+  ai.drawerOpen.value = false
+}
+
 async function expandWorkspace() {
   ai.drawerOpen.value = false
   await router.push('/ai')
@@ -39,7 +56,10 @@ function startDrag(event: PointerEvent) {
   <Teleport to="body">
     <section
       v-if="ai.drawerOpen.value"
+      id="ai-workbench"
       ref="panel"
+      tabindex="-1"
+      @keydown.esc="collapseOnEscape"
       class="ai-workbench"
       :class="{ maximized: layout.maximized.value }"
       :style="layout.style.value"
@@ -76,7 +96,7 @@ function startDrag(event: PointerEvent) {
             <Minimize2 v-if="layout.maximized.value" :size="16" />
             <Maximize2 v-else :size="16" />
           </button>
-          <button type="button" title="关闭 AI 工作台" aria-label="关闭 AI 工作台" @click="ai.drawerOpen.value = false">
+          <button type="button" title="收起 AI 工作台" aria-label="收起 AI 工作台" @click="ai.drawerOpen.value = false">
             <X :size="17" />
           </button>
         </nav>

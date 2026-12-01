@@ -165,7 +165,12 @@ pub(super) fn serialize_request(
 pub(super) fn parse_response(bytes: &[u8]) -> Result<CompletionResponse, ProviderError> {
     let wire: WireResponse =
         serde_json::from_slice(bytes).map_err(|_| ProviderError::MalformedResponse)?;
+    let incomplete_reason = wire.incomplete_details.and_then(|details| details.reason);
+    if incomplete_reason.as_deref() == Some("max_output_tokens") {
+        return Err(ProviderError::OutputBudgetExhausted);
+    }
     let mut content = String::new();
+    let mut refused = false;
     let mut tool_calls = Vec::new();
     for item in wire.output {
         match item {
@@ -175,7 +180,10 @@ pub(super) fn parse_response(bytes: &[u8]) -> Result<CompletionResponse, Provide
                 for item in content_items {
                     match item {
                         WireOutputContent::OutputText { text } => content.push_str(&text),
-                        WireOutputContent::Refusal { refusal } => content.push_str(&refusal),
+                        WireOutputContent::Refusal { refusal } => {
+                            refused |= !refusal.trim().is_empty();
+                            content.push_str(&refusal);
+                        }
                         WireOutputContent::Other => {}
                     }
                 }
@@ -205,23 +213,22 @@ pub(super) fn parse_response(bytes: &[u8]) -> Result<CompletionResponse, Provide
         }
     }
     let content = (!content.trim().is_empty()).then_some(content);
-    let incomplete_reason = wire.incomplete_details.and_then(|details| details.reason);
     if content.is_none() && tool_calls.is_empty() {
-        return if incomplete_reason.as_deref() == Some("max_output_tokens") {
-            Err(ProviderError::OutputBudgetExhausted)
-        } else {
-            Err(ProviderError::EmptyResponse)
-        };
+        return Err(ProviderError::EmptyResponse);
     }
-    let finish_reason = incomplete_reason.or_else(|| {
-        if !tool_calls.is_empty() {
-            Some("tool_calls".to_owned())
-        } else if wire.status.as_deref() == Some("completed") {
-            Some("stop".to_owned())
-        } else {
-            wire.status
-        }
-    });
+    let finish_reason = if refused {
+        Some("refusal".to_owned())
+    } else {
+        incomplete_reason.or_else(|| {
+            if !tool_calls.is_empty() {
+                Some("tool_calls".to_owned())
+            } else if wire.status.as_deref() == Some("completed") {
+                Some("stop".to_owned())
+            } else {
+                wire.status
+            }
+        })
+    };
     let usage = wire.usage.map(|usage| {
         let computed_total = usage.input_tokens.saturating_add(usage.output_tokens);
         TokenUsage {

@@ -122,7 +122,7 @@ struct WireUsage {
     #[serde(default)]
     completion_tokens: u64,
     #[serde(default)]
-    total_tokens: u64,
+    total_tokens: Option<u64>,
 }
 
 pub(super) fn serialize_request(
@@ -205,11 +205,23 @@ pub(super) fn parse_response(bytes: &[u8]) -> Result<CompletionResponse, Provide
         .next()
         .ok_or(ProviderError::MalformedResponse)?;
     let finish_reason = choice.finish_reason;
+    if finish_reason.as_deref() == Some("length") {
+        return Err(ProviderError::OutputBudgetExhausted);
+    }
+    let refusal = choice
+        .message
+        .refusal
+        .filter(|text| !text.trim().is_empty());
+    let finish_reason = if refusal.is_some() {
+        Some("refusal".to_owned())
+    } else {
+        finish_reason
+    };
     let content = choice
         .message
         .content
-        .or(choice.message.refusal)
-        .filter(|content| !content.trim().is_empty());
+        .filter(|text| !text.trim().is_empty())
+        .or(refusal);
     let tool_calls = choice
         .message
         .tool_calls
@@ -231,16 +243,14 @@ pub(super) fn parse_response(bytes: &[u8]) -> Result<CompletionResponse, Provide
         })
         .collect::<Result<Vec<_>, _>>()?;
     if content.is_none() && tool_calls.is_empty() {
-        return if finish_reason.as_deref() == Some("length") {
-            Err(ProviderError::OutputBudgetExhausted)
-        } else {
-            Err(ProviderError::EmptyResponse)
-        };
+        return Err(ProviderError::EmptyResponse);
     }
     let usage = wire.usage.map(|usage| TokenUsage {
         input_tokens: usage.prompt_tokens,
         output_tokens: usage.completion_tokens,
-        total_tokens: usage.total_tokens,
+        total_tokens: usage
+            .total_tokens
+            .unwrap_or_else(|| usage.prompt_tokens.saturating_add(usage.completion_tokens)),
     });
     Ok(CompletionResponse {
         id: wire.id,

@@ -159,7 +159,7 @@ test('导入文件先进入字段匹配和冲突预览', async ({ page }) => {
   await expect(blocking).toContainText(/个阻断错误/)
   await expect(blocking).toContainText('动物编号 M-26001 已存在')
 
-  const confirm = page.getByRole('button', { name: '确认预览并事务写入' })
+  const confirm = page.getByRole('button', { name: '确认导入' })
   await expect(confirm).toBeDisabled()
   await expect(page.getByText('导入已完成', { exact: true })).not.toBeVisible()
 })
@@ -170,15 +170,15 @@ test('无冲突 CSV 可以从预览完成事务确认', async ({ page }) => {
 
   await expect(page.getByText('animals-new.csv', { exact: true })).toBeVisible()
   await expect(page.locator('.steps li.active')).toContainText('检查与预览')
-  await expect(page.locator('.validation-ok')).toContainText('校验通过，可以事务写入')
+  await expect(page.locator('.validation-ok')).toContainText('确认后将一次性保存')
 
-  const confirm = page.getByRole('button', { name: '确认预览并事务写入' })
+  const confirm = page.getByRole('button', { name: '确认导入' })
   await expect(confirm).toBeEnabled()
   await confirm.click()
 
   await expect(page.getByText('导入已完成', { exact: true })).toBeVisible()
   await expect(page.locator('.created')).toContainText('动物 2 · 事件 2 · 测量 0')
-  await expect(page.locator('.steps li.active')).toContainText('事务写入')
+  await expect(page.locator('.steps li.active')).toContainText('导入完成')
 })
 
 test('测量 CSV 绑定明确实验后以草稿测量计数写入', async ({ page }) => {
@@ -190,8 +190,8 @@ test('测量 CSV 绑定明确实验后以草稿测量计数写入', async ({ pag
 
   await expect(page.getByText('measurements-valid.csv', { exact: true })).toBeVisible()
   await expect(page.locator('.file-summary')).toContainText('实验测量')
-  await expect(page.locator('.validation-ok')).toContainText('校验通过，可以事务写入')
-  await page.getByRole('button', { name: '确认预览并事务写入' }).click()
+  await expect(page.locator('.validation-ok')).toContainText('确认后将一次性保存')
+  await page.getByRole('button', { name: '确认导入' }).click()
 
   await expect(page.getByText('导入已完成', { exact: true })).toBeVisible()
   await expect(page.locator('.created')).toContainText('动物 0 · 事件 0 · 测量 1')
@@ -278,31 +278,65 @@ test('动物 Registry 导出和完整业务归档快照都会触发浏览器下�
   const snapshotDownload = page.waitForEvent('download')
   await snapshotButton.click()
   expect((await snapshotDownload).suggestedFilename()).toBe('muriarc-demo-snapshot.json')
-  await expect(page.getByText(/完整业务归档快照已生成/)).toBeVisible()
-  await expect(page.getByText(/当前不可 restore\/apply/)).toBeVisible()
+  await expect(page.getByText(/归档快照已生成/)).toBeVisible()
+  await expect(page.getByText(/快照用于离线留存与校验，不能用于恢复数据库/)).toBeVisible()
 })
 
 test('AI 工作页保留上下文、回答和数据引用', async ({ page }) => {
   await page.goto('/#/ai')
-  await expect(page.getByTestId('conversation-mode-status')).toContainText('请求 Full（待启用）')
+  await expect(page.getByTestId('conversation-mode-status')).toContainText('请求 Ask')
   await expect(page.getByTestId('conversation-mode-status')).toContainText('实际 尚未开始')
   const prompt = page.getByLabel('发送给 AI 的消息')
-  await prompt.fill('总结进行中的实验')
+  await page.getByRole('button', { name: '总结进行中的实验' }).click()
+  await expect(prompt).toHaveValue('总结进行中的实验')
+  await expect(page.locator('.message.user')).toHaveCount(0)
   await prompt.press('Enter')
 
-  const fullDialog = page.getByRole('dialog')
-  await expect(fullDialog).toContainText('以 Full 请求开始新会话')
-  await fullDialog.getByRole('checkbox').check()
-  await fullDialog.getByRole('button', { name: '确认启用' }).click()
   await expect(page.locator('.message.user .bubble p')).toHaveText('总结进行中的实验')
   await expect(page.getByText(/浏览器演示不会读取正式数据库/)).toBeVisible()
   await expect(page.getByRole('link', { name: '动物 M-26006' })).toBeVisible()
   await expect(page.getByText(/已调用 1 个安全领域工具/)).toBeVisible()
-  await expect(page.getByTestId('conversation-mode-status')).toContainText('实际 Full')
+  await expect(page.getByTestId('conversation-mode-status')).toContainText('实际 Ask')
 
   await page.getByRole('button', { name: '新会话', exact: true }).click()
   await expect(page.locator('.message.user')).toHaveCount(0)
   await expect(page.getByText(/选择科研项目后/)).toBeVisible()
+})
+
+test('主动选 Full 才显示授权，取消后保留问题且不发送', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop-chromium', '授权契约不依赖视口')
+  await page.goto('/#/ai')
+  await selectNaiveOption(page, '[data-testid="conversation-mode-select"]', 'Full')
+  const prompt = page.getByLabel('发送给 AI 的消息')
+  await prompt.fill('检查我的实验')
+  await prompt.press('Enter')
+  await expect(page.getByRole('dialog')).toContainText('以 Full 请求开始新会话')
+  await page.getByTestId('cancel-full-start').click()
+  await expect(prompt).toHaveValue('检查我的实验')
+  await expect(page.locator('.message.user')).toHaveCount(0)
+  await prompt.press('Enter')
+  await page.getByRole('dialog').getByRole('checkbox').check()
+  await page.getByRole('button', { name: '确认启用' }).click()
+  await expect(page.getByTestId('conversation-mode-status')).toContainText('实际 Full')
+})
+
+test('更多页面不离开当前任务，关闭后保留已输入的搜索', async ({ page }, testInfo) => {
+  test.skip(testInfo.project.name === 'desktop-chromium', '桌面直接使用侧栏')
+  await page.goto('/#/animals')
+  const search = page.getByPlaceholder('搜索编号、品系、基因型或项目')
+  await search.fill('M-26006')
+  const more = page.getByRole('button', { name: '更多', exact: true })
+  await more.click()
+  const menu = page.getByRole('navigation', { name: '更多页面' })
+  await expect(menu.getByRole('link', { name: '动物数据' })).toBeVisible()
+  await expect(page).toHaveURL(/#\/animals$/)
+  await page.keyboard.press('Escape')
+  await expect(menu).toBeHidden()
+  await expect(search).toHaveValue('M-26006')
+  await more.click()
+  await menu.getByRole('link', { name: '项目资料库' }).click()
+  await expect(page).toHaveURL(/#\/library$/)
+  await expect(menu).toBeHidden()
 })
 
 test('AI 浮动工作台可由键盘移动缩放并在目标视口内保持可用', async ({ page }, testInfo) => {

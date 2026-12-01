@@ -673,9 +673,15 @@ impl AiWorkflowService {
             assistant_request =
                 assistant_request.with_vision_observation(observation.canonical_text.clone());
         }
-        let response = assistant
+        let mut response = assistant
             .run(assistant_request, &context.access_grant, credentials)
             .await?;
+        if resolved.stored_window_omitted_turns > 0 {
+            response.context.record_trim(
+                "stored_history_window",
+                resolved.stored_window_omitted_turns,
+            );
+        }
 
         let purpose = if media.provider_images.is_empty() {
             AssistantModelCallPurpose::FinalAnswer
@@ -1425,11 +1431,29 @@ impl AiWorkflowService {
             .await?;
         let expected_last_sequence = messages.last().map_or(0, |message| message.sequence);
         let history = provider_history(&messages)?;
+        // Atomic appends number each user/assistant pair 1,2; 3,4; ... .
+        // Both stores return the newest bounded window in ascending sequence.
+        // A full window starting at 1 is not evidence of any omitted history.
+        let stored_window_omitted_turns = if messages.len() == PROVIDER_HISTORY_LIMIT as usize {
+            let first = messages[0].sequence;
+            if first < 1
+                || first % 2 == 0
+                || messages
+                    .windows(2)
+                    .any(|pair| pair[0].sequence.checked_add(1) != Some(pair[1].sequence))
+            {
+                return Err(AiWorkflowError::InvalidStoredConversation);
+            }
+            u32::try_from((first - 1) / 2).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
         Ok(ResolvedConversation {
             conversation_id: conversation.id,
             project_id: conversation.project_id,
             history,
             expected_last_sequence,
+            stored_window_omitted_turns,
         })
     }
 
@@ -1504,13 +1528,7 @@ impl AiWorkflowService {
         let mut tool_runs = Vec::with_capacity(response.tool_runs.len());
         let mut approvals = Vec::with_capacity(response.drafts.len());
         let mut model_calls = prior_model_calls.to_vec();
-        model_calls.push(AssistantModelCallTrace::new(
-            purpose,
-            model_profile,
-            response.provider_id.clone(),
-            response.model.clone(),
-            response.usage,
-        ));
+        response.append_model_stages(&mut model_calls, model_profile, purpose);
         let public_source_refs = source_refs
             .iter()
             .cloned()
@@ -1861,6 +1879,7 @@ struct ResolvedConversation {
     project_id: Option<Uuid>,
     history: Vec<ChatMessage>,
     expected_last_sequence: i64,
+    stored_window_omitted_turns: u32,
 }
 
 fn authorize_conversation(
@@ -3935,6 +3954,212 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sqlite_window_counts_only_omitted_turns_and_preserves_originals_through_summary() {
+        let store = Arc::new(SqliteStore::in_memory().await.unwrap());
+        store.migrate().await.unwrap();
+        let now = Utc::now();
+        let bootstrap = AuditContext::system(WriteSource::Migration);
+        let lab = Lab::new("Workflow history", now).unwrap();
+        store.create_lab(&lab, &bootstrap).await.unwrap();
+        let user = User::new(lab.id, "history@example.test", "History researcher", now).unwrap();
+        store.create_user(&user, &bootstrap).await.unwrap();
+        let project = Project::new(lab.id, "History project", now).unwrap();
+        store.create_project(&project, &bootstrap).await.unwrap();
+        let model_profile = create_model_profile(&store, lab.id, user.id, now).await;
+        let domain: Arc<dyn MuriArcStore> = store.clone();
+        let operations: Arc<dyn AiOperationStore> = store.clone();
+        let profiles: Arc<dyn AiModelProfileStore> = store.clone();
+        let workflow = AiWorkflowService::new(domain, operations).with_model_profiles(profiles);
+        let context = AiExecutionContext::new(
+            lab.id,
+            user.id,
+            user.display_name.clone(),
+            "history-request",
+            [project.id],
+            [project.id],
+            true,
+            AccessGrant::local_user(ScopeSet::new([ToolScope::Read, ToolScope::WriteDraft])),
+        );
+        let completion = |content: &str| CompletionResponse {
+            id: Some(Uuid::new_v4().to_string()),
+            model: Some("history-model".to_owned()),
+            content: Some(content.to_owned()),
+            tool_calls: Vec::new(),
+            finish_reason: Some("stop".to_owned()),
+            usage: None,
+        };
+        let conversation_id = start_test_conversation(
+            &workflow,
+            &context,
+            model_profile,
+            Some(project.id),
+            "Workflow history",
+        )
+        .await;
+
+        let input = |text: &str| AssistantTurnRequest {
+            conversation_id,
+            project_id: Some(project.id),
+            message: text.into(),
+            source_refs: vec![],
+            image_ids: vec![],
+            vision_model_profile_id: None,
+        };
+        let runtime = AssistantRuntimeConfig {
+            history_turns: 100,
+            ..Default::default()
+        };
+        let template = workflow
+            .run_turn_with_config(
+                MockProvider::new("history", "history-model", [Ok(completion("seed-a1"))]),
+                None,
+                &context,
+                model_profile,
+                input("seed-q1"),
+                runtime,
+            )
+            .await
+            .unwrap();
+        // Use the same atomic append as a completed real turn; avoid 99 redundant model calls.
+        for n in 2..=100 {
+            let mut answer = template.clone();
+            answer.content = format!("seed-a{n}:{}", "a".repeat(240));
+            workflow
+                .persist_turn_records(
+                    &context,
+                    Some(project.id),
+                    (n - 1) * 2,
+                    &format!("seed-q{n}:{}", "q".repeat(240)),
+                    &[],
+                    &answer,
+                    &[],
+                    &[],
+                    &ai_audit(&context, "assistant_turn"),
+                )
+                .await
+                .unwrap();
+        }
+        let boundary = workflow
+            .run_turn_with_config(
+                MockProvider::new(
+                    "history",
+                    "history-model",
+                    [Ok(completion("boundary answer"))],
+                ),
+                None,
+                &context,
+                model_profile,
+                input("boundary"),
+                runtime,
+            )
+            .await
+            .unwrap();
+        assert!(!boundary.trace.context.context_trimmed);
+        let after_window = workflow
+            .run_turn_with_config(
+                MockProvider::new(
+                    "history",
+                    "history-model",
+                    [Ok(completion("after window answer"))],
+                ),
+                None,
+                &context,
+                model_profile,
+                input("after-window"),
+                runtime,
+            )
+            .await
+            .unwrap();
+        assert!(after_window.trace.context.context_trimmed);
+        assert_eq!(after_window.trace.context.trimmed_history_turns, 1);
+        assert_eq!(
+            after_window.trace.context.trim_reasons,
+            ["stored_history_window"]
+        );
+        let before = workflow
+            .get_conversation(&context, conversation_id, 200)
+            .await
+            .unwrap();
+
+        let model = MockProvider::new(
+            "history",
+            "history-model",
+            [
+                Ok(completion("synthetic-history-notes")),
+                Ok(completion("final answer")),
+            ],
+        );
+        let probe = model.clone();
+        let answer = workflow
+            .run_turn_with_config(
+                model,
+                None,
+                &context,
+                model_profile,
+                input("now"),
+                AssistantRuntimeConfig {
+                    history_token_budget: 2_048,
+                    ..runtime
+                },
+            )
+            .await
+            .unwrap();
+        let calls = probe.requests().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].tools.is_empty());
+        assert!(
+            calls[1]
+                .messages
+                .iter()
+                .any(|m| m.content == "synthetic-history-notes")
+        );
+        let intact = calls[1]
+            .messages
+            .iter()
+            .filter(|m| {
+                m.content.starts_with("seed-q")
+                    || m.content == "boundary"
+                    || m.content == "after-window"
+            })
+            .count() as u32;
+        assert_eq!(answer.trace.context.trimmed_history_turns, 102 - intact);
+        assert!(
+            answer
+                .trace
+                .context
+                .trim_reasons
+                .iter()
+                .any(|s| s == "history_summarized")
+        );
+        assert!(
+            answer
+                .trace
+                .context
+                .trim_reasons
+                .iter()
+                .any(|s| s == "stored_history_window")
+        );
+        let after = workflow
+            .get_conversation(&context, conversation_id, 200)
+            .await
+            .unwrap();
+        // Restoration still has the complete original text/response for every overlapping
+        // sequence, including originals no longer present verbatim in the provider prompt.
+        assert_eq!(before.messages[2..], after.messages[..198]);
+        assert!(after.messages.iter().any(|m| m.content.starts_with("seed-q4:") && m.content.ends_with(&"q".repeat(240))));
+        assert!(
+            !after
+                .messages
+                .iter()
+                .any(|m| m.content == "synthetic-history-notes")
+        );
+        assert_eq!(
+            after.messages.last().unwrap().response.as_ref(),
+            Some(&answer)
+        );
+    }
+
+    #[tokio::test]
     async fn successful_turns_persist_and_restore_bounded_multiturn_history() {
         let store = Arc::new(SqliteStore::in_memory().await.unwrap());
         store.migrate().await.unwrap();
@@ -4496,6 +4721,15 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_turn_persists_completed_tool_runs_and_both_messages() {
+        assert_incomplete_progress_persists(false).await;
+    }
+
+    #[tokio::test]
+    async fn context_overflow_after_work_preserves_tool_records_and_restores_partial_turn() {
+        assert_incomplete_progress_persists(true).await;
+    }
+
+    async fn assert_incomplete_progress_persists(overflow: bool) {
         let store = Arc::new(SqliteStore::in_memory().await.unwrap());
         store.migrate().await.unwrap();
         let now = Utc::now();
@@ -4532,7 +4766,7 @@ mod tests {
                 Ok(CompletionResponse {
                     id: Some(format!("incomplete-response-{index}")),
                     model: Some("incomplete-model".to_owned()),
-                    content: None,
+                    content: overflow.then(|| "x".repeat(100_000)),
                     tool_calls: vec![ProviderToolCall {
                         id: format!("resource-search-{index}"),
                         name: ToolName::ResourceSearch.as_str().to_owned(),
@@ -4553,7 +4787,7 @@ mod tests {
         .await;
 
         let turn = workflow
-            .run_turn(
+            .run_turn_with_config(
                 MockProvider::new("incomplete", "incomplete-model", completions),
                 None,
                 &context,
@@ -4566,17 +4800,34 @@ mod tests {
                     image_ids: Vec::new(),
                     vision_model_profile_id: None,
                 },
+                if overflow {
+                    AssistantRuntimeConfig {
+                        max_input_tokens: 16_384,
+                        history_token_budget: 0,
+                        ..AssistantRuntimeConfig::default()
+                    }
+                } else {
+                    AssistantRuntimeConfig::default()
+                },
             )
             .await
             .unwrap();
 
         assert_eq!(
             turn.incomplete_reason,
-            Some(AssistantIncompleteReason::IterationLimitExceeded)
+            Some(if overflow {
+                AssistantIncompleteReason::ContextBudgetExceeded
+            } else {
+                AssistantIncompleteReason::IterationLimitExceeded
+            })
         );
         assert_eq!(
             turn.tool_runs.len(),
-            AssistantLimits::default().max_iterations - 1
+            if overflow {
+                1
+            } else {
+                AssistantLimits::default().max_iterations - 1
+            }
         );
         for trace in &turn.tool_runs {
             let persisted = store.get_tool_run(trace.tool_run_id).await.unwrap();

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isPrivateImageType, privateImageAccept } from '@/domain/aiFiles'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ImagePlus, Images, ScanSearch, ShieldCheck } from '@lucide/vue'
 import { NButton, NEmpty, NProgress, NSelect, NTag, useMessage } from 'naive-ui'
@@ -66,9 +67,8 @@ async function upload(event: Event) {
     errorMessage.value = '每批最多上传 8 张图片'
     return
   }
-  const allowed = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
   const invalid = files.find((file) =>
-    !allowed.has(file.type.toLowerCase()) || !file.size || file.size > 100 * 1024 * 1024)
+    !isPrivateImageType(file.type) || !file.size || file.size > 100 * 1024 * 1024)
   if (invalid) {
     errorMessage.value = `${invalid.name} 必须是小于 100 MiB 的 JPEG、PNG、WebP 或 GIF`
     return
@@ -133,7 +133,7 @@ onUnmounted(releaseLocalPreviews)
       class="visually-hidden"
       type="file"
       multiple
-      accept="image/jpeg,image/png,image/webp,image/gif"
+      :accept="privateImageAccept"
       aria-label="上传私人 AI 图片"
       @change="upload"
     >
@@ -190,8 +190,8 @@ onUnmounted(releaseLocalPreviews)
               <strong>{{ statusLabel(draft.status) }}</strong>
               <small>
                 {{ draft.evidence.length }} 张证据
-                · 模型 v{{ draft.modelTrace?.profileVersion ?? '—' }}
-                · revision {{ draft.revision }}
+                · 模型配置 v{{ draft.modelTrace?.profileVersion ?? '—' }}
+                · 草稿版本 {{ draft.revision }}
               </small>
             </div>
             <n-tag
@@ -209,7 +209,7 @@ onUnmounted(releaseLocalPreviews)
             />
           </div>
           <p v-if="draft.status === 'pending_approval'">
-            请回到对应实验的“录入实验数据”窗口编辑并批准；此页面不会绕过当前数据单元确认。
+            请回到对应实验的“录入实验数据”窗口核对候选值，编辑后由你决定是否批准。此页仅供查看。
           </p>
         </article>
         <n-empty v-if="!drafts.length" description="尚无图片识别候选" />

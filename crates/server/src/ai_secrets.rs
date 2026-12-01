@@ -3,10 +3,7 @@ use std::{fmt, time::Instant};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 #[cfg(feature = "postgres")]
-use muriarc_ai::{
-    AiProvider, CompletionRequest, ProviderConfig, ProviderCredentials, ProviderError,
-    TransportFailure,
-};
+use muriarc_ai::{AiProvider, CompletionRequest, ProviderConfig, ProviderCredentials};
 use muriarc_ai::{AssistantRuntimeConfig, BuiltinProvider, ProviderKind};
 use muriarc_core::{
     AiAutonomyMode, AiModelProfileBinding, AiProviderProtocol, AiProviderTransport, AuditContext,
@@ -4783,7 +4780,7 @@ mod postgres {
             Ok(AiModelValidationView {
                 ok: result.is_ok(),
                 latency_ms: started.elapsed().as_millis(),
-                error_code: result.err().map(model_validation_error_code),
+                error_code: result.err().map(|error| error.code()),
             })
         }
 
@@ -5674,35 +5671,6 @@ mod postgres {
         .await
         .map_err(|_| AiProviderStoreError::Storage)?;
         Ok(())
-    }
-
-    fn model_validation_error_code(error: ProviderError) -> &'static str {
-        match error {
-            ProviderError::InvalidConfig(_) | ProviderError::InvalidRequest(_) => {
-                "invalid_provider"
-            }
-            ProviderError::RequestTooLarge { .. } => "context_exceeded",
-            ProviderError::ResponseTooLarge { .. } => "response_too_large",
-            ProviderError::Transport {
-                kind: TransportFailure::Timeout,
-            } => "request_timeout",
-            ProviderError::Transport {
-                kind: TransportFailure::Connection,
-            } => "provider_unreachable",
-            ProviderError::Transport {
-                kind: TransportFailure::Request,
-            } => "provider_transport_error",
-            ProviderError::HttpStatus {
-                status: 401 | 403, ..
-            } => "api_key_rejected",
-            ProviderError::HttpStatus { status: 404, .. } => "model_not_found",
-            ProviderError::HttpStatus { .. } => "provider_http_error",
-            ProviderError::MalformedResponse | ProviderError::EmptyResponse => {
-                "response_format_incompatible"
-            }
-            ProviderError::OutputBudgetExhausted => "output_budget_exhausted",
-            ProviderError::MockExhausted | ProviderError::MockUnavailable => "provider_unavailable",
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7228,7 +7196,8 @@ mod postgres {
                 "first-save-profile-key"
             );
 
-            let clear_audit = user_audit(&user, "clear-all-profile-secrets");
+            let clear_request_id = format!("clear-all-profile-secrets-{}", Uuid::new_v4());
+            let clear_audit = user_audit(&user, &clear_request_id);
             let cleared = store.clear_key(user.id, &clear_audit).await.unwrap();
             assert!(!cleared.has_key);
             let secret_count: i64 = sqlx::query_scalar(
@@ -7260,7 +7229,7 @@ mod postgres {
                    AND request_id = $1
                  ORDER BY entity_id, occurred_at, id",
             )
-            .bind("clear-all-profile-secrets")
+            .bind(&clear_request_id)
             .fetch_all(postgres.pool())
             .await
             .unwrap();

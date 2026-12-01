@@ -2,10 +2,8 @@
 
 FROM node:22-bookworm-slim AS ui-build
 WORKDIR /workspace/ui
-RUN corepack enable \
-    && corepack prepare pnpm@11.5.0 --activate
 COPY ui/package.json ui/pnpm-lock.yaml ui/pnpm-workspace.yaml ./
-RUN pnpm install --frozen-lockfile
+RUN corepack enable && pnpm install --frozen-lockfile
 COPY ui/ ./
 COPY branding/ /workspace/branding/
 ENV VITE_MURIARC_GATEWAY=remote

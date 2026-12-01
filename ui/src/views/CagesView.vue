@@ -35,6 +35,7 @@ const attentionOnly = ref(false)
 const selectedAnimalIds = ref<string[]>([])
 const showAdd = ref(false)
 const showMove = ref(false)
+const pendingMoveIds = ref<string[]>([])
 const moveTarget = ref<string | null>(null)
 const busy = ref(false)
 const highlightedCage = ref<string | null>(null)
@@ -47,7 +48,16 @@ const accessContext = computed(() => currentProjectId.value
 
 const animalById = computed(() => new Map(animals.value.map((animal) => [animal.id, animal])))
 const roomOptions = computed(() => [...new Set(cages.value.map((cage) => cage.room))].map((value) => ({ label: value, value })))
-const targetOptions = computed(() => cages.value.map((cage) => ({ label: `${cage.code} · ${cage.animalIds.length}/${cage.capacity}`, value: cage.id, disabled: cage.animalIds.length >= cage.capacity })))
+const targetOptions = computed(() => cages.value.map((cage) => {
+  const incoming = pendingMoveIds.value.filter((id) => !cage.animalIds.includes(id)).length
+  const shortage = incoming > cage.capacity - cage.animalIds.length
+  const reason = !incoming ? '已在此笼' : shortage ? '位置不足' : ''
+  return { label: `${cage.code} · ${cage.animalIds.length}/${cage.capacity}${reason ? ' · ' + reason : ''}`, value: cage.id, disabled: Boolean(reason) }
+}))
+const originLabels = computed(() => [...new Set(pendingMoveIds.value.map((id) => {
+  const cageId = animalById.value.get(id)?.cageId
+  return cageId ? cages.value.find((cage) => cage.id === cageId)?.code ?? '未知笼位' : '未分配'
+}))].join('、'))
 const filteredCages = computed(() => {
   const query = search.value.trim().toLowerCase()
   return cages.value.filter((cage) => {
@@ -63,13 +73,16 @@ const attentionCount = computed(() => cages.value.filter((cage) => cage.status =
 const totalAnimals = computed(() => cages.value.reduce((sum, cage) => sum + cage.animalIds.length, 0))
 const unassignedAnimals = computed(() => animals.value.filter((animal) => !animal.cageId))
 
-async function load() {
+async function load(afterWrite?: string) {
   loading.value = true
   try {
     ;[cages.value, animals.value] = await Promise.all([
       gateway.listCages(accessContext.value),
       gateway.listAnimals(accessContext.value),
     ])
+  } catch (error) {
+    if (afterWrite) message.warning(afterWrite + '，但笼位列表未刷新。请点击刷新，不必再次提交。')
+    else message.error(error instanceof Error ? error.message : '无法读取笼位，请重试')
   } finally { loading.value = false }
 }
 
@@ -83,6 +96,7 @@ function applyRouteFocus(focus: unknown) {
   }, 1800)
 }
 
+function sexSymbol(sex?: Animal['sex']) { return sex === 'male' ? '♂' : sex === 'female' ? '♀' : '？' }
 function animalLabel(id: string) { return animalById.value.get(id)?.code ?? id }
 function openAnimal(id: string) { void router.push({ path: '/animals', query: { animal: id } }) }
 
@@ -92,24 +106,46 @@ function onDragStart(event: DragEvent, animalId: string) {
   if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
 }
 
-async function onDrop(event: DragEvent, cageId: string) {
-  if (!canManageCages.value) return
-  const animalId = event.dataTransfer?.getData('text/muriarc-animal')
-  if (!animalId) return
-  await move([animalId], cageId)
+function reviewMove(ids: string[], target: string | null = null) {
+  if (!canManageCages.value || busy.value || !ids.length || ids.some((id) => !animalById.value.has(id))) return
+  pendingMoveIds.value = [...ids]
+  moveTarget.value = target
+  showMove.value = true
 }
 
-async function move(ids = selectedAnimalIds.value, target = moveTarget.value) {
-  if (!target || !ids.length) return
+function onDrop(event: DragEvent, cageId: string) {
+  if (!canManageCages.value || busy.value) return
+  const animalId = event.dataTransfer?.getData('text/muriarc-animal')
+  if (!animalId || !animalById.value.has(animalId)) return
+  if (animalById.value.get(animalId)?.cageId === cageId) return
+  const target = cages.value.find((cage) => cage.id === cageId)
+  if (!target) return
+  if (target.animalIds.length >= target.capacity) {
+    message.warning('目标笼位当前已满，请选择其他笼位')
+    return
+  }
+  reviewMove([animalId], cageId)
+}
+
+const canConfirmMove = computed(() => Boolean(
+  canManageCages.value && !busy.value && showMove.value && pendingMoveIds.value.length
+  && targetOptions.value.some((option) => option.value === moveTarget.value && !option.disabled)
+))
+
+async function move() {
+  const ids = pendingMoveIds.value
+  const target = moveTarget.value
+  if (!target || !canConfirmMove.value) return
   busy.value = true
   try {
     await gateway.moveAnimals(ids, target)
     const targetCode = cages.value.find((cage) => cage.id === target)?.code
-    selectedAnimalIds.value = []
+    selectedAnimalIds.value = selectedAnimalIds.value.filter((id) => !ids.includes(id))
     showMove.value = false
-    await load()
+    const outcome = `已移动至笼位 ${targetCode ?? ''}`
+    message.success(outcome)
+    await load(outcome)
     highlightedCage.value = target
-    message.success(`已移动至笼位 ${targetCode ?? ''}`)
     window.setTimeout(() => { highlightedCage.value = null }, 1000)
   } catch (error) { message.error(error instanceof Error ? error.message : '移动失败') }
   finally { busy.value = false }
@@ -122,28 +158,31 @@ async function createCage() {
     await gateway.createCage({ ...newCage, code: newCage.code.trim().toUpperCase() })
     showAdd.value = false
     newCage.code = ''
-    await load()
     message.success('笼位已创建')
+    await load('笼位已创建')
   } catch (error) { message.error(error instanceof Error ? error.message : '创建失败') }
   finally { busy.value = false }
 }
 
-onMounted(load)
+onMounted(() => load())
 onUnmounted(() => {
   if (highlightTimer !== undefined) window.clearTimeout(highlightTimer)
 })
 watch(() => route.query.focus, applyRouteFocus, { immediate: true })
 watch(currentProjectId, () => {
+  showMove.value = false
+  pendingMoveIds.value = []
+  selectedAnimalIds.value = []
   if (gateway.mode === 'remote') void load()
 })
 </script>
 
 <template>
   <div class="page cages-page">
-    <PageHeader title="笼位视图" section="动物管理" :description="canManageCages ? '按房间与笼架查看动物，桌面端可直接拖放转笼。' : '查看当前项目动物所在笼位；转笼仍由动物管理员完成。'">
+    <PageHeader title="笼位视图" section="动物管理" :description="canManageCages ? '按房间与笼架查看动物，拖动或勾选动物，确认目标后转笼。' : '查看当前项目动物所在笼位；转笼仍由动物管理员完成。'">
       <template #actions>
         <n-button v-if="canManageCages" type="primary" @click="showAdd = true"><template #icon><Plus :size="17" /></template>新增笼位</n-button>
-        <n-button secondary :loading="loading" @click="load"><template #icon><RefreshCw :size="16" /></template>刷新</n-button>
+        <n-button secondary :loading="loading" @click="load()"><template #icon><RefreshCw :size="16" /></template>刷新</n-button>
       </template>
     </PageHeader>
 
@@ -189,14 +228,16 @@ watch(currentProjectId, () => {
           <n-progress type="line" :percentage="Math.round(cage.animalIds.length / cage.capacity * 100)" :show-indicator="false" :height="3" color="var(--muri-text-secondary)" rail-color="var(--muri-surface-sunken)" />
 
           <div v-if="cage.animalIds.length" class="animal-list">
-            <button
-              v-for="animalId in cage.animalIds" :key="animalId" type="button" class="animal-chip"
-              :draggable="canManageCages" @dragstart="onDragStart($event, animalId)" @click="openAnimal(animalId)"
+            <div
+              v-for="animalId in cage.animalIds" :key="animalId" class="animal-chip" :class="{ readonly: !canManageCages }"
+              :draggable="canManageCages" @dragstart="onDragStart($event, animalId)"
             >
-              <n-checkbox v-if="canManageCages" :checked="selectedAnimalIds.includes(animalId)" @click.stop @update:checked="(checked: boolean) => selectedAnimalIds = checked ? [...selectedAnimalIds, animalId] : selectedAnimalIds.filter((id) => id !== animalId)" />
-              <span class="muri-id">{{ animalLabel(animalId) }}</span>
-              <small>{{ animalById.get(animalId)?.sex === 'male' ? '♂' : '♀' }} · {{ animalById.get(animalId)?.genotype }}</small>
-            </button>
+              <n-checkbox v-if="canManageCages" :aria-label="`选择 ${animalLabel(animalId)}`" :checked="selectedAnimalIds.includes(animalId)" @click.stop @update:checked="(checked: boolean) => selectedAnimalIds = checked ? [...selectedAnimalIds, animalId] : selectedAnimalIds.filter((id) => id !== animalId)" />
+              <button type="button" class="animal-open" @click="openAnimal(animalId)">
+                <span class="muri-id">{{ animalLabel(animalId) }}</span>
+                <small>{{ sexSymbol(animalById.get(animalId)?.sex) }} · {{ animalById.get(animalId)?.genotype }}</small>
+              </button>
+            </div>
           </div>
           <div v-else class="empty-cage"><UsersRound :size="22" /><span>可接收动物</span></div>
           <footer v-if="cage.note"><span>{{ cage.note }}</span></footer>
@@ -205,22 +246,24 @@ watch(currentProjectId, () => {
         <article v-if="unassignedAnimals.length" class="cage-card unassigned-card surface">
           <header><div><span class="cage-code">未分配笼位</span><small>当前项目动物</small></div><span class="cage-status is-empty"><i aria-hidden="true" />{{ unassignedAnimals.length }} 只</span></header>
           <div class="animal-list">
-            <button v-for="animal in unassignedAnimals" :key="animal.id" type="button" class="animal-chip" @click="openAnimal(animal.id)">
-              <n-checkbox v-if="canManageCages" :checked="selectedAnimalIds.includes(animal.id)" @click.stop @update:checked="(checked: boolean) => selectedAnimalIds = checked ? [...selectedAnimalIds, animal.id] : selectedAnimalIds.filter((id) => id !== animal.id)" />
-              <span class="muri-id">{{ animal.code }}</span><small>{{ animal.sex === 'male' ? '♂' : animal.sex === 'female' ? '♀' : '？' }} · {{ animal.genotype }}</small>
-            </button>
+            <div v-for="animal in unassignedAnimals" :key="animal.id" class="animal-chip" :class="{ readonly: !canManageCages }">
+              <n-checkbox v-if="canManageCages" :aria-label="`选择 ${animal.code}`" :checked="selectedAnimalIds.includes(animal.id)" @click.stop @update:checked="(checked: boolean) => selectedAnimalIds = checked ? [...selectedAnimalIds, animal.id] : selectedAnimalIds.filter((id) => id !== animal.id)" />
+              <button type="button" class="animal-open" @click="openAnimal(animal.id)">
+                <span class="muri-id">{{ animal.code }}</span><small>{{ sexSymbol(animal.sex) }} · {{ animal.genotype }}</small>
+              </button>
+            </div>
           </div>
         </article>
       </div>
     </n-spin>
 
-    <n-empty v-if="!loading && !filteredCages.length" description="没有找到匹配的笼位" class="empty-result"><n-button @click="search = ''; room = null">清除筛选</n-button></n-empty>
+    <n-empty v-if="!loading && !filteredCages.length" description="没有找到匹配的笼位" class="empty-result"><n-button @click="search = ''; room = null; attentionOnly = false">清除筛选</n-button></n-empty>
 
     <transition name="selection">
       <div v-if="canManageCages && selectedAnimalIds.length" class="selection-bar">
         <span>已选择 <strong>{{ selectedAnimalIds.length }}</strong> 只小鼠</span>
         <n-button quaternary size="small" @click="selectedAnimalIds = []">取消</n-button>
-        <n-button type="primary" size="small" @click="showMove = true">移动到笼位</n-button>
+        <n-button type="primary" size="small" @click="reviewMove(selectedAnimalIds)">移动到笼位</n-button>
       </div>
     </transition>
 
@@ -228,20 +271,23 @@ watch(currentProjectId, () => {
       <n-form label-placement="top">
         <n-form-item label="笼位编号" required><n-input v-model:value="newCage.code" placeholder="例如 A04" /></n-form-item>
         <div class="form-grid"><n-form-item label="区域"><n-input v-model:value="newCage.room" /></n-form-item><n-form-item label="笼架"><n-input v-model:value="newCage.rack" /></n-form-item></div>
-        <n-form-item label="建议容量"><n-input-number v-model:value="newCage.capacity" :min="1" :max="20" /></n-form-item>
+        <n-form-item label="容量上限"><n-input-number v-model:value="newCage.capacity" :min="1" :max="20" /></n-form-item>
       </n-form>
       <template #footer><div class="dialog-actions"><n-button @click="showAdd = false">取消</n-button><n-button type="primary" :loading="busy" @click="createCage">创建笼位</n-button></div></template>
     </n-modal>
 
-    <n-modal v-model:show="showMove" preset="card" title="移动小鼠" class="dialog-card" :bordered="false">
-      <p class="move-copy">将 {{ selectedAnimalIds.length }} 只小鼠移动到：</p>
-      <n-select v-model:value="moveTarget" filterable :options="targetOptions" aria-label="目标笼位" placeholder="选择目标笼位" />
-      <template #footer><div class="dialog-actions"><n-button @click="showMove = false">取消</n-button><n-button type="primary" :disabled="!moveTarget" :loading="busy" @click="move()">确认移动</n-button></div></template>
+    <n-modal v-model:show="showMove" preset="card" title="移动小鼠" class="dialog-card" :bordered="false" :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy">
+      <p class="move-copy">确认将 {{ pendingMoveIds.length }} 只小鼠移动到目标笼位：</p>
+      <p class="move-copy">原笼位：{{ originLabels }}</p>
+      <p class="move-animals">{{ pendingMoveIds.map(animalLabel).join('、') }}</p>
+      <n-select v-model:value="moveTarget" :disabled="busy" filterable :options="targetOptions" aria-label="目标笼位" placeholder="选择目标笼位" />
+      <template #footer><div class="dialog-actions"><n-button :disabled="busy" @click="showMove = false">取消</n-button><n-button type="primary" :disabled="!canConfirmMove" :loading="busy" @click="move()">确认移动</n-button></div></template>
     </n-modal>
   </div>
 </template>
 
 <style scoped>
+.move-animals { max-height: 5em; overflow-y: auto; overflow-wrap: anywhere; margin: 0 0 12px; }
 .project-scope-note { margin-bottom: 12px; }
 .cage-summary { display: flex; align-items: center; gap: 18px; margin-bottom: 12px; color: var(--muri-text-secondary); font-size: 13px; }
 .cage-summary b { color: var(--muri-text); font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -269,8 +315,10 @@ watch(currentProjectId, () => {
 .animal-chip { display: grid; grid-template-columns: 18px 1fr; column-gap: 5px; min-width: 0; padding: 7px; text-align: left; border: 1px solid var(--muri-border); border-radius: var(--muri-radius-sm); background: var(--muri-surface); cursor: grab; transition: border-color var(--muri-transition-fast), background var(--muri-transition-fast); }
 .animal-chip:hover { border-color: var(--muri-border-strong); background: var(--muri-surface-hover); }
 .animal-chip:active { cursor: grabbing; }
-.animal-chip > span { overflow: hidden; font-size: 12px; font-weight: 500; text-overflow: ellipsis; }
-.animal-chip small { grid-column: 2; overflow: hidden; color: var(--muri-text-tertiary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.animal-chip.readonly { grid-template-columns: 1fr; }
+.animal-open { display: grid; min-width: 0; padding: 0; color: inherit; border: 0; background: none; text-align: left; cursor: pointer; }
+.animal-open > span { overflow: hidden; font-size: 12px; font-weight: 500; text-overflow: ellipsis; }
+.animal-chip small { overflow: hidden; color: var(--muri-text-tertiary); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .empty-cage { display: flex; height: 88px; align-items: center; justify-content: center; flex-direction: column; gap: 5px; margin-top: 12px; border: 1px dashed var(--muri-border-strong); border-radius: var(--muri-radius-sm); color: var(--muri-text-tertiary); }
 .cage-card footer { margin-top: 10px; color: var(--muri-warning-text); font-size: 12px; }
 .empty-result { padding: 70px 0; }

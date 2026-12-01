@@ -402,7 +402,9 @@ impl DesktopState {
             .into_iter()
             .rev()
             .take(500)
-            .map(|event| timeline_event(event, &cage_names, self.user_id, &operator_name))
+            .map(|event| {
+                TimelineEventView::from_event(event, &cage_names, self.user_id, &operator_name)
+            })
             .collect();
         Ok(view)
     }
@@ -1228,90 +1230,6 @@ fn procedure_view(procedure: Procedure) -> ProcedureView {
     }
 }
 
-fn timeline_event(
-    event: AnimalEvent,
-    cages: &BTreeMap<Uuid, String>,
-    local_user_id: Uuid,
-    local_operator_name: &str,
-) -> TimelineEventView {
-    let (event_type, title, detail) = match &event.kind {
-        AnimalEventKind::Registered => ("note", "登记动物".to_owned(), "创建动物档案".to_owned()),
-        AnimalEventKind::Born { birth_date } => (
-            "birth",
-            "出生登记".to_owned(),
-            format!("出生日期 {birth_date}"),
-        ),
-        AnimalEventKind::Transferred {
-            from_cage_id,
-            to_cage_id,
-        } => {
-            let from = from_cage_id
-                .and_then(|id| cages.get(&id))
-                .map(String::as_str)
-                .unwrap_or("未分配");
-            let to = to_cage_id
-                .and_then(|id| cages.get(&id))
-                .map(String::as_str)
-                .unwrap_or("未分配");
-            ("transfer", "转笼".to_owned(), format!("{from} → {to}"))
-        }
-        AnimalEventKind::StatusChanged { from, to } => {
-            ("note", "状态变更".to_owned(), format!("{from:?} → {to:?}"))
-        }
-        AnimalEventKind::Genotyped { .. } => (
-            "genotype",
-            "基因型记录".to_owned(),
-            "已更新基因型".to_owned(),
-        ),
-        AnimalEventKind::GenotypingRecorded { state, .. } => (
-            "genotype",
-            "基因检测记录".to_owned(),
-            format!("检测状态：{state:?}"),
-        ),
-        AnimalEventKind::ExperimentEnrolled { .. } | AnimalEventKind::ProcedurePerformed { .. } => {
-            (
-                "experiment",
-                "实验记录".to_owned(),
-                "已关联实验过程".to_owned(),
-            )
-        }
-        AnimalEventKind::ExperimentParticipationEnded { status, .. } => (
-            "experiment",
-            "实验参与结束".to_owned(),
-            match status {
-                ParticipationStatus::Completed => "已完成实验参与",
-                ParticipationStatus::Withdrawn => "已退出实验",
-                ParticipationStatus::Enrolled => "实验参与状态已更新",
-            }
-            .to_owned(),
-        ),
-        AnimalEventKind::MeasurementRecorded { .. } => (
-            "measurement",
-            "记录测量".to_owned(),
-            "已关联测量数据".to_owned(),
-        ),
-        AnimalEventKind::SampleCollected { .. } => (
-            "sampling",
-            "采集样本".to_owned(),
-            "已关联采样记录".to_owned(),
-        ),
-        AnimalEventKind::Note { body } => ("note", "备注".to_owned(), body.clone()),
-    };
-    TimelineEventView {
-        id: event.id.to_string(),
-        at: event.occurred_at.to_rfc3339(),
-        event_type: event_type.to_owned(),
-        title,
-        detail: event.notes.unwrap_or(detail),
-        operator: if event.recorded_by == Some(local_user_id) {
-            local_operator_name
-        } else {
-            "MuriArc"
-        }
-        .to_owned(),
-    }
-}
-
 fn job_detail(status: JobStatus, result: Option<&Value>, error: Option<&Value>) -> String {
     match status {
         JobStatus::Failed => "任务执行失败，请查看错误报告".to_owned(),
@@ -1479,9 +1397,9 @@ pub(crate) struct AnimalView {
     timeline: Vec<TimelineEventView>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TimelineEventView {
+pub(crate) struct TimelineEventView {
     id: String,
     at: String,
     #[serde(rename = "type")]
@@ -1489,6 +1407,93 @@ struct TimelineEventView {
     title: String,
     detail: String,
     operator: String,
+}
+
+impl TimelineEventView {
+    pub(crate) fn from_event(
+        event: AnimalEvent,
+        cages: &BTreeMap<Uuid, String>,
+        local_user_id: Uuid,
+        local_operator_name: &str,
+    ) -> Self {
+        let (event_type, title, detail) = match &event.kind {
+            AnimalEventKind::Registered => {
+                ("note", "登记动物".to_owned(), "创建动物档案".to_owned())
+            }
+            AnimalEventKind::Born { birth_date } => (
+                "birth",
+                "出生登记".to_owned(),
+                format!("出生日期 {birth_date}"),
+            ),
+            AnimalEventKind::Transferred {
+                from_cage_id,
+                to_cage_id,
+            } => {
+                let from = from_cage_id
+                    .and_then(|id| cages.get(&id))
+                    .map(String::as_str)
+                    .unwrap_or("未分配");
+                let to = to_cage_id
+                    .and_then(|id| cages.get(&id))
+                    .map(String::as_str)
+                    .unwrap_or("未分配");
+                ("transfer", "转笼".to_owned(), format!("{from} → {to}"))
+            }
+            AnimalEventKind::StatusChanged { from, to } => {
+                ("note", "状态变更".to_owned(), format!("{from:?} → {to:?}"))
+            }
+            AnimalEventKind::Genotyped { .. } => (
+                "genotype",
+                "基因型记录".to_owned(),
+                "已更新基因型".to_owned(),
+            ),
+            AnimalEventKind::GenotypingRecorded { state, .. } => (
+                "genotype",
+                "基因检测记录".to_owned(),
+                format!("检测状态：{state:?}"),
+            ),
+            AnimalEventKind::ExperimentEnrolled { .. }
+            | AnimalEventKind::ProcedurePerformed { .. } => (
+                "experiment",
+                "实验记录".to_owned(),
+                "已关联实验过程".to_owned(),
+            ),
+            AnimalEventKind::ExperimentParticipationEnded { status, .. } => (
+                "experiment",
+                "实验参与结束".to_owned(),
+                match status {
+                    ParticipationStatus::Completed => "已完成实验参与",
+                    ParticipationStatus::Withdrawn => "已退出实验",
+                    ParticipationStatus::Enrolled => "实验参与状态已更新",
+                }
+                .to_owned(),
+            ),
+            AnimalEventKind::MeasurementRecorded { .. } => (
+                "measurement",
+                "记录测量".to_owned(),
+                "已关联测量数据".to_owned(),
+            ),
+            AnimalEventKind::SampleCollected { .. } => (
+                "sampling",
+                "采集样本".to_owned(),
+                "已关联采样记录".to_owned(),
+            ),
+            AnimalEventKind::Note { body } => ("note", "备注".to_owned(), body.clone()),
+        };
+        TimelineEventView {
+            id: event.id.to_string(),
+            at: event.occurred_at.to_rfc3339(),
+            event_type: event_type.to_owned(),
+            title,
+            detail: event.notes.unwrap_or(detail),
+            operator: if event.recorded_by == Some(local_user_id) {
+                local_operator_name
+            } else {
+                "MuriArc"
+            }
+            .to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1596,6 +1601,49 @@ mod tests {
         RecordMeta,
     };
     use tempfile::tempdir;
+
+    #[test]
+    fn timeline_projection_preserves_the_desktop_wire_contract() {
+        let cage = Uuid::new_v4();
+        let cages = BTreeMap::from([(cage, "C-12".to_owned())]);
+        let at: DateTime<Utc> = "2026-07-19T08:30:00Z".parse().unwrap();
+        let mut event = AnimalEvent::new(
+            LOCAL_LAB_ID,
+            Uuid::new_v4(),
+            AnimalEventKind::Transferred {
+                from_cage_id: Some(Uuid::new_v4()),
+                to_cage_id: Some(cage),
+            },
+            at,
+            at + chrono::Duration::hours(1),
+        );
+        let project = |event: AnimalEvent| {
+            serde_json::to_value(TimelineEventView::from_event(
+                event,
+                &cages,
+                LOCAL_USER_ID,
+                "本机操作者",
+            ))
+            .unwrap()
+        };
+        event.recorded_by = Some(LOCAL_USER_ID);
+        assert_eq!(
+            project(event.clone()),
+            serde_json::json!({
+                "id": event.id.to_string(),
+                "at": "2026-07-19T08:30:00+00:00",
+                "type": "transfer", "title": "转笼", "detail": "未分配 → C-12",
+                "operator": "本机操作者",
+            })
+        );
+        event.notes = Some("人工备注".to_owned());
+        for nonlocal in [None, Some(Uuid::new_v4())] {
+            event.recorded_by = nonlocal;
+            let view = project(event.clone());
+            assert_eq!(view["detail"], "人工备注");
+            assert_eq!(view["operator"], "MuriArc");
+        }
+    }
 
     #[tokio::test]
     async fn bootstrap_is_idempotent_and_creates_real_local_identity() {

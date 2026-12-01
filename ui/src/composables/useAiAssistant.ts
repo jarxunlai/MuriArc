@@ -14,6 +14,7 @@ import type {
   AiWriteDraft,
   ProjectSummary,
 } from '@/domain/models'
+import { MAX_PORTABLE_AI_IMAGE_BYTES, aiSourceValidationError, isAiSourceImage, isPrivateImageType } from '@/domain/aiFiles'
 import { aiImportApprovalBlockReason } from '@/domain/aiDrafts'
 import {
   gateway,
@@ -33,18 +34,6 @@ export interface AiStagedImage {
 }
 
 const MAX_CHAT_IMAGES = 8
-const MAX_CHAT_IMAGE_BYTES = 10 * 1024 * 1024
-const CHAT_IMAGE_MEDIA_TYPES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'image/gif',
-])
-const SOURCE_IMAGE_MEDIA_TYPES = new Set([
-  'image/jpeg',
-  'image/png',
-  'image/tiff',
-])
 const drawerOpen = ref(false)
 const contextTitle = ref('MuriArc')
 const contextRoute = ref('/cages')
@@ -70,7 +59,9 @@ const selectedModelWasExplicit = ref(false)
 const selectedVisionModelProfileId = ref<string>()
 const stagedImages = ref<AiStagedImage[]>([])
 const imageStageError = ref<string>()
-const requestedMode = ref<AiAutonomyMode>('full')
+// Ordinary questions should not request elevated authority. Full is always opt-in.
+const NEW_CONVERSATION_MODE: AiAutonomyMode = 'ask'
+const requestedMode = ref<AiAutonomyMode>(NEW_CONVERSATION_MODE)
 const sending = ref(false)
 const startingConversation = ref(false)
 const loadingModels = ref(false)
@@ -85,6 +76,7 @@ const archivingSourceIds = ref(new Set<string>())
 const releasingMessageSourceIds = ref(new Set<string>())
 const releasedMessageSourceIds = ref(new Set<string>())
 const sources = ref<AiComposerSource[]>([])
+const sourceRestoreLimited = ref(false)
 const sourceFiles = new Map<string, File>()
 let conversationScopeVersion = 0
 let conversationListRequest = 0
@@ -93,12 +85,7 @@ let modelListRequest = 0
 let freshConversationRequested = false
 let assistantSessionVersion = 0
 
-const MAX_SOURCE_BYTES = 32 * 1024 * 1024
 const MAX_SOURCES_PER_TURN = 10
-const SUPPORTED_SOURCE_EXTENSIONS = new Set([
-  'xlsx', 'csv', 'tsv', 'txt', 'md', 'json', 'pdf',
-  'png', 'jpg', 'jpeg', 'tif', 'tiff',
-])
 let imageComposerConsumers = 0
 const retainedMessagePreviewUrls = new Map<string, string>()
 
@@ -106,7 +93,7 @@ function welcomeMessage(): AiMessage {
   return {
     id: 'welcome',
     role: 'assistant',
-    content: '你好，我可以查询你有权限访问的动物、项目、实验、测量、样本和基因型等正式业务数据。实验室级会话严格只读；选择科研项目后，AI 来源导入仅支持实验测量，并且只会生成可审阅草稿。动物登记仍请使用正式导入流程。',
+    content: '可以问我动物、实验和测量记录。跨项目只能查询；选择科研项目后，可以准备测量草稿，由你核对后确认。',
     createdAt: new Date().toISOString(),
   }
 }
@@ -131,6 +118,7 @@ function resetAssistantStateForIdentityChange() {
   freshConversationRequested = false
 
   drawerOpen.value = false
+  requestedMode.value = NEW_CONVERSATION_MODE
   contextTitle.value = 'MuriArc'
   contextRoute.value = '/cages'
   selectedProjectId.value = undefined
@@ -167,6 +155,7 @@ function resetAssistantStateForIdentityChange() {
   releasingMessageSourceIds.value = new Set()
   releasedMessageSourceIds.value = new Set()
   sources.value = []
+  sourceRestoreLimited.value = false
   sourceFiles.clear()
 }
 
@@ -202,19 +191,16 @@ function readableError(error: unknown): string {
   return 'AI 请求失败，请检查模型设置或稍后重试'
 }
 
+function turnFailureMessage(error: unknown): string {
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+  if (code === 'context_exceeded') return '本轮输入超过模型能处理的长度。请缩短问题或减少本次附件后再发送。'
+  if (code === 'output_budget_exhausted') return '模型在答完前已达到输出上限。可以先问其中一部分，或要求更简短的回答。'
+  return readableError(error)
+}
+
 function conversationTitleFromMessage(message: string): string {
   const normalized = message.replace(/[\p{Cc}\s]+/gu, ' ').trim()
   return Array.from(normalized).slice(0, 256).join('') || 'MuriArc AI conversation'
-}
-
-function sourceValidationError(file: File): string | undefined {
-  const extension = file.name.split('.').at(-1)?.toLocaleLowerCase() ?? ''
-  if (!SUPPORTED_SOURCE_EXTENSIONS.has(extension)) {
-    return '不支持此格式。可使用 XLSX、CSV、TSV、TXT、MD、JSON、PDF、PNG、JPEG 或 TIFF'
-  }
-  if (file.size <= 0) return '文件为空'
-  if (file.size > MAX_SOURCE_BYTES) return '单个文件不能超过 32 MiB'
-  return undefined
 }
 
 function sourceExpiresInFuture(expiresAt?: string, now = Date.now()): boolean {
@@ -231,18 +217,6 @@ function isUsableComposerSource(source: AiComposerSource, now = Date.now()): boo
   return source.status === 'ready'
     && Boolean(source.sourceId)
     && sourceExpiresInFuture(source.expiresAt, now)
-}
-
-function isImageSource(source: AiComposerSource): boolean {
-  const mediaType = source.mediaType.split(';', 1)[0]?.trim().toLowerCase() ?? ''
-  if (SOURCE_IMAGE_MEDIA_TYPES.has(mediaType)) return true
-  if (mediaType && mediaType !== 'application/octet-stream') return false
-  const extension = source.fileName.split('.').at(-1)?.toLowerCase()
-  return extension === 'png'
-    || extension === 'jpg'
-    || extension === 'jpeg'
-    || extension === 'tif'
-    || extension === 'tiff'
 }
 
 function composerSource(source: AiSource): AiComposerSource {
@@ -469,7 +443,7 @@ export function useAiAssistant() {
   const hasVisualComposerInput = computed(() =>
     Boolean(stagedImages.value.length)
     || sources.value.some((source) =>
-      (source.status === 'staged' || isUsableComposerSource(source)) && isImageSource(source)))
+      (source.status === 'staged' || isUsableComposerSource(source)) && isAiSourceImage(source)))
   const visionRoute = computed<'none' | 'direct' | 'relay'>(() => {
     if (!hasVisualComposerInput.value) return 'none'
     return currentModelSupportsVision.value ? 'direct' : 'relay'
@@ -579,10 +553,11 @@ export function useAiAssistant() {
     conversationId.value = undefined
     currentConversation.value = undefined
     messages.value = [welcomeMessage()]
+    sourceRestoreLimited.value = false
     conversationDrafts.value = []
     selectedModelProfileId.value = profileId
     selectedModelWasExplicit.value = explicitModelSelection
-    requestedMode.value = 'full'
+    requestedMode.value = NEW_CONVERSATION_MODE
     freshConversationRequested = explicit
     autonomy.value = defaultAutonomy()
     sending.value = false
@@ -649,6 +624,7 @@ export function useAiAssistant() {
     projectsLoaded.value = true
     if (selectedProjectId.value && !loaded.some((project) => project.id === selectedProjectId.value)) {
       clearSources()
+      releaseStagedImages()
       selectedProjectId.value = undefined
       resetConversation(false)
       void restoreLatestConversation(true).catch(() => undefined)
@@ -660,6 +636,7 @@ export function useAiAssistant() {
     if (selectedProjectId.value === normalized
       && conversationFilter.value.projectId === normalized) return
     clearSources()
+    releaseStagedImages()
     selectedProjectId.value = normalized
     conversationFilter.value = { ...conversationFilter.value, projectId: normalized }
     pendingDrafts.value = []
@@ -677,6 +654,7 @@ export function useAiAssistant() {
 
   function clearSources() {
     sources.value = []
+    sourceRestoreLimited.value = false
     sourceFiles.clear()
   }
 
@@ -722,11 +700,11 @@ export function useAiAssistant() {
     }
     const additions: AiStagedImage[] = []
     for (const file of selected) {
-      if (!CHAT_IMAGE_MEDIA_TYPES.has(file.type.toLowerCase())) {
+      if (!isPrivateImageType(file.type)) {
         imageStageError.value = `${file.name} 不是三种协议共同支持的 JPEG、PNG、WebP 或 GIF`
         continue
       }
-      if (!file.size || file.size > MAX_CHAT_IMAGE_BYTES) {
+      if (!file.size || file.size > MAX_PORTABLE_AI_IMAGE_BYTES) {
         imageStageError.value = `${file.name} 必须不超过 10 MiB`
         continue
       }
@@ -750,6 +728,11 @@ export function useAiAssistant() {
   }
 
   function retainImageComposer() {
+    if (imageComposerConsumers === 0) {
+      for (const image of stagedImages.value) {
+        if (!image.previewUrl) image.previewUrl = createPreviewUrl(image.file)
+      }
+    }
     imageComposerConsumers += 1
     let released = false
     return () => {
@@ -757,7 +740,11 @@ export function useAiAssistant() {
       released = true
       imageComposerConsumers = Math.max(0, imageComposerConsumers - 1)
       if (imageComposerConsumers === 0) {
-        releaseStagedImages()
+        // Hide/expand is not a discard action: keep unsent files in memory only.
+        for (const image of stagedImages.value) {
+          revokePreviewUrl(image.previewUrl)
+          image.previewUrl = ''
+        }
         releaseConversationPreviewUrls()
       }
     }
@@ -872,6 +859,7 @@ export function useAiAssistant() {
       clearSources()
       const projectChanged = selectedProjectId.value !== detail.conversation.projectId
       if (projectChanged) {
+        releaseStagedImages()
         selectedProjectId.value = detail.conversation.projectId
         pendingDrafts.value = []
       }
@@ -886,7 +874,11 @@ export function useAiAssistant() {
       mergePendingDrafts(restoredDrafts)
       conversationDrafts.value = []
       mergeConversationDrafts(restoredDrafts)
-      if (gateway.listAiSources && !detail.conversation.archivedAt) {
+      // A ready source can already have been sent. Only infer the pending
+      // set from a complete prefix, never from the last 200 messages alone.
+      const canRestoreSources = Boolean(gateway.listAiSources && !detail.conversation.archivedAt)
+      sourceRestoreLimited.value = canRestoreSources && !detail.messages.every((m, i) => m.sequence === i + 1)
+      if (gateway.listAiSources && canRestoreSources && !sourceRestoreLimited.value) {
         const submittedSourceIds = new Set(detail.messages.flatMap((message) =>
           message.sourceRefs?.map((source) => source.sourceId) ?? []))
         const available = await gateway.listAiSources({
@@ -919,7 +911,8 @@ export function useAiAssistant() {
 
   async function restoreLatestConversation(force = false) {
     const loaded = await refreshConversations()
-    if (conversationId.value || (freshConversationRequested && !force)) return
+    if (conversationId.value || (!force && (freshConversationRequested || composerDraft.value
+      || stagedImages.value.length || sources.value.length))) return
     const latest = selectedProjectId.value
       ? loaded.find((conversation) => conversation.projectId === selectedProjectId.value)
       : loaded[0]
@@ -1105,7 +1098,7 @@ export function useAiAssistant() {
     const overflow = files.slice(available)
     for (const file of accepted) {
       const clientId = crypto.randomUUID()
-      const error = sourceValidationError(file)
+      const error = aiSourceValidationError(file)
       const source: AiComposerSource = {
         clientId,
         fileName: file.name,
@@ -1300,7 +1293,7 @@ export function useAiAssistant() {
         || turnProjectId !== selectedProjectId.value) return
 
       const hasVisualTurnInput = Boolean(imageSnapshot.length)
-        || readySources.some(isImageSource)
+        || readySources.some(isAiSourceImage)
       const messageSources = readySources.map((source) => ({
         sourceId: source.sourceId,
         fileName: source.fileName,
@@ -1384,7 +1377,7 @@ export function useAiAssistant() {
           messages.value[index] = {
             id: pendingId,
             role: 'assistant',
-            content: readableError(error),
+            content: turnFailureMessage(error),
             createdAt: new Date().toISOString(),
             error: true,
           }
@@ -1542,6 +1535,7 @@ export function useAiAssistant() {
     autonomyBusy,
     busy,
     sources,
+    sourceRestoreLimited,
     sourceUploading,
     readySourceCount,
     hasPersistedMessages,

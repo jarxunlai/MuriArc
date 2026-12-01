@@ -33,10 +33,14 @@ const search = ref('')
 const rootLogAdmin = computed(() => currentAuthSession.value?.user.isEnvironmentRoot === true
   && Boolean(gateway.getTechnicalLogPolicy))
 const logPolicy = ref<TechnicalLogPolicy>()
-const maxRows = ref(20_000)
-const minRetentionDays = ref(30)
+const maxRows = ref<number | null>(null)
+const minRetentionDays = ref<number | null>(null)
 const cleanupPreview = ref<TechnicalLogCleanupPreview>()
 const logBusy = ref(false)
+const policyDirty = computed(() => Boolean(logPolicy.value) && (
+  maxRows.value !== logPolicy.value?.maxRows || minRetentionDays.value !== logPolicy.value?.minRetentionDays
+))
+watch([maxRows, minRetentionDays], () => { cleanupPreview.value = undefined })
 
 const scopes = [
   { label: '全部活动', value: '' },
@@ -91,7 +95,8 @@ async function loadLogPolicy() {
 }
 
 async function saveLogPolicy() {
-  if (!gateway.saveTechnicalLogPolicy || !logPolicy.value) return
+  if (logBusy.value || !policyDirty.value || !gateway.saveTechnicalLogPolicy || !logPolicy.value
+    || maxRows.value == null || minRetentionDays.value == null) return
   logBusy.value = true
   try {
     logPolicy.value = await gateway.saveTechnicalLogPolicy({
@@ -109,10 +114,17 @@ async function saveLogPolicy() {
 }
 
 async function previewLogCleanup() {
-  if (!gateway.previewTechnicalLogCleanup) return
+  if (logBusy.value || !logPolicy.value || policyDirty.value || !gateway.previewTechnicalLogCleanup) return
+  cleanupPreview.value = undefined
   logBusy.value = true
   try {
-    cleanupPreview.value = await gateway.previewTechnicalLogCleanup()
+    const next = await gateway.previewTechnicalLogCleanup()
+    if (next.policyRevision !== logPolicy.value.revision) {
+      logPolicy.value = undefined
+      message.error('保留策略已变更，请重新读取策略后再预览。')
+      return
+    }
+    cleanupPreview.value = next
   } catch (error) {
     message.error(error instanceof Error ? error.message : '无法预览技术日志清理')
   } finally {
@@ -121,7 +133,7 @@ async function previewLogCleanup() {
 }
 
 async function cleanTechnicalLogs() {
-  if (!gateway.cleanupTechnicalLogs || !cleanupPreview.value) return
+  if (logBusy.value || policyDirty.value || !gateway.cleanupTechnicalLogs || !cleanupPreview.value?.eligibleRows) return
   logBusy.value = true
   try {
     cleanupPreview.value = await gateway.cleanupTechnicalLogs({
@@ -130,7 +142,8 @@ async function cleanTechnicalLogs() {
     })
     message.success('符合保留策略的技术日志已删除，正式 Audit 与 Provenance 未受影响')
   } catch (error) {
-    message.error(error instanceof Error ? error.message : '技术日志清理失败')
+    cleanupPreview.value = undefined
+    message.error(error instanceof Error ? error.message : '技术日志清理失败，请重新预览')
   } finally {
     logBusy.value = false
   }
@@ -159,28 +172,32 @@ onMounted(() => {
     </PageHeader>
 
     <n-alert type="info" :show-icon="false" class="audit-note">
-      活动记录用于日常查看。正式 Audit 与 Provenance 仍保留逐实体、revision 和前后差异，不参与自动清理。
+      活动记录用于日常查看。正式审计与来源记录会保留各条记录的版本与变更内容，不参与自动清理。
     </n-alert>
 
     <section v-if="rootLogAdmin" class="log-policy surface">
       <div class="log-policy-copy">
         <ShieldCheck :size="18" />
-        <div><strong>技术日志保留</strong><span>仅 Environment Root 可设置或删除。默认最多 20,000 条且至少保留 30 天；正式审计永久保留。</span></div>
+        <div><strong>技术日志保留</strong><span>仅环境管理员可更改策略或清理。只有同时超出保留条数和最短天数的技术日志才可删除，正式审计不受影响。</span></div>
       </div>
-      <n-input-number v-model:value="maxRows" :min="1000" :max="1000000" :step="1000" aria-label="技术日志最大条数" />
-      <n-input-number v-model:value="minRetentionDays" :min="1" :max="3650" aria-label="技术日志最短保留天数" />
-      <n-button secondary :loading="logBusy" @click="saveLogPolicy">保存策略</n-button>
-      <n-button secondary :loading="logBusy" @click="previewLogCleanup">预览清理</n-button>
+      <template v-if="logPolicy">
+        <label>保留条数<n-input-number v-model:value="maxRows" :disabled="logBusy" :min="1000" :max="1000000" :step="1000" aria-label="技术日志保留条数" /></label>
+        <label>最短保留天数<n-input-number v-model:value="minRetentionDays" :disabled="logBusy" :min="1" :max="3650" aria-label="技术日志最短保留天数" /></label>
+        <n-button secondary :disabled="logBusy || !policyDirty || maxRows == null || minRetentionDays == null" @click="saveLogPolicy">保存策略</n-button>
+        <n-button secondary :disabled="logBusy || policyDirty" @click="previewLogCleanup">预览清理</n-button>
+        <span v-if="policyDirty" class="policy-hint">策略尚未保存，保存后请重新预览。</span>
+      </template>
+      <n-button v-else secondary :loading="logBusy" @click="loadLogPolicy">重新读取策略</n-button>
       <div v-if="cleanupPreview" class="cleanup-preview">
         <span>现有 {{ cleanupPreview.totalRows }} 条；按当前策略可删除 {{ cleanupPreview.eligibleRows }} 条。</span>
         <n-popconfirm
           positive-text="确认删除"
           negative-text="取消"
-          :disabled="cleanupPreview.eligibleRows === 0"
+          :disabled="logBusy || policyDirty || cleanupPreview.eligibleRows === 0"
           @positive-click="cleanTechnicalLogs"
         >
-          <template #trigger><n-button type="error" secondary :disabled="cleanupPreview.eligibleRows === 0"><template #icon><Trash2 :size="15" /></template>删除可清理日志</n-button></template>
-          只删除已预览且超过数量与最短保留期的技术日志；该动作本身写入永久审计。
+          <template #trigger><n-button type="error" secondary :disabled="logBusy || policyDirty || cleanupPreview.eligibleRows === 0"><template #icon><Trash2 :size="15" /></template>删除可清理日志</n-button></template>
+          将按已保存的策略清理技术日志，本次清理会记入正式审计。
         </n-popconfirm>
       </div>
     </section>
@@ -214,6 +231,7 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.policy-hint { grid-column: 1 / -1; color: var(--muri-text-secondary); }
 .audit-note { margin-bottom: 12px; }
 .log-policy { display: grid; grid-template-columns: minmax(280px, 1fr) 150px 150px auto auto; align-items: center; gap: 10px; margin-bottom: 12px; padding: 12px; }.log-policy-copy { display: flex; align-items: flex-start; gap: 8px; }.log-policy-copy svg { flex: 0 0 auto; color: var(--muri-primary); }.log-policy-copy div { display: flex; flex-direction: column; }.log-policy-copy span,.cleanup-preview span { color: var(--muri-text-tertiary); font-size: 11px; }.cleanup-preview { display: flex; grid-column: 1 / -1; align-items: center; justify-content: flex-end; gap: 12px; padding-top: 8px; border-top: 1px solid var(--muri-border); }
 .filters { display: grid; grid-template-columns: minmax(260px, 1fr) 150px 150px auto; align-items: center; gap: 10px; padding: 11px; margin-bottom: 12px; }

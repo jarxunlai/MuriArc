@@ -42,13 +42,19 @@ def fail(message: str, failures: list[str]) -> None:
     failures.append(message)
 
 
-def public_markdown() -> list[Path]:
+def source_paths(root: Path, patterns: list[str], *, include_untracked: bool = False) -> list[Path]:
+    # Git understands worktree boundaries, local excludes and ignored runtime data.
+    # Do not walk generated trees only to discard their files after enumeration.
+    flags = ["--cached", "--others", "--exclude-standard"] if include_untracked else ["--cached"]
     output = subprocess.check_output(
-        ["git", "-C", str(ROOT), "ls-files", "-z", "*.md"],
+        ["git", "-C", str(root), "ls-files", "-z", *flags, "--", *patterns],
         text=True,
     )
-    paths = [ROOT / rel for rel in output.split("\0") if rel]
-    return [p for p in paths if p.is_file() and not any(part in SKIP_DIRS for part in p.parts)]
+    return [
+        root / rel for rel in output.split("\0")
+        if rel and not any(part in SKIP_DIRS for part in Path(rel).parts)
+        and (root / rel).is_file() and not (root / rel).is_symlink()
+    ]
 
 
 def check_pairs(failures: list[str]) -> None:
@@ -131,9 +137,7 @@ def check_status_and_attribution(failures: list[str]) -> None:
             fail(f"{rel} must explicitly state that formal RC has not passed", failures)
 
     text_suffixes = {".md", ".json", ".toml", ".yml", ".yaml", ".ts", ".vue", ".py"}
-    for path in ROOT.rglob("*"):
-        if not path.is_file() or path.suffix not in text_suffixes or any(part in SKIP_DIRS for part in path.parts):
-            continue
+    for path in source_paths(ROOT, ["*" + ext for ext in sorted(text_suffixes)], include_untracked=True):
         text = path.read_text(encoding="utf-8-sig", errors="replace")
         for term in BANNED_TERMS:
             if term in text:
@@ -142,7 +146,7 @@ def check_status_and_attribution(failures: list[str]) -> None:
 
 def main() -> int:
     failures: list[str] = []
-    paths = public_markdown()
+    paths = source_paths(ROOT, ["*.md"])
     check_pairs(failures)
     check_links(paths, failures)
     check_status_and_attribution(failures)

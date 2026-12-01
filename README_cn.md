@@ -10,9 +10,24 @@
 
 ## 产品定位
 
-MuriArc 是面向科研场景的动物全生命周期、繁育、实验数据与 AI 服务管理平台。系统通过明确的领域关系连接笼位、动物、谱系、繁育事实、实验、观察、测量、样本、附件、Audit 与 Provenance，不把科研数据退化为无约束表格、任意 SQL 或 EAV。
+MuriArc 帮助实验室管理笼位、追踪每只动物的繁育和实验记录，并将测量、样本和附件关联到对应的动物。可以用 AI 查询已有记录；涉及科研签署或高风险写入时仍需本人确认。
 
 MuriArc 由 `jarxunlai` 独立开发和维护，工程实现由 AI 辅助。AI 不作为法律作者或版权主体。
+
+## 快速开始
+
+一个人在 Windows 电脑上试用，选桌面版；多人共用一套实验室记录，选服务器版。加入已有实验室时，向管理员索取访问地址和账号即可，不需要自己部署服务器。
+
+> [!WARNING]
+> 两类 Tester 都是 unsigned、非生产用途、也不构成正式 RC 证据。Server Tester 仅支持 `linux/amd64`，默认初始化为空库；只有显式 `init-demo` 才加载 standard-v1 合成数据，并且不支持公网部署。
+
+| 入口 | 适用场景 | 从这里开始 |
+| --- | --- | --- |
+| **Windows Desktop Tester** | 一位研究者在 Windows 本机使用，并携带 standard-v1 合成数据 | [下载 Windows Tester](https://github.com/jarxunlai/MuriArc/releases/tag/tester-v1.0.0-standard-v1-fd6f4c3e25df)，然后阅读[配置指南](docs/CONFIGURATION_cn.md#3-windows-desktop-首次使用) |
+| **Server Docker Tester** | 一人或多人在可信本机、局域网或 VPN 体验共享 Web UI | [查找最新 Server Tester prerelease](https://github.com/jarxunlai/MuriArc/releases)，然后阅读[配置指南](docs/CONFIGURATION_cn.md#4-server-docker-前置条件) |
+| **开发者源码构建** | 修改或审查 MuriArc | 遵循[环境](docs/ENVIRONMENTS_cn.md)与[Server 部署](docs/DEPLOYMENT_cn.md) |
+
+完整的双语安装、环境变量、Root 账号、AI Provider、备份恢复和故障排查都集中在 **[配置使用指南](docs/CONFIGURATION_cn.md)**。Server Tester 的 GitHub ZIP 与容器镜像是两个交付部分：先下载小型 Compose ZIP，再由内置 verifier 拉取公开且 digest 固定的 GHCR 镜像；不发布浮动 `latest` tag。
 
 ## 发布状态
 
@@ -53,22 +68,7 @@ Desktop 不通过 VNC/noVNC 或浏览器远程桌面交付；Server 也不替代
 
 完整信任模型见[安全文档](docs/SECURITY_cn.md)。
 
-## 快速开始
-
-下载或配置前先选择运行形态：
-
-| 入口 | 适用场景 | 从这里开始 |
-| --- | --- | --- |
-| **Windows Desktop Tester** | 一位研究者在 Windows 本机使用，并携带 standard-v1 合成数据 | [下载 Windows Tester](https://github.com/jarxunlai/MuriArc/releases/tag/tester-v1.0.0-standard-v1-fd6f4c3e25df)，然后阅读[配置指南](docs/CONFIGURATION_cn.md#windows-desktop-首次使用) |
-| **Server Docker Tester** | 一人或多人在可信本机、局域网或 VPN 体验共享 Web UI | [查找最新 Server Tester prerelease](https://github.com/jarxunlai/MuriArc/releases)，然后阅读[配置指南](docs/CONFIGURATION_cn.md#server-docker-前置条件) |
-| **开发者源码构建** | 修改或审查 MuriArc | 遵循[环境](docs/ENVIRONMENTS_cn.md)与[Server 部署](docs/DEPLOYMENT_cn.md) |
-
-> [!WARNING]
-> 两类 Tester 都是 unsigned、非生产用途、也不构成正式 RC 证据。Server Tester 仅支持 `linux/amd64`，默认初始化为空库；只有显式 `init-demo` 才加载 standard-v1 合成数据，并且不支持公网部署。
-
-完整的双语安装、环境变量、Root 账号、AI Provider、备份恢复和故障排查都集中在 **[配置使用指南](docs/CONFIGURATION_cn.md)**。Server Tester 的 GitHub ZIP 与容器镜像是两个交付部分：先下载小型 Compose ZIP，再由内置 verifier 拉取公开且 digest 固定的 GHCR 镜像；不发布浮动 `latest` tag。
-
-### 开发者前置条件与门禁
+## 开发者前置条件与门禁
 
 - Rust `1.88`
 - Node.js `>=22.13`

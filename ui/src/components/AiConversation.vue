@@ -32,17 +32,33 @@ import {
   isBulkMeasurementDraft,
 } from '@/domain/aiDrafts'
 import { useAiAssistant } from '@/composables/useAiAssistant'
+import { aiSourceAccept, privateImageAccept } from '@/domain/aiFiles'
 import AiMarkdown from './AiMarkdown.vue'
 
 const props = withDefaults(defineProps<{ compact?: boolean }>(), { compact: false })
 const ai = useAiAssistant()
 const toast = useMessage()
+const composerInput = ref<HTMLTextAreaElement | null>(null)
 const scrollArea = ref<HTMLElement | null>(null)
 const fileInput = ref<HTMLInputElement | null>(null)
 const dragDepth = ref(0)
 const dragActive = computed(() => dragDepth.value > 0)
 const imageInput = ref<HTMLInputElement | null>(null)
 const releaseImageComposer = ai.retainImageComposer()
+
+function contextAdjustment(reasons: string[]): string {
+  const notes: string[] = []
+  if (reasons.includes('history_summarized')) notes.push('本轮曾使用模型摘要整理较早的对话')
+  else if (reasons.includes('history_summary_fallback')) notes.push('未采用摘要，省略了部分较早对话')
+  else if (reasons.includes('stored_history_window')) notes.push('本轮只读取了最近一段对话')
+  else if (reasons.some((r) => ['history_turn_limit', 'history_token_budget', 'max_input_tokens'].includes(r))) {
+    notes.push('为满足输入限制，省略了部分较早对话')
+  }
+  if (reasons.includes('earlier_tool_result_omitted')) notes.push('省略了较早工具结果的内容')
+  if (reasons.includes('history_summary_omitted')) notes.push('后续请求省略了先前的摘要')
+  if (reasons.includes('provider_context_retry')) notes.push('模型服务报告输入过长，缩短输入后重试')
+  return notes.length ? notes.join('；') : '本轮精简了模型输入'
+}
 const statements = reactive<Record<string, string>>({})
 const signed = reactive<Record<string, boolean>>({})
 const reinforcedConfirmed = reactive<Record<string, boolean>>({})
@@ -119,11 +135,6 @@ const statusLabels: Record<AiWriteDraft['status'], string> = {
   expired: '已过期',
 }
 
-const acceptedSourceTypes = [
-  '.xlsx', '.csv', '.tsv', '.txt', '.md', '.json', '.pdf',
-  '.png', '.jpg', '.jpeg', '.tif', '.tiff',
-].join(',')
-
 function openFullModal(purpose: 'start' | 'update', value = '') {
   autonomyModalPurpose.value = purpose
   pendingSendValue.value = value
@@ -184,7 +195,7 @@ function selectVisionModel(profileId: string | null) {
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Enter' && !event.shiftKey) {
+  if (!event.isComposing && event.keyCode !== 229 && event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault()
     void send()
   }
@@ -583,6 +594,12 @@ onUnmounted(releaseImageComposer)
         <div class="bubble" :class="{ pending: entry.pending, error: entry.error }">
           <AiMarkdown v-if="entry.role === 'assistant'" :content="entry.content" />
           <p v-else class="user-content">{{ entry.content }}</p>
+          <p v-if="entry.role === 'assistant' && entry.trace?.context?.contextTrimmed" class="context-adjustment" aria-label="本轮模型输入调整">
+            {{ contextAdjustment(entry.trace.context.trimReasons) }}。原对话未删除。
+            <span v-if="entry.trace.context.inputTokenCountIsEstimate && entry.trace.context.estimatedInputTokens > 0">
+              输入估算约 {{ entry.trace.context.estimatedInputTokens }} tokens，非实际用量。
+            </span>
+          </p>
           <n-alert
             v-if="entry.incompleteReason"
             class="incomplete-notice"
@@ -590,7 +607,8 @@ onUnmounted(releaseImageComposer)
             :bordered="false"
             :aria-label="entry.toolRuns?.length ? 'AI 部分结果提示' : 'AI 未完成提示'"
           >
-            <template v-if="entry.toolRuns?.length">
+            <template v-if="entry.incompleteReason === 'context_budget_exceeded'">本轮已执行的工具记录、引用和草稿已保留，但上下文超出模型预算。请核对后缩小范围继续提问；不会自动重跑工具。</template>
+            <template v-else-if="entry.toolRuns?.length">
               已保留本轮成功查询的部分结果。请缩小范围或基于现有结果继续提问。
             </template>
             <template v-else>
@@ -666,8 +684,8 @@ onUnmounted(releaseImageComposer)
           >
             <summary>
               <ChevronDown :size="14" />
-              视觉与最终模型 Trace
-              <small>{{ entry.trace.imageEvidence?.length ?? 0 }} 张证据</small>
+              模型调用阶段
+              <small v-if="entry.trace.imageEvidence?.length">{{ entry.trace.imageEvidence.length }} 张证据</small>
             </summary>
             <div class="tool-list">
               <span v-for="stage in entry.trace.stages ?? []" :key="`${stage.profileId}-${stage.purpose}`">
@@ -675,9 +693,9 @@ onUnmounted(releaseImageComposer)
                   ? '直接视觉'
                   : stage.purpose === 'vision_observation'
                     ? '视觉观察'
-                    : '最终回答' }}
+                    : stage.purpose === 'history_summary' ? '历史摘要' : '最终回答' }}
                 · v{{ stage.profileVersion }}
-                · {{ stage.totalTokens }} tokens
+                · {{ stage.totalTokens > 0 ? `${stage.totalTokens} tokens` : '用量未提供或为零' }}
               </span>
               <span v-for="evidence in entry.trace.imageEvidence ?? []" :key="evidence.imageId">
                 图片 {{ evidence.displayOrder + 1 }} · SHA {{ evidence.sha256.slice(0, 12) }}
@@ -694,8 +712,8 @@ onUnmounted(releaseImageComposer)
             <div>
               <strong>{{ draftTitle(draft) }}</strong>
               <span>
-                项目 ID：{{ draft.projectId }} · {{ requirementLabels[draft.requirement] }}
-                · revision {{ draft.revision }}
+                项目：{{ ai.selectedProject.value?.name ?? draft.projectId }} · {{ requirementLabels[draft.requirement] }}
+                · 版本 {{ draft.revision }}
               </span>
             </div>
             <n-tag size="small" :type="draft.status === 'applied' ? 'success' : draft.status === 'rejected' ? 'error' : 'warning'">
@@ -837,10 +855,10 @@ onUnmounted(releaseImageComposer)
             <div v-if="draft.requirement === 'reinforced_confirmation'" class="signature-box reinforced-box">
               <n-alert type="warning" :bordered="false">
                 <template v-if="ai.reinforcedPasswordRequired.value">
-                  此操作会批量或高风险地修改共享数据。请完整核对 diff，并使用当前登录账号的密码完成加强确认。
+                  此操作会批量或高风险地修改共享数据。请核对以下更改，并使用当前登录账号的密码完成加强确认。
                 </template>
                 <template v-else>
-                  此操作会批量或高风险地修改本地数据。请完整核对 diff，填写声明并勾选确认；本地原生边界会再次校验该声明。
+                  此操作会批量或高风险地修改本地数据。请核对以下更改，填写声明并勾选确认；桌面应用会再次核验声明。
                 </template>
               </n-alert>
               <n-input
@@ -855,7 +873,7 @@ onUnmounted(releaseImageComposer)
               <n-checkbox
                 v-model:checked="reinforcedConfirmed[draft.id]"
                 :data-testid="`reinforced-checkbox-${draft.id}`"
-              >我已核对上述 diff，并确认执行此高风险操作</n-checkbox>
+              >我已核对上述更改，并确认执行此高风险操作</n-checkbox>
               <n-input
                 v-if="ai.reinforcedPasswordRequired.value"
                 v-model:value="currentPasswords[draft.id]"
@@ -876,7 +894,7 @@ onUnmounted(releaseImageComposer)
                 show-count
                 placeholder="填写研究者签署声明，例如：我已核对动物、指标、数值与单位"
               />
-              <n-checkbox v-model:checked="signed[draft.id]">我已核对上述 diff，并以研究者身份签署</n-checkbox>
+              <n-checkbox v-model:checked="signed[draft.id]">我已核对上述更改，并以研究者身份签署</n-checkbox>
             </div>
             <div class="draft-actions">
               <n-button
@@ -989,13 +1007,15 @@ onUnmounted(releaseImageComposer)
       >
         {{ ai.imageStageError.value }}
       </p>
-      <div class="suggestions">
+      <div v-if="!ai.conversationId.value && !ai.composerDraft.value && !ai.busy.value
+        && !ai.composerDisabledReason.value && !ai.sources.value.length && !ai.stagedImages.value.length"
+        class="suggestions" aria-label="问题示例，选中后可编辑">
         <button
           v-for="item in suggestions"
           :key="item"
           type="button"
           :disabled="ai.busy.value || Boolean(ai.composerDisabledReason.value)"
-          @click="send(item)"
+          @click="ai.composerDraft.value = item; composerInput?.focus()"
         >{{ item }}</button>
       </div>
       <div
@@ -1007,6 +1027,7 @@ onUnmounted(releaseImageComposer)
         <AlertTriangle :size="15" />
         <span>{{ ai.composerDisabledReason.value }}</span>
       </div>
+      <p v-if="ai.sourceRestoreLimited.value && !ai.sources.value.length" class="context-adjustment" role="status">当前只加载了部分会话记录，未自动附加以前的文件。如需引用，请重新选择文件。</p>
       <div v-if="ai.sources.value.length" class="source-list" aria-label="待发送文件" aria-live="polite">
         <article
           v-for="source in ai.sources.value"
@@ -1071,7 +1092,7 @@ onUnmounted(releaseImageComposer)
           class="visually-hidden"
           type="file"
           multiple
-          :accept="acceptedSourceTypes"
+          :accept="aiSourceAccept"
           tabindex="-1"
           @change="onFileChange"
         />
@@ -1088,7 +1109,7 @@ onUnmounted(releaseImageComposer)
           class="visually-hidden"
           type="file"
           multiple
-          accept="image/jpeg,image/png,image/webp,image/gif"
+          :accept="privateImageAccept"
           aria-label="选择最多八张聊天图片"
           @change="selectImages"
         />
@@ -1103,6 +1124,7 @@ onUnmounted(releaseImageComposer)
           <template #icon><ImagePlus :size="18" /></template>
         </n-button>
         <textarea
+          ref="composerInput"
           v-model="ai.composerDraft.value"
           data-testid="ai-composer-input"
           rows="2"
@@ -1249,6 +1271,7 @@ onUnmounted(releaseImageComposer)
 </template>
 
 <style scoped>
+.context-adjustment { margin: 8px 0 0; color: var(--muri-text-secondary); font-size: 12px; line-height: 1.5; }
 .ai-conversation { display: grid; grid-template-rows: minmax(0, 1fr) auto; min-height: 0; height: 100%; background: var(--muri-surface); }
 .message-list { overflow: auto; padding: 20px; }
 .context-strip { display: flex; align-items: center; gap: 6px; width: fit-content; margin: 0 auto 20px; padding: 6px 10px; border: 1px solid var(--muri-border); border-radius: 999px; color: var(--muri-text-secondary); background: var(--muri-surface-muted); font-size: 12px; }.scope-divider { color: var(--muri-border-strong); }.autonomy-select { width: 82px; }

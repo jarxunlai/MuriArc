@@ -62,11 +62,11 @@ const downloads: Array<{
 const supportsXlsx = computed(() => dataGateway.animalImportTemplateFormats.includes('xlsx'))
 const exampleRows = computed(() => schema.value?.examples.slice(0, 4) ?? [])
 const contractSourceDescription = computed(() => supportsXlsx.value
-  ? '字段规范、4 行合成示例和模板均来自当前生产导入契约。'
-  : '浏览器演示使用内置契约副本；正式环境模板由生产 parser 生成。')
+  ? '查看正式导入使用的字段规则，下载空白模板或带 4 行示例的模板。'
+  : '此处展示演示版模板；正式填写时，请从实际使用的桌面端或服务器下载模板。')
 const fieldContractDescription = computed(() => supportsXlsx.value
-  ? '必填性、合法值和示例均与当前生产 parser 使用同一契约。'
-  : '此处展示浏览器演示的内置副本；正式导入以生产 parser 返回的契约为准。')
+  ? '必填项、允许值和示例与当前导入时检查的规则一致。'
+  : '此处展示演示版规则；正式导入请以实际使用的桌面端或服务器所列规则为准。')
 
 const dataTypeLabels: Record<AnimalImportFieldSpec['data_type'], string> = {
   string: '文本',
@@ -134,7 +134,7 @@ onMounted(async () => {
                 <small>空白模板用于正式填写；示例模板中的动物均为合成数据。</small>
               </span>
             </div>
-            <n-tag size="small" :bordered="false">schema v{{ schema.version }}</n-tag>
+            <n-tag size="small" :bordered="false">模板规范 v{{ schema.version }}</n-tag>
           </header>
 
           <n-alert v-if="!supportsXlsx" type="info" :show-icon="false" class="format-note">
@@ -170,9 +170,9 @@ onMounted(async () => {
           </header>
           <ul>
             <li><strong>合成示例：</strong>示例编号、笼位、父母和基因型仅用于解释格式，导入前必须替换或清空。</li>
-            <li><strong>关系引用：</strong>未知或歧义的笼位、父母、位点、allele 和基因型定义会在预览阶段阻断。</li>
+            <li><strong>关系引用：</strong>未知或歧义的笼位、父母、位点、等位基因和基因型定义会在预览阶段阻断。</li>
             <li><strong>编号唯一：</strong><code>display_id</code> 必须在对应编号范围内唯一，系统不会覆盖或自动合并冲突。</li>
-            <li><strong>先预览再写入：</strong>选择文件只会解析和校验，必须人工确认预览后才会事务写入。</li>
+            <li><strong>先预览再导入：</strong>选择文件只会检查内容。确认预览后整批保存；如遇冲突，不会只导入一部分。</li>
           </ul>
         </section>
 
@@ -197,7 +197,7 @@ onMounted(async () => {
             </article>
           </div>
           <n-alert type="info" :show-icon="false" class="genotype-syntax">
-            基因型 canonical 语法：<code>{{ schema.genotype_syntax }}</code>
+            基因型标准填写格式：<code>{{ schema.genotype_syntax }}</code>
           </n-alert>
         </section>
 

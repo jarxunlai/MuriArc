@@ -17,6 +17,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from release_json import loads_unique
+
 
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 VERSION_RE = re.compile(r"^[A-Za-z0-9.+-]{1,64}$")
@@ -70,22 +72,19 @@ class CatalogError(ValueError):
     pass
 
 
-def _object_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    value: dict[str, Any] = {}
-    for key, item in pairs:
-        if key in value:
-            raise CatalogError(f"duplicate JSON key: {key}")
-        value[key] = item
-    return value
-
-
-def load_json(path: Path) -> dict[str, Any]:
+def read_json_snapshot(path: Path) -> tuple[dict[str, Any], bytes]:
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_object_no_duplicates)
+        raw = path.read_bytes()
+        loaded = loads_unique(raw.decode("utf-8"), duplicate_error=CatalogError)
     except (OSError, json.JSONDecodeError, UnicodeError) as exc:
         raise CatalogError(f"cannot read {path}: {exc}") from exc
     if not isinstance(loaded, dict):
         raise CatalogError("Catalog root must be an object")
+    return loaded, raw
+
+
+def load_json(path: Path) -> dict[str, Any]:
+    loaded, _ = read_json_snapshot(path)
     return loaded
 
 

@@ -219,6 +219,17 @@ pub struct GenotypeSnapshotEntry {
     pub assessed_at: Option<DateTime<Utc>>,
 }
 
+impl From<crate::GenotypingRecord> for GenotypeSnapshotEntry {
+    fn from(record: crate::GenotypingRecord) -> Self {
+        Self {
+            genotyping_record_id: record.id,
+            genotype_definition_id: record.genotype_definition_id,
+            state: record.state,
+            assessed_at: record.assessed_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Participation {
     pub id: Uuid,

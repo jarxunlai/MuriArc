@@ -9,16 +9,15 @@ use async_trait::async_trait;
 use muriarc_application::{
     ActivityQueryRequest, AnimalContextRequest, AuditQueryRequest, BusinessReadAccess,
     BusinessReadError, BusinessReadResult, BusinessReadService, BusinessSourceRef,
-    ExperimentGroupingRequest, GenotypingQueryRequest, GroupingCandidate, MAX_GROUPING_CANDIDATES,
-    ProjectContextRequest, ProvenanceQueryRequest, ResourceSearchRequest,
-    build_experiment_grouping_plan,
+    ExperimentGroupingRequest, GenotypingQueryRequest, GroupingCandidate, ProjectContextRequest,
+    ProvenanceQueryRequest, ResourceSearchRequest, build_experiment_grouping_plan,
 };
 use muriarc_core::{
     AiAutonomyMode, AiExperimentGroupingApplication, AiGroupingAnimalRevision,
     AiGroupingLatestWeightRevision, AnimalFilter, AnimalStatus, Cohort, EntityType,
-    ExperimentFilter, ExperimentStatus, Measurement, MeasurementFilter, MeasurementValue,
-    MuriArcStore, Participation, ParticipationFilter, Project, ProjectStatus, SampleFilter,
-    StoreError,
+    ExperimentFilter, ExperimentStatus, MAX_GROUPING_CANDIDATES, MAX_GROUPING_COHORTS,
+    MIN_GROUPING_COHORTS, Measurement, MeasurementFilter, MeasurementValue, MuriArcStore,
+    Participation, ParticipationFilter, Project, ProjectStatus, SampleFilter, StoreError,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -1183,7 +1182,7 @@ impl ExperimentGroupingDraftArgs {
     fn validate(&self) -> Result<(), ToolExecutionError> {
         if self.project_id.is_nil()
             || self.experiment_id.is_nil()
-            || !(2..=20).contains(&self.cohort_names.len())
+            || !(MIN_GROUPING_COHORTS..=MAX_GROUPING_COHORTS).contains(&self.cohort_names.len())
             || self.stratify_by.len() > 3
             || self.balance_by.len() > 2
             || self.exclusion.statuses.len() > 8

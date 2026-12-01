@@ -7,7 +7,6 @@ use tauri_plugin_updater::UpdaterExt;
 mod ai;
 mod ai_data_tools;
 mod ai_images;
-mod ai_source_resolver;
 mod ai_sources;
 mod animal_details;
 mod application;

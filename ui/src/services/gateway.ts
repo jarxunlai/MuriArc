@@ -81,6 +81,7 @@ import type {
   TimelineEvent,
   WorkspaceSettings,
 } from '@/domain/models'
+import { defaultAiAutonomy } from '@/domain/aiAutonomy'
 import { DemoGateway } from './demoGateway'
 import { builtinAiProviderPresets } from './aiProviderPresets'
 import {
@@ -2204,7 +2205,7 @@ interface RawAiTurnResponse {
       trimReasons?: string[]
     }
     modelCalls?: Array<{
-      purpose: 'final_answer' | 'vision_and_final' | 'vision_observation'
+      purpose: 'final_answer' | 'vision_and_final' | 'vision_observation' | 'history_summary'
       modelProfileId: string
       modelProfileVersion: number
       providerId: string
@@ -2228,6 +2229,7 @@ interface RawAiTurnResponse {
     | 'total_timeout_exceeded'
     | 'provider_failure'
     | 'tool_execution_failure'
+    | 'context_budget_exceeded'
     | null
   autonomy?: AiAutonomyView
 }
@@ -4233,24 +4235,6 @@ function mapAiTurn(raw: RawAiTurnResponse): AiTurnResponse {
   }
 }
 
-export function defaultAiAutonomy(): AiAutonomyView {
-  return {
-    mode: 'ask',
-    effectiveMode: 'ask',
-    maxMode: 'full',
-    batchLimit: 1,
-    revision: 0,
-    requiresHumanApproval: [
-      'research_signature',
-      'animal_transfer_or_death',
-      'delete_or_bulk_import',
-      'permissions_and_accounts',
-      'audit_or_log_cleanup',
-      'breeding_scientific_facts',
-    ],
-  }
-}
-
 function mapAiConversationDetail(raw: RawAiConversationDetail): AiConversationDetail {
   return {
     conversation: mapAiConversationSummary(raw.conversation),
@@ -4966,7 +4950,7 @@ function mapAttachment(raw: RawAttachment): AttachmentMetadata {
   }
 }
 
-export function valueRecord(value: unknown): Record<string, unknown> {
+function valueRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? value as Record<string, unknown> : {}
 }
 

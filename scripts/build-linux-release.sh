@@ -109,8 +109,9 @@ command -v cargo >/dev/null || die "cargo is unavailable"
 command -v docker >/dev/null || die "docker is unavailable"
 command -v gh >/dev/null || die "gh is unavailable"
 command -v corepack >/dev/null || die "corepack is unavailable"
-[[ "${MURIARC_TEST_DATABASE_URL-}" == *muriarc_test* ]] ||
-  die "MURIARC_TEST_DATABASE_URL must point to a disposable muriarc_test PostgreSQL 17 database"
+# The Rust test gate validates the parsed database name before connecting.
+[[ -n "${MURIARC_TEST_DATABASE_URL-}" ]] ||
+  die "MURIARC_TEST_DATABASE_URL is required for disposable PostgreSQL 17 tests"
 command -v pg_dump >/dev/null && command -v pg_restore >/dev/null ||
   die "PostgreSQL 17 client tools are required by recovery integration tests"
 # PostgreSQL-gated tests fail instead of skipping; a release gate has no skip path.
@@ -133,7 +134,7 @@ evidence="$output_root/evidence"
 mkdir -p "$staging" "$artifacts" "$evidence"
 
 corepack enable
-corepack prepare pnpm@11.5.0 --activate
+(cd ui && corepack prepare --activate)
 pnpm --dir ui install --frozen-lockfile
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings

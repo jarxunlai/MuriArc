@@ -357,14 +357,14 @@ describe('useAiAssistant', () => {
   })
 
   it('starts with the explicit model and carries the conversation id into later turns', async () => {
-    await ai.send('总结实验进度', { fullConfirmed: true })
+    await ai.send('总结实验进度')
     await ai.send('哪些动物缺少体重？')
 
     expect(mocks.startAiConversation).toHaveBeenCalledWith({
       projectId: 'project-1',
       title: '总结实验进度',
       modelProfileId: 'profile-1',
-      requestedMode: 'full',
+      requestedMode: 'ask',
     })
     expect(mocks.aiTurn).toHaveBeenNthCalledWith(1, {
       conversationId: 'conversation-1',
@@ -396,7 +396,10 @@ describe('useAiAssistant', () => {
   })
 
   it('does not call a turn or consume the shared prompt when Full start verification fails', async () => {
+    await ai.requestMode('full')
     ai.composerDraft.value = '查询动物'
+    await expect(ai.send('查询动物')).rejects.toThrow('确认启用')
+    expect(mocks.startAiConversation).not.toHaveBeenCalled()
     mocks.startAiConversation.mockRejectedValueOnce(new Error('当前密码验证失败'))
 
     await expect(ai.send('查询动物', {
@@ -418,6 +421,18 @@ describe('useAiAssistant', () => {
       role: 'assistant', error: true, content: '请先启用 AI 并配置所需密钥',
     }))
     expect(mocks.startAiConversation).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['context_exceeded', '请缩短问题或减少本次附件'],
+    ['output_budget_exhausted', '要求更简短的回答'],
+  ])('explains a terminal model budget error (%s) and preserves the editable prompt', async (code, guidance) => {
+    mocks.aiTurn.mockRejectedValueOnce(Object.assign(new Error('upstream diagnostic'), { code }))
+    ai.composerDraft.value = '原始问题'
+    await ai.send(ai.composerDraft.value)
+    expect(ai.composerDraft.value).toBe('原始问题')
+    expect(ai.messages.value.at(-1)?.content).toContain(guidance)
+    expect(mocks.aiTurn).toHaveBeenCalledOnce()
   })
 
   it('keeps successful partial results visible when the bounded tool loop stops', async () => {
@@ -621,7 +636,7 @@ describe('useAiAssistant', () => {
       projectId: 'project-1',
       title: '分析这两个文件',
       modelProfileId: 'profile-1',
-      requestedMode: 'full',
+      requestedMode: 'ask',
     })
     expect(mocks.uploadAiSource).toHaveBeenCalledTimes(2)
     expect(mocks.uploadAiSource.mock.calls.map((call) => call[0].conversationId))
@@ -778,6 +793,7 @@ describe('useAiAssistant', () => {
     const createPreview = vi.spyOn(URL, 'createObjectURL')
       .mockReturnValueOnce('blob:fallback-message')
       .mockReturnValueOnce('blob:still-staged')
+      .mockReturnValueOnce('blob:reopened')
     const revokePreview = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined)
     const releaseComposer = ai.retainImageComposer()
     mocks.listAiModelProfiles.mockResolvedValue([
@@ -796,6 +812,11 @@ describe('useAiAssistant', () => {
     ai.stageImages([new File(['next'], 'second.png', { type: 'image/png' })])
     releaseComposer()
     expect(revokePreview).toHaveBeenCalledWith('blob:still-staged')
+    expect(ai.stagedImages.value[0]?.file.name).toBe('second.png')
+    const leave = ai.retainImageComposer()
+    expect(ai.stagedImages.value[0]?.previewUrl).toBe('blob:reopened')
+    ai.removeStagedImage(ai.stagedImages.value[0].localId)
+    leave()
     expect(ai.stagedImages.value).toHaveLength(0)
     createPreview.mockRestore()
     revokePreview.mockRestore()
@@ -853,8 +874,10 @@ describe('useAiAssistant', () => {
       mediaType: 'text/csv',
       sizeBytes: 2048,
     }]
+    const restoredResponse = turnResponse()
+    restoredResponse.trace.context = { ...restoredResponse.trace.context, contextTrimmed: true, trimReasons: ['history_summarized'] }
     detail.messages[1].response = {
-      ...turnResponse(),
+      ...restoredResponse,
       drafts: [draft],
       incompleteReason: 'provider_failure',
     }
@@ -903,6 +926,7 @@ describe('useAiAssistant', () => {
       id: 'message-2',
       drafts: [expect.objectContaining({ id: 'draft-1' })],
       incompleteReason: 'provider_failure',
+      trace: restoredResponse.trace,
     }))
     expect(ai.messages.value[0]?.sources).toEqual([{
       sourceId: 'source-history-1',
@@ -933,6 +957,34 @@ describe('useAiAssistant', () => {
       sourceRefs: ['source-ready'],
       imageIds: [],
     })
+  })
+
+  it.each([
+    { start: 1, gap: false, restored: true },
+    { start: 3, gap: false, restored: false },
+    { start: 1, gap: true, restored: false },
+  ])('does not infer that a ready file is unsent from a partial sequence ($start, $gap)', async ({ start, gap, restored }) => {
+    const detail = conversationDetail()
+    const seed = detail.messages.slice()
+    detail.messages = Array.from({ length: 200 }, (_, n) => ({
+      ...seed[n % 2]!, id: `message-${n}`, sequence: start + n + (gap && n >= 80 ? 2 : 0),
+    }))
+    mocks.getAiConversation.mockResolvedValueOnce(detail)
+    mocks.listAiSources.mockResolvedValueOnce([{
+      id: 'ready-file', conversationId: detail.conversation.id, status: 'ready', fileName: 'fixture.csv',
+      mediaType: 'text/csv', sizeBytes: 10, revision: 1, expiresAt: '2999-01-01T00:00:00Z',
+    }])
+    await ai.openConversation(detail.conversation.id)
+    expect(ai.sources.value.map(s => s.sourceId)).toEqual(restored ? ['ready-file'] : [])
+    expect(ai.sourceRestoreLimited.value).toBe(!restored)
+    expect(mocks.listAiSources).toHaveBeenCalledTimes(restored ? 1 : 0)
+    expect(ai.messages.value).toHaveLength(200)
+    if (!restored) {
+      await ai.send('仅继续对话，不重新附加文件')
+      expect(mocks.aiTurn.mock.lastCall?.[0].sourceRefs).toBeUndefined()
+    }
+    ai.newConversation()
+    expect(ai.sourceRestoreLimited.value).toBe(false)
   })
 
   it('keeps the latest opened conversation when autonomy responses resolve out of order', async () => {
@@ -1367,7 +1419,7 @@ describe('useAiAssistant', () => {
     expect(ai.conversationDrafts.value).toEqual([])
     expect(ai.pendingDrafts.value).toEqual([expect.objectContaining({ id: 'project-level-draft' })])
     expect(ai.composerDraft.value).toBe('尚未发送的输入')
-    expect(ai.requestedMode.value).toBe('full')
+    expect(ai.requestedMode.value).toBe('ask')
     expect(ai.autonomy.value.effectiveMode).toBe('ask')
   })
 

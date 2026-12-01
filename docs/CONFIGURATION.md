@@ -175,6 +175,10 @@ MuriArc does not ship a shared Provider key. Each authenticated Server user open
 
 The key is encrypted with the deployment AI Master Key and scoped to the user/profile version. A validation timeout or budget error leaves the form unsaved and does not imply the normal chat context window is the same value. Do not put a Provider Key in `.env`, a Lab preset, a screenshot, logs, or a friend's test package.
 
+**Long conversations need no manual compression.** The bound model prioritizes the current question and recent turns. Only when older text crowds the input and the budgets allow it does the assistant make one extra call to summarize it. If that fails, it omits older turns and continues. The summary is not a research record and never rewrites saved messages. Setting history turns or the history token budget to zero excludes past exchanges from both calls. If required input alone is too large, shorten the question or remove attachments; the assistant does not silently shorten it.
+
+An affected reply explains the adjustment. Expand the model stages to see the recorded usage for the summary and answer separately; input estimates are not a provider bill. Reopening a long chat loads at most its latest 200 messages. If the app cannot tell which old files were never sent, it leaves them out unless you select them again.
+
 ## 9. Operate, stop, and recover
 
 ```bash

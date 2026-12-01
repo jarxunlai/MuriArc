@@ -66,6 +66,7 @@ function assistantFixture() {
     conversations,
     conversationId: ref('conversation-active'),
     currentConversation: ref<AiConversationSummary>(activeConversation()),
+    busy: ref(false),
     pendingDrafts: ref([]),
     loadingConversations: ref(false),
     loadingConversation: ref(false),
@@ -107,6 +108,7 @@ describe('AiWorkspaceShell mobile conversation management', () => {
 
   it('exposes a semantic mobile manager with new, search and archive controls', async () => {
     const wrapper = mount(AiWorkspaceShell, {
+      props: { compact: true },
       global: {
         plugins: [naive],
         stubs: { AiConversation: true },

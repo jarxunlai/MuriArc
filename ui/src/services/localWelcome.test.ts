@@ -1,14 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   LOCAL_WELCOME_SESSION_KEY,
-  hasEnteredLocalSpace,
-  markLocalSpaceEntered,
 } from './localWelcome'
 
 describe('local welcome session marker', () => {
-  beforeEach(() => sessionStorage.clear())
+  beforeEach(() => { vi.resetModules(); sessionStorage.clear() })
 
-  it('persists only in sessionStorage for the current WebView session', () => {
+  it('persists only in sessionStorage for the current WebView session', async () => {
+    const { hasEnteredLocalSpace, markLocalSpaceEntered } = await import('./localWelcome')
     expect(hasEnteredLocalSpace()).toBe(false)
     markLocalSpaceEntered()
     expect(sessionStorage.getItem(LOCAL_WELCOME_SESSION_KEY)).toBe('true')
@@ -16,7 +15,8 @@ describe('local welcome session marker', () => {
     expect(localStorage.getItem(LOCAL_WELCOME_SESSION_KEY)).toBeNull()
   })
 
-  it('fails open for entry while reporting not-entered when storage is unavailable', () => {
+  it('remembers explicit entry in this WebView when storage is unavailable', async () => {
+    const { hasEnteredLocalSpace, markLocalSpaceEntered } = await import('./localWelcome')
     const get = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new DOMException('blocked')
     })
@@ -25,6 +25,7 @@ describe('local welcome session marker', () => {
     })
     expect(hasEnteredLocalSpace()).toBe(false)
     expect(() => markLocalSpaceEntered()).not.toThrow()
+    expect(hasEnteredLocalSpace()).toBe(true)
     get.mockRestore()
     set.mockRestore()
   })

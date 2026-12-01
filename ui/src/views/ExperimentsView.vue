@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { MAX_PORTABLE_AI_IMAGE_BYTES, isPrivateImageType, privateImageAccept } from '@/domain/aiFiles'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   CalendarClock,
@@ -131,7 +132,6 @@ interface DataEntryImage {
   uploaded?: PrivateImageRecord
   error?: string
 }
-const MAX_PORTABLE_AI_IMAGE_BYTES = 10 * 1024 * 1024
 const dataEntryMode = ref<'manual' | 'ai'>('manual')
 const dataEntryImages = ref<DataEntryImage[]>([])
 const dataEntryImageError = ref('')
@@ -537,9 +537,8 @@ function stageDataEntryImages(event: Event) {
   if (files.length > available) {
     dataEntryImageError.value = `当前数据单元最多使用 8 张图片，已保留前 ${available} 张`
   }
-  const allowed = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
   for (const file of files.slice(0, available)) {
-    if (!allowed.has(file.type.toLowerCase())) {
+    if (!isPrivateImageType(file.type)) {
       dataEntryImageError.value = `${file.name} 不是支持的 JPEG、PNG、WebP 或 GIF`
       continue
     }
@@ -1160,8 +1159,8 @@ async function createObservationDefinition() {
 function openObservation() {
   if (!selected.value) return
   Object.assign(newObservation, {
-    experimentEventId: experimentEvents.value[0]?.id ?? null,
-    definitionId: observationDefinitions.value[0]?.id ?? null,
+    experimentEventId: experimentEvents.value.length === 1 ? experimentEvents.value[0].id : null,
+    definitionId: observationDefinitions.value.length === 1 ? observationDefinitions.value[0].id : null,
     subjectType: 'experiment',
     subjectId: selected.value.id,
     recordedAt: Date.now(),
@@ -1172,12 +1171,13 @@ function openObservation() {
   openDataEntryModal()
 }
 
-function normalizeObservationSubject() {
-  if (!selected.value) return
-  newObservation.subjectId = newObservation.subjectType === 'experiment'
+function changeObservationSubject(type: ObservationSubjectType) {
+  if (!selected.value || extractionCellLocked.value) return
+  newObservation.subjectType = type
+  newObservation.subjectId = type === 'experiment'
     ? selected.value.id
-    : newObservation.subjectType === 'animal'
-      ? observationSubjectOptions.value[0]?.value ?? null
+    : type === 'animal' && observationSubjectOptions.value.length === 1
+      ? observationSubjectOptions.value[0].value
       : null
 }
 
@@ -1301,7 +1301,6 @@ watch(() => newObservationDefinition.valueType, (value) => {
   if (value !== 'category') newObservationDefinition.categoriesText = ''
 })
 watch(() => newObservation.definitionId, () => resetObservationValue())
-watch(() => newObservation.subjectType, normalizeObservationSubject)
 watch(showObservation, (visible) => {
   if (!visible && dataEntryAiBusy.value) {
     showObservation.value = true
@@ -1553,6 +1552,7 @@ onMounted(loadRoute)
             <n-select
               v-model:value="newObservation.experimentEventId"
               :options="experimentEventOptions"
+              placeholder="选择采集节点"
               :disabled="extractionCellLocked"
               filterable
             />
@@ -1561,6 +1561,7 @@ onMounted(loadRoute)
             <n-select
               v-model:value="newObservation.definitionId"
               :options="observationDefinitionOptions"
+              placeholder="选择数据列"
               :disabled="extractionCellLocked"
               filterable
             />
@@ -1569,7 +1570,8 @@ onMounted(loadRoute)
         <div class="form-grid">
           <n-form-item label="数据对象类型" required>
             <n-select
-              v-model:value="newObservation.subjectType"
+              :value="newObservation.subjectType"
+              @update:value="changeObservationSubject"
               :disabled="extractionCellLocked"
               :options="[
                 {label:'整个实验',value:'experiment'},
@@ -1589,6 +1591,7 @@ onMounted(loadRoute)
               v-else-if="newObservation.subjectType === 'animal'"
               v-model:value="newObservation.subjectId"
               :options="observationSubjectOptions"
+              placeholder="选择参与动物"
               :disabled="extractionCellLocked"
               filterable
             />
@@ -1656,7 +1659,7 @@ onMounted(loadRoute)
             class="visually-hidden"
             type="file"
             multiple
-            accept="image/jpeg,image/png,image/webp,image/gif"
+            :accept="privateImageAccept"
             aria-label="选择当前数据单元的图片"
             @change="stageDataEntryImages"
           >

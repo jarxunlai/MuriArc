@@ -2,11 +2,6 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import SettingsView from './SettingsView.vue'
 
-const accessMock = vi.hoisted(() => ({
-  canManageMembers: vi.fn(() => false),
-  canAdministerAi: vi.fn(() => false),
-}))
-
 const gatewayMock = vi.hoisted(() => ({
   mode: 'remote' as 'local' | 'remote',
   displayName: '共享实验室',
@@ -37,7 +32,8 @@ vi.mock('@/services/gateway', () => ({
     },
   },
 }))
-vi.mock('@/services/dataGateway', () => ({ createDataGateway: () => ({}) }))
+const snapshotGateway = vi.hoisted(() => ({ createSnapshot: vi.fn(), downloadArtifact: vi.fn() }))
+vi.mock('@/services/dataGateway', () => ({ createDataGateway: () => snapshotGateway }))
 vi.mock('@/services/projectContext', () => ({
   currentAuthSession: {
     value: {
@@ -48,9 +44,8 @@ vi.mock('@/services/projectContext', () => ({
       },
     },
   },
+  currentProjectId: { value: undefined },
   hasLabRegistryAccess: () => false,
-  canManageMembers: accessMock.canManageMembers,
-  canAdministerAi: accessMock.canAdministerAi,
 }))
 vi.mock('vue-router', () => ({ useRouter: () => ({ replace: vi.fn() }) }))
 vi.mock('naive-ui', async (importOriginal) => {
@@ -74,20 +69,15 @@ describe('SettingsView', () => {
     gatewayMock.requestLocalStorageMigration.mockReset()
     gatewayMock.requestRestoreDefaultStorage.mockReset()
     gatewayMock.openLocalStorageDirectory.mockReset()
-    accessMock.canManageMembers.mockReset().mockReturnValue(false)
-    accessMock.canAdministerAi.mockReset().mockReturnValue(false)
   })
 
-  it('shows mobile admin links with the same rules as the desktop sidebar', async () => {
-    accessMock.canManageMembers.mockReturnValue(true)
-    const wrapper = shallowMount(SettingsView, {
-      global: { stubs: { RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' } } },
-    })
+  it('keeps settings tabs without duplicating the global mobile navigation', async () => {
+    const wrapper = shallowMount(SettingsView)
     await flushPromises()
-
-    const links = wrapper.findAll('.more-links a').map((link) => link.attributes('href'))
-    expect(links).toContain('/members')
-    expect(links).not.toContain('/admin/ai')
+    expect(wrapper.find('.more-links').exists()).toBe(false)
+    const nav = wrapper.get('nav[aria-label="设置导航"]')
+    expect(nav.text()).toContain('账号与安全')
+    expect(nav.text()).toContain('AI 与模型')
   })
 
   it('routes the AI settings tab to the multi-model list and detail component', async () => {
@@ -146,6 +136,29 @@ describe('SettingsView', () => {
     await vm.scheduleLocalStorageMigration()
 
     expect(gatewayMock.requestLocalStorageMigration).toHaveBeenCalledWith('selection-token-1')
+  })
+
+  it('reuses the same snapshot after transfer failure instead of creating a second archive', async () => {
+    gatewayMock.mode = 'local'
+    const archive = { jobId: 'snapshot-fixture', kind: 'snapshot', fileName: 'fixture.zip' }
+    snapshotGateway.createSnapshot.mockResolvedValue(archive)
+    snapshotGateway.downloadArtifact.mockRejectedValueOnce(new Error('传输中断')).mockResolvedValueOnce(undefined)
+    const wrapper = shallowMount(SettingsView)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      active: string
+      createSnapshot(): Promise<void>
+      retryDownload(): Promise<void>
+    }
+    vm.active = 'backup'
+    await vm.createSnapshot()
+    expect(wrapper.find('.download-recovery').exists()).toBe(true)
+    await vm.createSnapshot()
+    await vm.retryDownload()
+    expect(snapshotGateway.createSnapshot).toHaveBeenCalledTimes(1)
+    expect(snapshotGateway.downloadArtifact.mock.calls).toEqual([[archive], [archive]])
+    expect(wrapper.find('.download-recovery').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('does not expose Desktop paths in remote mode', async () => {

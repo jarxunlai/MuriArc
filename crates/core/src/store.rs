@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,21 @@ use crate::{
 };
 
 pub type StoreResult<T> = Result<T, StoreError>;
+
+/// Projects one animal's active genotyping history to the latest record per
+/// definition (ADR-0007), in definition ID order. Adapters supply all non-void,
+/// non-deleted rows in database `(created_at, id)` order. A decoding failure,
+/// even in an older row, is not an empty or partial projection.
+pub fn current_genotypes_from_ordered_history(
+    rows: impl IntoIterator<Item = StoreResult<crate::GenotypingRecord>>,
+) -> StoreResult<Vec<crate::GenotypingRecord>> {
+    let mut latest = BTreeMap::new();
+    for row in rows {
+        let record = row?;
+        latest.insert(record.genotype_definition_id, record);
+    }
+    Ok(latest.into_values().collect())
+}
 
 #[derive(Debug, Error)]
 pub enum StoreError {

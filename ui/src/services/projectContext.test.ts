@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AuthSession, ProjectRole } from '@/domain/models'
 import {
+  availableProjects,
   canAdministerAi,
   canExportData,
   canImportData,
@@ -41,6 +42,49 @@ describe('current Project context', () => {
   beforeEach(() => {
     clearProjectContext()
     sessionStorage.clear()
+  })
+
+  it('does not publish a cleared load or drop the replacement single-flight request', async () => {
+    const session = projectSession('viewer')
+    let finishOld!: (list: typeof projects) => void
+    let finishNew!: (list: typeof projects) => void
+    const old = initializeProjectContext(session, () => new Promise((resolve) => { finishOld = resolve }))
+    clearProjectContext()
+    const reload = initializeProjectContext(session, () => new Promise((resolve) => { finishNew = resolve }))
+
+    finishOld([projects[0]])
+    await old
+    expect(availableProjects.value).toEqual([])
+    expect(currentProjectId.value).toBeUndefined()
+
+    const extraLoad = vi.fn(async () => projects)
+    const joined = initializeProjectContext(session, extraLoad)
+    finishNew([projects[1]])
+    await Promise.all([reload, joined])
+    await initializeProjectContext(session, extraLoad)
+    expect(extraLoad).not.toHaveBeenCalled()
+    expect(availableProjects.value).toEqual([projects[1]])
+    expect(currentProjectId.value).toBe('project-2')
+  })
+
+  it('retries a failed load without letting an earlier rejection evict the current cache', async () => {
+    const session = projectSession('editor')
+    let rejectOld!: (reason: Error) => void
+    const old = initializeProjectContext(session, () => new Promise((_, reject) => { rejectOld = reject }))
+    clearProjectContext()
+    await expect(initializeProjectContext(session, async () => { throw new Error('offline') }))
+      .rejects.toThrow('offline')
+    let finishRetry!: (list: typeof projects) => void
+    const retry = initializeProjectContext(session, () => new Promise((resolve) => { finishRetry = resolve }))
+    rejectOld(new Error('old request failed'))
+    await expect(old).resolves.toBe(false)
+
+    const unused = vi.fn(async () => projects)
+    const joined = initializeProjectContext(session, unused)
+    finishRetry(projects)
+    await Promise.all([retry, joined])
+    expect(unused).not.toHaveBeenCalled()
+    expect(availableProjects.value).toEqual(projects)
   })
 
   it('requires a Project Viewer to remain in an allowed project without bulk export', async () => {

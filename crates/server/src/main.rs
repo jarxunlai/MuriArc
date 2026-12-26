@@ -52,13 +52,40 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err("Cloudflare Public Profile requires secure session cookies".into());
     }
 
+    // Optional local launcher. A fresh, random identifier scopes a graceful
+    // shutdown request to one launch. No control endpoint is exposed over HTTP.
+    let local_instance = env::var("MURIARC_LOCAL_INSTANCE_ID")
+        .ok()
+        .map(|id| id.parse::<Uuid>())
+        .transpose()?;
+    let initialize_only = optional_bool_env("MURIARC_LOCAL_INIT_ONLY", false)?;
+    if local_instance.is_some() || initialize_only {
+        validate_local_controls(
+            bind_address,
+            deployment_security.profile(),
+            local_instance,
+            initialize_only,
+            optional_bool_env("MURIARC_PREVIEW_BOOTSTRAP", false)?,
+        )?;
+    }
     let data_root = PathBuf::from(required_env("MURIARC_DATA_ROOT")?);
+    let stop_request = local_instance.map(|id| data_root.join(format!(".stop-{id}")));
     let attachment_root = PathBuf::from(required_env("MURIARC_ATTACHMENT_ROOT")?);
     let store = Arc::new(PostgresStore::connect(&database_url).await?);
+    if initialize_only {
+        runtime_compatibility::require_new_local_generation(&store, &data_root, &attachment_root)
+            .await?;
+    }
     let runtime =
         runtime_compatibility::prepare_server_runtime(store.as_ref(), &data_root, &attachment_root)
             .await?;
 
+    if initialize_only {
+        // The one-shot database owner exits before constructing HTTP services.
+        // Subsequent invocations use a dedicated DML role with bootstrap off.
+        store.pool().close().await;
+        return Ok(());
+    }
     let root_config =
         environment_root_config(server_lab_id, deployment_security.credential_policy())?;
     if runtime.access_mode == RuntimeAccessMode::ReadWrite {
@@ -142,7 +169,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     tracing::info!(address = %bind_address, "MuriArc server listening");
     axum::serve(listener, application_router(state, ui_dir))
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(stop_request))
         .await?;
     if let Some(ai_source_cleanup) = ai_source_cleanup {
         ai_source_cleanup.abort();
@@ -152,7 +179,49 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn shutdown_signal() {
+fn validate_local_controls(
+    bind_address: SocketAddr,
+    profile: DeploymentProfile,
+    local_instance: Option<Uuid>,
+    initialize_only: bool,
+    bootstrap: bool,
+) -> Result<(), &'static str> {
+    if !bind_address.ip().is_loopback() || profile != DeploymentProfile::Private {
+        return Err("native local controls require the private loopback profile");
+    }
+    if initialize_only != bootstrap
+        || initialize_only == local_instance.is_some()
+        || local_instance.is_some_and(|id| id.is_nil())
+    {
+        return Err("choose a fresh initialization or a local runtime without bootstrap");
+    }
+    Ok(())
+}
+
+async fn shutdown_signal(stop_request: Option<PathBuf>) {
+    tokio::select! {
+        _ = process_shutdown_signal() => {},
+        _ = local_shutdown_request(stop_request) => {},
+    }
+    tracing::info!("shutdown requested; draining in-flight requests");
+}
+
+async fn local_shutdown_request(stop_request: Option<PathBuf>) {
+    let Some(path) = stop_request else {
+        return std::future::pending().await;
+    };
+    loop {
+        if tokio::fs::symlink_metadata(&path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+async fn process_shutdown_signal() {
     #[cfg(unix)]
     {
         let mut terminate =
@@ -171,7 +240,6 @@ async fn shutdown_signal() {
     if let Err(error) = tokio::signal::ctrl_c().await {
         tracing::error!(error = %error, "shutdown listener failed");
     }
-    tracing::info!("shutdown requested; draining in-flight requests");
 }
 
 fn spawn_ai_source_cleanup(
@@ -497,6 +565,58 @@ fn required_env(name: &'static str) -> Result<String, Box<dyn Error>> {
 #[cfg(test)]
 mod ai_runtime_tests {
     use super::*;
+
+    #[test]
+    fn local_bootstrap_and_read_write_runtime_cannot_be_combined_or_exposed() {
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let public = "0.0.0.0:1234".parse().unwrap();
+        let private = DeploymentProfile::Private;
+        let instance = Some(Uuid::new_v4());
+        assert!(validate_local_controls(addr, private, None, true, true).is_ok());
+        assert!(validate_local_controls(addr, private, instance, false, false).is_ok());
+        assert!(validate_local_controls(addr, private, Some(Uuid::nil()), false, false).is_err());
+        assert!(validate_local_controls(addr, private, None, true, false).is_err());
+        assert!(validate_local_controls(addr, private, instance, true, true).is_err());
+        assert!(validate_local_controls(addr, private, instance, false, true).is_err());
+        assert!(validate_local_controls(public, private, None, true, true).is_err());
+        assert!(
+            validate_local_controls(
+                addr,
+                DeploymentProfile::CloudflarePublic,
+                instance,
+                false,
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn local_shutdown_requires_the_matching_regular_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(format!(".stop-{}", Uuid::new_v4()));
+        let timeout = std::time::Duration::from_millis(15);
+        fs::write(home.path().join(".stop-other"), b"").unwrap();
+        assert!(
+            tokio::time::timeout(timeout, local_shutdown_request(None))
+                .await
+                .is_err()
+        );
+        fs::create_dir(&path).unwrap();
+        assert!(
+            tokio::time::timeout(timeout, local_shutdown_request(Some(path.clone())))
+                .await
+                .is_err()
+        );
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"").unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            local_shutdown_request(Some(path)),
+        )
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn generated_master_key_is_stable_across_restarts() {

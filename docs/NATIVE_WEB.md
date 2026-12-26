@@ -1,0 +1,70 @@
+# MuriArc native web preview
+
+> English | [简体中文](NATIVE_WEB_cn.md)
+
+The Windows x64 and Linux packages each include Axum, the responsive Vue client, a controller and synthetic fixture definitions. Use the same browser client on computers, tablets and phones. No container runtime or mobile app is required. If a lab service already exists, use the address and personal account supplied by its administrator.
+
+**Use this unsigned development preview with synthetic data only.** Keep real research records and personal credentials out of it. Keep the application directory, private data directory and Git checkout separate. Installation creates a fresh private PostgreSQL 17 cluster. It never takes over an existing database service.
+
+## Windows x64
+
+Use PowerShell 7 and Python 3.12 or newer. The launcher also recognizes an interpreter installed through uv. From the unpacked program directory, the following commands download the pinned [EDB binary archive](https://www.enterprisedb.com/download-postgresql-binaries), verify its size and SHA256, seed standard-v1 data and start the service.
+
+```powershell
+.\MuriArc.ps1 install -DownloadPostgres -Demo
+.\MuriArc.ps1 show-access
+.\MuriArc.ps1 open
+```
+
+For existing PostgreSQL 17 tools, substitute `-PgBin 'C:\Program Files\PostgreSQL\17\bin'` for `-DownloadPostgres`. Omit `-Demo` to start with an empty lab. The default data directory is `%LOCALAPPDATA%\MuriArc-Web-Preview`. For a custom location, append `-DataHome 'D:\MuriArc-Test'` to every command. Set two distinct free ports with `-Port` and `-DbPort` on first install.
+
+## Linux
+
+Use a non-root account with a Linux package, Python 3.12 or newer, and PostgreSQL 17 client and server tools. Run from the program directory.
+
+```bash
+export MURIARC_NATIVE_HOME="$HOME/.local/share/muriarc-web-preview"
+./run.sh install --pg-bin /usr/lib/postgresql/17/bin --demo
+./run.sh show-access
+./run.sh open
+```
+
+Use `./run.sh status` on a headless host. Omit `--demo` for an empty lab. Set `--port` and `--db-port` on first install to change the defaults. Keep the same `MURIARC_NATIVE_HOME` for subsequent commands.
+
+## First evaluation
+
+1. Run `show-access` in a private local console. The command refuses redirection. Default ports are 8787 for the web service and 55487 for PostgreSQL, both on loopback. Fresh labs use `127.0.0.1` and demonstrations use `localhost` in browser links. Choose different ports for each instance and retain the displayed hostnames to keep the two logins separate. Use separate browser profiles for multiple instances of the same kind.
+2. Keep the standard synthetic baseline intact. Make manual changes only in its designated sandbox. Use a separate empty installation for global registration, model, import and administrative tests.
+3. In an empty lab, open Experiments, create a project, publish a template and create an experiment. Select the project at the top. Use `Ctrl+K` or `Cmd+K` to find animal registration. Choose explicit assignment for project visibility. Continuous entry retains strain and cage and requires confirmation for each animal. Enter `@` followed by an identifier or strain to open a record within the active scope. On a phone, use the search icon and select the animal lookup.
+4. Paste a table with column headers into animal registration or measurement import. Use `Ctrl+Enter` or `Cmd+Enter` to validate without writing. Check the experiment, animal, metric, value, unit and timestamp before confirming. Imported measurements remain unsigned drafts. In a worksheet, save and advance skips filled cells and animals that have exited.
+5. Open the AI workspace to configure a model in personal settings. Use synthetic data and a local mock for evaluation. Choose the assistant project separately. Cross-project chats are read-only. Registrations and notes require a review, while experiment plans, grouping and breeding pairs require researcher signatures. Verify the template version, included and excluded animals and pair membership. Summaries affect only the model request. Earlier messages remain available.
+
+## Daily operation
+
+Replace `install` with an action below, keeping your data directory setting and omitting other installation options.
+
+| Action | Behavior |
+| --- | --- |
+| `open` | Start if necessary, check the service and open the default browser |
+| `start` | Check package integrity, start and verify database role restrictions, readiness, compressed assets and anonymous access denial |
+| `status` | Show web and database state and the address. Exit code 3 indicates the service is not ready |
+| `check` | Verify the running service |
+| `stop` | Drain HTTP requests, stop this installation's database and retain all data |
+| `show-access` | Display the generated login only on a private console |
+
+Keep the original package in place. Ordinary startup disables migration and external tokens. Installation refuses existing data directories. Preserve a failed setup for diagnosis and use another fresh directory. An `install-pending.json` file indicates incomplete initialization. To back up, stop the service and retain the complete data directory with the matching package and PostgreSQL tool version. A business snapshot cannot restore the full instance. Keep configuration, credentials, logs and data private.
+
+## Phones and private networks
+
+On a phone, `127.0.0.1` refers to the phone itself. For several devices the administrator must set up a trusted private HTTPS proxy on the server host. Forward the site and API under one origin to the loopback web port, rate-limit sign-in requests and keep the database port private. Install with `-SecureCookie` or `--secure-cookie` and use the proxy's HTTPS address. This flag sets the Secure cookie attribute. It does not create a certificate or a reverse proxy. Keep the preview off the public Internet.
+
+## Building and verifying
+
+Prepare the Rust and Node toolchains, pnpm 11.5.0 and an external Cargo target as described in the worktree environment guide. Run `python scripts/package_native_web.py --output <new-package-directory>` on each platform. The package inventory detects changed files. Formal distribution requires signing.
+
+With Playwright Chromium installed, run `python scripts/check_native_web.py --bundle <package> --home <new-test-directory> --pg-bin <PostgreSQL-17-bin>` from the same worktree. The suite requires a new directory. It uses generated test accounts and a loopback model mock to verify sign-in, animal registration, import, experiments, draft approval, restart, persistence and audit records. It stops the service and retains the test directory. The default also checks touch navigation on Chromium. With all three Playwright engines installed, add `--mobile-browsers chromium webkit firefox` to exercise record lookup, reload and logout on each engine. The installation checks cover database adoption refusal and cookie attributes. No HTTPS proxy is installed. A busy disk may take several minutes to complete a PostgreSQL checkpoint. The controller waits up to ten minutes before reporting a pending shutdown.
+
+Two optional modes require separate fresh directories and distinct port pairs. After verification, start the same package with the corresponding data directory.
+
+- `--standard` installs standard-v1, signs in and verifies project, cage, animal, experiment and measurement counts against the fixture manifest. The browser permits only reads, sign-in and logout. No assistant is provisioned.
+- `--seed-sandbox` starts empty, then uses the web UI to create a synthetic project, a published template, an experiment, four animals, worksheet observations and draft measurements. It restarts the service and reads the records back. This workspace supports manual edits without configuring a model.

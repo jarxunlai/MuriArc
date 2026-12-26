@@ -12,13 +12,13 @@
 
 | 需求 | 推荐形态 | 存储 | 网络 | 交付边界 |
 | --- | --- | --- | --- | --- |
+| 单机浏览器试用 | [原生网页预览包](NATIVE_WEB_cn.md) | 独立 PostgreSQL 17、附件和密钥目录 | 默认仅本机 | 从源码构建，未签名，仅限合成数据 |
+| 可信私网内多设备测试 | 原生网页服务加受管 HTTPS 反向代理 | 同一实例，数据库仅回环访问 | 私网或 VPN | 首次安装启用 Secure Cookie。禁止直接公开预览包 |
 | 单个可信 Windows 账号下由一位研究者使用 | Windows Desktop Tester | 本地 SQLite、附件与 OS keyring | 不需要 Server | 未签名 Tester；仅合成测试数据 |
-| 在一台电脑体验共享 Web UI | Docker Desktop/Linux 上的 Server Docker Tester | 私有 PostgreSQL 与 `server_data` 命名 volumes | Loopback `127.0.0.1` | 未签名；默认空库，可选 standard-v1 合成数据 |
-| 可信局域网/VPN 内多人测试 | 私网 HTTPS 反向代理后的 Server Docker Tester | 同上，另有宿主机 `.env` | 仅私有 LAN/VPN | 仅评估；不是公网或生产 Profile |
 | 开发或审查源码 | 干净 Git checkout/worktree | worktree 隔离运行数据 | 由开发者控制 | 源码构建，不是发布制品 |
 | 生产、公网、签名升级或真实数据恢复 | 签名正式 Server 交付 | 数据库/数据/配置/密钥联合恢复集合 | 经批准的私网或 Cloudflare Profile | 尚未发布；遵循[Server 正式交付](SERVER_DELIVERY_cn.md) |
 
-Desktop 是 Tauri + SQLite；Server 是 Axum + PostgreSQL。Windows x64 可通过 Docker Desktop Linux containers 运行 `linux/amd64` Server Tester；不提供 Windows 原生 Server 镜像。
+首选的原生网页包由当前工作树生成，包含独立服务程序和远程模式 Vue 页面。使用此包时按[原生安装指南](NATIVE_WEB_cn.md)操作即可。以下下载步骤及 Docker 章节仅适用于原有 Tester。
 
 ## 2. 下载与 SHA-256 校验
 

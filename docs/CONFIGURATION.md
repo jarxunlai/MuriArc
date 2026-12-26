@@ -12,13 +12,13 @@ The current Windows and Server Tester artifacts are unsigned test deliveries. Th
 
 | Need | Recommended runtime | Storage | Network | Delivery boundary |
 | --- | --- | --- | --- | --- |
+| Local browser trial | [Native web preview](NATIVE_WEB.md) | Dedicated PostgreSQL 17, attachment and key directories | Loopback only by default | Unsigned source build for synthetic data |
+| Several devices on a trusted private network | Native web preview behind managed HTTPS | Same isolated instance, loopback database | Private LAN or VPN | Select secure cookies on first install. Keep the preview private |
 | One researcher on one trusted Windows account | Windows Desktop Tester | Local SQLite, attachments, and OS keyring | No Server required | Unsigned Tester; synthetic test data only |
-| Try the shared UI on one computer | Server Docker Tester on Docker Desktop/Linux | Private PostgreSQL and `server_data` named volumes | Loopback `127.0.0.1` | Unsigned; empty by default, optional synthetic standard-v1 |
-| Multiple users on a trusted LAN or VPN | Server Docker Tester behind a private HTTPS reverse proxy | Same two named volumes plus host-owned `.env` | Private LAN/VPN only | Evaluation only; not an Internet or production profile |
 | Develop or inspect source | Clean Git checkout/worktree | Worktree-isolated runtime data | Developer controlled | Source build; not a published artifact |
 | Production, public ingress, signed upgrades, or real-data recovery | Formal signed Server delivery | Joint database/data/config/key recovery set | Approved private or Cloudflare profile | Not yet published; follow [Server delivery](SERVER_DELIVERY.md) |
 
-Desktop is Tauri + SQLite. Server is Axum + PostgreSQL. Docker Desktop on Windows x64 runs the `linux/amd64` Server Tester image; no native Windows Server image is provided.
+Build the native web package from the current worktree. It pairs the server executable with the remote Vue client. Follow the [native guide](NATIVE_WEB.md) for this package. The download steps and Docker sections below apply to the existing testers.
 
 ## 2. Download and verify
 

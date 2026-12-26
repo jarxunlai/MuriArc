@@ -16,18 +16,21 @@ MuriArc 由 `jarxunlai` 独立开发和维护，工程实现由 AI 辅助。AI �
 
 ## 快速开始
 
-一个人在 Windows 电脑上试用，选桌面版；多人共用一套实验室记录，选服务器版。加入已有实验室时，向管理员索取访问地址和账号即可，不需要自己部署服务器。
+**优先使用网页版。** 已有实验室服务时，使用管理员提供的地址和个人账号登录。单机试用可以在 Windows x64 或 Linux [直接安装网页服务](docs/NATIVE_WEB_cn.md)，无需 Docker。电脑、平板与手机使用同一套响应式界面。安装包默认只允许本机访问，其他设备需要可信私网的 HTTPS 入口。
+
+使用 `Ctrl+K` 或 `⌘K` 快速查找页面、连续登记动物或粘贴表格。在搜索框输入 `@动物编号` 可直接打开档案。实验数据支持逐只录入和版本回看。AI 对话可分项目检索、加载较早消息和查看上下文压缩情况。选定项目后，助手可按当前账号权限起草动物登记、时间线备注、实验方案、实验分组和繁育配对。
 
 > [!WARNING]
 > 两类 Tester 都是 unsigned、非生产用途、也不构成正式 RC 证据。Server Tester 仅支持 `linux/amd64`，默认初始化为空库；只有显式 `init-demo` 才加载 standard-v1 合成数据，并且不支持公网部署。
 
 | 入口 | 适用场景 | 从这里开始 |
 | --- | --- | --- |
+| **本机网页预览包** | 在 Windows x64 或 Linux 用浏览器验收，空库或标准合成数据 | [原生安装、启停与检查](docs/NATIVE_WEB_cn.md) |
 | **Windows Desktop Tester** | 一位研究者在 Windows 本机使用，并携带 standard-v1 合成数据 | [下载 Windows Tester](https://github.com/jarxunlai/MuriArc/releases/tag/tester-v1.0.0-standard-v1-fd6f4c3e25df)，然后阅读[配置指南](docs/CONFIGURATION_cn.md#3-windows-desktop-首次使用) |
-| **Server Docker Tester** | 一人或多人在可信本机、局域网或 VPN 体验共享 Web UI | [查找最新 Server Tester prerelease](https://github.com/jarxunlai/MuriArc/releases)，然后阅读[配置指南](docs/CONFIGURATION_cn.md#4-server-docker-前置条件) |
+| **既有 Server Docker Tester** | 维护已有容器测试环境 | [查找最新 Server Tester prerelease](https://github.com/jarxunlai/MuriArc/releases)，然后阅读[配置指南](docs/CONFIGURATION_cn.md#4-server-docker-前置条件) |
 | **开发者源码构建** | 修改或审查 MuriArc | 遵循[环境](docs/ENVIRONMENTS_cn.md)与[Server 部署](docs/DEPLOYMENT_cn.md) |
 
-完整的双语安装、环境变量、Root 账号、AI Provider、备份恢复和故障排查都集中在 **[配置使用指南](docs/CONFIGURATION_cn.md)**。Server Tester 的 GitHub ZIP 与容器镜像是两个交付部分：先下载小型 Compose ZIP，再由内置 verifier 拉取公开且 digest 固定的 GHCR 镜像；不发布浮动 `latest` tag。
+当前工作树生成的网页预览包使用独立 PostgreSQL 17 集群，只可用于合成数据验证。现有 Windows Desktop 和容器测试包继续保留原来的兼容说明。环境变量、Root 账号、模型服务、备份恢复与故障排查见[配置使用指南](docs/CONFIGURATION_cn.md)。
 
 ## 发布状态
 
@@ -56,7 +59,7 @@ Snapshot 当前不是通用 restore 格式；普通 Import/Export 不是 Desktop
 | **Desktop** | Tauri v2 + Vue + SQLite | 单个可信 Windows 账号下的研究者 | 原生 WebView 窗口、本地数据根、附件库、OS keyring 保存 API Key；无密码“进入本地空间”只是操作者确认，不是操作系统安全边界 |
 | **Server** | Axum + Vue + PostgreSQL | 单一实验室内的多用户、多项目协作 | Argon2id 凭据、HttpOnly Session、CSRF、可撤销作用域 Token、按用户加密 Provider 密钥、默认仅 loopback 暴露 |
 
-Desktop 不通过 VNC/noVNC 或浏览器远程桌面交付；Server 也不替代 Desktop 的本地 SQLite 形态。
+浏览器直连 Server 即可使用日常工作台。既有 Desktop 保留独立 SQLite 数据和本机密钥存储，不会自动迁移到网页服务。
 
 ## AI 安全边界
 

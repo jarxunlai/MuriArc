@@ -4,7 +4,7 @@
 
 ## Scope and status
 
-For a user-facing choice between Windows Desktop, local Docker, and a private remote Server, begin with the [Configuration guide](CONFIGURATION.md). The Server Docker Tester described there is an unsigned evaluation artifact; this document continues with source-checkout and formal-delivery boundaries.
+**For browser trials, start with the [native installation guide](NATIVE_WEB.md).** Windows and Linux can run Axum and a dedicated PostgreSQL 17 cluster directly, without Docker. Installation creates a fresh instance. Ordinary startup checks compatibility and shutdown retains the data. The remaining sections cover existing container testers and formal delivery boundaries.
 
 This guide covers source-checkout development of the shared Server edition. The candidate source identity is `1.0.0 / E0001 / permanent-upgrade`, but the root Compose file is not a signed release deliverable and the physical RC has not passed. Stable Native/systemd and Managed Compose contracts are documented in [Server delivery](SERVER_DELIVERY.md).
 

@@ -94,11 +94,11 @@ pub enum MeasurementValueType {
 impl MeasurementValueType {
     pub fn parse_label(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "number" | "numeric" | "float" | "decimal" => Some(Self::Number),
-            "text" | "string" => Some(Self::Text),
-            "boolean" | "bool" => Some(Self::Boolean),
-            "date" => Some(Self::Date),
-            "category" | "categorical" => Some(Self::Category),
+            "number" | "numeric" | "float" | "decimal" | "数值" | "数字" => Some(Self::Number),
+            "text" | "string" | "文本" => Some(Self::Text),
+            "boolean" | "bool" | "布尔" | "布尔值" => Some(Self::Boolean),
+            "date" | "日期" => Some(Self::Date),
+            "category" | "categorical" | "分类" | "类别" => Some(Self::Category),
             _ => None,
         }
     }

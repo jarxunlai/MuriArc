@@ -22,19 +22,7 @@ pub struct GenotypingFieldMapping {
 impl GenotypingFieldMapping {
     pub fn infer(headers: &[String]) -> Self {
         let aliases: BTreeMap<&str, &[&str]> = BTreeMap::from([
-            (
-                "display_id",
-                &[
-                    "display_id",
-                    "animal_id",
-                    "mouse_id",
-                    "id",
-                    "小鼠id",
-                    "小鼠编号",
-                    "动物编号",
-                    "编号",
-                ] as &[_],
-            ),
+            ("display_id", crate::DISPLAY_ID_HEADERS),
             (
                 "state",
                 &[

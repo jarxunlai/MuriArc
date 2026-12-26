@@ -48,12 +48,12 @@
 | --- | --- | --- |
 | Windows 工作区，全目标与全特性 | 682 项通过，0 失败，0 忽略。含原有 Desktop 测试 | full14.log、win-clippy14.log、minimal14.log、rust-fmt14.log |
 | WSL Ubuntu 24.04，排除 Desktop | 595 项通过，0 失败，0 忽略。与 Windows 的共用用例不累加 | linux-rust14.log、linux-clippy14.log、linux-minimal14.log、linux-fmt14.log |
-| 数据库与升级 | 两端强制运行 PostgreSQL 17 合约，包含备份恢复与租约检查。64 个已发布迁移文件校验一致 | full14.log、linux-rust14.log、migration-15.log |
+| 数据库与升级 | 两端强制运行 PostgreSQL 17 合约，包含备份恢复与租约检查。64 个已发布迁移文件校验一致 | full14.log、linux-rust14.log、migration-16.log |
 | Vue、依赖与类型 | 39 个文件，344 项通过。锁文件安装、应用与 Playwright 类型检查通过，pnpm 审计无已知漏洞 | ui-all16.log、types16.log、audit16.log、frozen16.log |
 | Playwright 生产构建与演示数据 | Chromium、Firefox、WebKit 各 62 项通过、13 项按设备条件跳过，未重试。共 186 个成功组合，39 个条件跳过 | ui-chromium-4.log、ui-firefox-4.log、ui-webkit-4.log |
 | 原生安装和联调 | 使用真实 Vue、Axum、PostgreSQL 和本机模拟模型。另在同一实例重启后三种引擎触屏回读并注销 | native-suite-10.log 和同名目录的 screens/ |
 | 标准演示 | 读回 3 项目、10 笼位、24 动物、3 实验和 53 条测量，逐个核对已加载实验卡片与纳入数。标准基线无业务写入 | baseline-standard-2.log |
-| 交付脚本、架构与文档 | 99 项脚本测试通过。15 对双语文档、59 份 Markdown，品牌、模板、架构、ShellCheck 和更新公钥策略通过 | python-tests-15.log、docs-15.log、architecture-15.log、template-15.log、shellcheck-15.log |
+| 交付脚本、架构与文档 | 99 项脚本测试通过。15 对双语文档、62 份 Markdown，品牌、模板、架构、ShellCheck 和更新公钥策略通过 | python-tests-16.log、docs-16.log、architecture-16.log、template-16.log、shellcheck-16.log |
 | 既有 Windows 桌面兼容性 | 本地前端构建与 Tauri debug no-bundle 成功，缺少正式更新公钥时按设计拒绝 release | ui-local2.log、desktop-smoke2.log、key-missing2.log |
 | 性能 | 三条指定路径均超过 100 倍。测试同时核对边界和返回值 | lookup-before.log、lookup-final.log、ui-before.log、ui-final.log |
 
@@ -61,6 +61,24 @@
 
 ## 未覆盖项与下一步
 
-- release-fixtures/catalog.json 当前没有已归档的正式版本。compatibility-15.log 显示 0 个 fixture/profile 组合，不能据此宣称兼容性矩阵通过。
+- release-fixtures/catalog.json 当前没有已归档的正式版本。compatibility-16.log 显示 0 个 fixture/profile 组合，不能据此宣称兼容性矩阵通过。
 - 手机和平板为触屏与视口模拟，没有实体手机、私网 HTTPS 代理、真实模型、真实科研数据、签名分发或生产迁移验证。没有运行旧版容器测试服务。正式验收和发布决定仍由所有者作出。
-- 打包时在干净的 feature/web-lab 上复核 Windows 和 Linux 归档。解压后独立创建标准演示和人工操作沙盒，保留服务用于用户验收。
+- 网页完整档案列表仍设有 10,000 条的读取上限。更大范围可切换项目或使用快捷检索直接打开单个档案。
+- 下一步由所有者在可写沙盒验收。两个独立本机服务已保持运行。主工作树和远端均未改动。
+
+## 安装包与用户验收
+
+在干净的 feature/web-lab 提交 **f9746adc6d3a8c294357d3005c68241d443651c4** 打包，后续只补充本记录。Windows 解压包的 238 个受校验文件与联调包一致。Windows 与 Linux 共同的 125 份网页源资源和合成样本文件内容一致。两个包均未签名，只用于合成数据测试。
+
+| 产物 | SHA-256 |
+| --- | --- |
+| MuriArc-Web-Windows-x64-f9746ad.zip | 6d0d8459ee1185da0fee3401de33a18f69991813113c19d854f1534f8cf98357 |
+| MuriArc-Web-Linux-x64-f9746ad.tar.gz | 2151bca2b272234134f44c710ed0760968fa257caed5f202a08a58bbcb631d38 |
+
+- 交付目录为 E:/Muriarc/acceptance/runs/web-lab-20261226/delivery。Review.html 是本地验收页，包含 14 张合成数据界面截图。已在 320 至 1440 像素范围检查导航、放大、键盘切换、6 个链接目标和无外部请求。查看 verify-guide.log。
+- 解压 Windows 压缩包，在第三个一次性实例重新执行完整浏览器联调，含本机模拟模型、三种浏览器触屏回读、独立审计回读、已有库保护及代理模式 Cookie 检查。查看 archive-windows.log 和 verified-release-f9746ad.log。
+- 解压 Linux 归档，在 WSL Ubuntu 24.04 x86_64 分别安装空库和标准演示。启动、停机、立即重启、鉴权、数量回读和正常停机均通过。查看 build-linux-f9746ad.log、linux-installed-empty.log 和 linux-installed-demo.log。
+- 可写沙盒为 http://127.0.0.1:18421/，独立初始化 1 个项目、1 个笼位、4 只动物、1 个实验。使用 Ctrl+K 后输入 @QA-f8fd458a-001 可核对未签署的 25 g 体重，实验“体重追踪 f8fd458a”内可查看两条工作表观察。另有 2 条未签署测量。查看 review-sandbox.log。
+- 标准演示为 http://localhost:18420/，保留 standard-v1 基线，仅用于核对。两个主机名分隔浏览器登录状态。已通过同一浏览器双会话登录、独立定位及退出登录，浏览器和 PostgreSQL 服务均只监听 127.0.0.1。查看 review-standard.log 和 verify-review-hosts.log。
+- 在 PowerShell 7 进入交付目录后，运行 `.\Review.ps1 show-access` 查看沙盒登录方式。标准演示使用 `.\Review.ps1 show-access Demo`。只在私密终端执行，不重定向。两个实例均未配置真实模型。临时测试模型已关闭。
+- 已停止本次旧预览、两个集成测试集群和一次性联调实例，保留其独立目录及证据。没有删除既有数据库、附件和用户部署。最终检查要求工作树干净，未包含构建目录、模型、凭据或 CodeGraph 缓存。

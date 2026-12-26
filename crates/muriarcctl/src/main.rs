@@ -922,6 +922,8 @@ fn copy_atomic(
     mode: u32,
     replace: bool,
 ) -> Result<(), DeliveryError> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let source_metadata = fs::symlink_metadata(source).map_err(io)?;
     if !source_metadata.is_file() || source_metadata.file_type().is_symlink() {
         return Err(DeliveryError::InvalidBundle(
@@ -1113,6 +1115,8 @@ fn configured_control_file(name: &str, owner_only: bool) -> bool {
 }
 
 fn control_file_available(path: &Path, owner_only: bool) -> bool {
+    #[cfg(not(unix))]
+    let _ = owner_only;
     if !path.is_absolute() {
         return false;
     }

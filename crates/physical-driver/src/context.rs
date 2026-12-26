@@ -487,6 +487,8 @@ pub(crate) fn write_json_atomic(
 }
 
 pub(crate) fn write_bytes_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let parent = path.parent().context("state path has no parent")?;
     require_real_directory(parent, "state parent")?;
     if let Ok(metadata) = fs::symlink_metadata(path) {
@@ -576,6 +578,8 @@ pub(crate) fn require_database_name(value: &str) -> Result<()> {
 }
 
 pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = (path, mode);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -679,6 +683,8 @@ fn required_env(name: &'static str) -> Result<String> {
 }
 
 fn required_regular_file_env(name: &'static str, owner_only: bool) -> Result<PathBuf> {
+    #[cfg(not(unix))]
+    let _ = owner_only;
     let path = PathBuf::from(required_env(name)?);
     anyhow::ensure!(path.is_absolute(), "required file path must be absolute");
     require_regular_file(&path, "required control file")?;

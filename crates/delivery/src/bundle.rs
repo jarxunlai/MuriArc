@@ -324,6 +324,8 @@ fn copy_create_new(
     target: &Path,
     role: BundleFileRole,
 ) -> Result<(), DeliveryError> {
+    #[cfg(not(unix))]
+    let _ = role;
     let metadata = fs::symlink_metadata(source).map_err(io)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(DeliveryError::InvalidBundle(

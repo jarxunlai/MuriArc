@@ -70,6 +70,7 @@ fn native_bundle(root: &Path) -> ServerBundleManifest {
     manifest
 }
 
+#[cfg(unix)]
 fn managed_bundle(root: &Path) -> ServerBundleManifest {
     let files = [
         ("bin/muriarcctl", BundleFileRole::Controller),
@@ -199,7 +200,29 @@ fn tracked_delivery_templates_satisfy_typed_policy() {
         &fs::read(repository.join("deploy/native-system/delivery.json")).unwrap(),
     )
     .unwrap();
+    assert_eq!(native.profile, DeploymentProfile::NativeSystem);
+    assert_eq!(native.paths, DeliveryPaths::native_system());
+    assert_eq!(
+        native.environment_file,
+        Path::new("/etc/muriarc/server.env")
+    );
+    assert_eq!(
+        native.activation_file,
+        Path::new("/var/lib/muriarc/control/active.env")
+    );
+    assert_eq!(native.format_version, DELIVERY_CONFIG_FORMAT);
+    assert_eq!(native.service_user, "muriarc");
+    assert_eq!(native.loopback_origin, "http://127.0.0.1:8787");
+    assert!(native.compose_project.is_none() && native.compose_file.is_none());
+    #[cfg(unix)]
     native.validate().unwrap();
+    // A systemd manifest is not installable on Windows. A rooted path
+    // without a drive is not absolute there, even if the JSON is correct.
+    #[cfg(windows)]
+    assert!(matches!(
+        native.validate(),
+        Err(DeliveryError::InvalidPolicy(_))
+    ));
 }
 
 #[test]

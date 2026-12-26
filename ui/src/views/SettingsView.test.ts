@@ -47,7 +47,17 @@ vi.mock('@/services/projectContext', () => ({
   currentProjectId: { value: undefined },
   hasLabRegistryAccess: () => false,
 }))
-vi.mock('vue-router', () => ({ useRouter: () => ({ replace: vi.fn() }) }))
+vi.mock('vue-router', async () => {
+  const { reactive } = await import('vue')
+  const route = reactive({ query: {} as Record<string, unknown> })
+  return {
+    useRoute: () => route,
+    useRouter: () => {
+      route.query = {}
+      return { replace: ({ query }: { query: Record<string, unknown> }) => { route.query = query } }
+    },
+  }
+})
 vi.mock('naive-ui', async (importOriginal) => {
   const actual = await importOriginal<typeof import('naive-ui')>()
   return {

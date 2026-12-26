@@ -69,6 +69,9 @@ function assistantFixture() {
     busy: ref(false),
     pendingDrafts: ref([]),
     loadingConversations: ref(false),
+    hasMoreConversations: ref(false),
+    loadingMoreConversations: ref(false),
+    loadMoreConversations: vi.fn(),
     loadingConversation: ref(false),
     loadProjects: vi.fn().mockResolvedValue(undefined),
     restoreLatestConversation: vi.fn().mockResolvedValue(undefined),
@@ -132,6 +135,17 @@ describe('AiWorkspaceShell mobile conversation management', () => {
 
     expect(mocks.assistant.newConversation).toHaveBeenCalledOnce()
     expect(wrapper.find('[aria-label="移动端 AI 会话管理"]').exists()).toBe(false)
+  })
+
+  it('lets the user continue into older conversation pages', async () => {
+    mocks.assistant.hasMoreConversations.value = true
+    const wrapper = mount(AiWorkspaceShell, { global: { plugins: [naive], stubs: { AiConversation: true } } })
+    await flushPromises()
+    const more = wrapper.findAll('button').find(button => button.text().includes('加载更多会话'))
+    expect(more).toBeDefined()
+    await more!.trigger('click')
+    expect(mocks.assistant.loadMoreConversations).toHaveBeenCalledOnce()
+    wrapper.unmount()
   })
 
   it('exposes roving keyboard tabs and marks the current conversation', async () => {

@@ -51,6 +51,22 @@ const messages = ref<AiMessage[]>([welcomeMessage()])
 const pendingDrafts = ref<AiWriteDraft[]>([])
 const conversationDrafts = ref<AiWriteDraft[]>([])
 const composerDraft = ref('')
+const firstSequence = ref(1)
+const loadingEarlier = ref(false)
+// Text only, held in this signed-in window. Never cache uploads, approvals,
+// credentials or data across a sign-out. New, unbound topics are project-local.
+const unsent = new Map<string, string>()
+function switchComposer(nextId: string | undefined, nextProject?: string) {
+  const key = (id?: string, project?: string) => id ? 'thread:' + id : 'new:' + (project ?? '')
+  const from = key(conversationId.value, selectedProjectId.value)
+  const to = key(nextId, nextProject)
+  if (from === to) return
+  unsent.delete(from)
+  if (!sending.value && composerDraft.value.trim()) unsent.set(from, composerDraft.value)
+  if (unsent.size > 24) unsent.delete(unsent.keys().next().value!)
+  composerDraft.value = unsent.get(to) ?? ''
+  unsent.delete(to)
+}
 const modelProfiles = ref<AiModelProfileView[]>([])
 const modelDefaults = ref<AiModelDefaultsView>({ revision: 0 })
 const modelsLoaded = ref(false)
@@ -67,6 +83,9 @@ const startingConversation = ref(false)
 const loadingModels = ref(false)
 const loadingDrafts = ref(false)
 const loadingConversations = ref(false)
+const loadingMoreConversations = ref(false)
+const hasMoreConversations = ref(false)
+let nextConversationOffset = 0
 const loadingConversation = ref(false)
 const autonomy = ref<AiAutonomyView>(defaultAutonomy())
 const autonomyBusy = ref(false)
@@ -93,7 +112,7 @@ function welcomeMessage(): AiMessage {
   return {
     id: 'welcome',
     role: 'assistant',
-    content: '可以问我动物、实验和测量记录。跨项目只能查询；选择科研项目后，可以准备测量草稿，由你核对后确认。',
+    content: '可以问我动物、实验和测量记录。跨项目只能查询。选择科研项目后，可按权限准备动物登记、备注、实验设计、繁育配对或测量草稿，由你核对后确认。',
     createdAt: new Date().toISOString(),
   }
 }
@@ -132,6 +151,9 @@ function resetAssistantStateForIdentityChange() {
   pendingDrafts.value = []
   conversationDrafts.value = []
   composerDraft.value = ''
+  firstSequence.value = 1
+  loadingEarlier.value = false
+  unsent.clear()
   modelProfiles.value = []
   modelDefaults.value = { revision: 0 }
   modelsLoaded.value = false
@@ -146,6 +168,9 @@ function resetAssistantStateForIdentityChange() {
   loadingModels.value = false
   loadingDrafts.value = false
   loadingConversations.value = false
+  loadingMoreConversations.value = false
+  hasMoreConversations.value = false
+  nextConversationOffset = 0
   loadingConversation.value = false
   autonomy.value = defaultAutonomy()
   autonomyBusy.value = false
@@ -242,8 +267,8 @@ function composerSource(source: AiSource): AiComposerSource {
 
 function sortConversations(items: AiConversationSummary[]): AiConversationSummary[] {
   return [...items].sort((left, right) => {
-    const pinned = Number(Boolean(right.pinnedAt)) - Number(Boolean(left.pinnedAt))
-    return pinned || right.updatedAt.localeCompare(left.updatedAt)
+    const pinned = (right.pinnedAt ?? '').localeCompare(left.pinnedAt ?? '')
+    return pinned || right.updatedAt.localeCompare(left.updatedAt) || right.id.localeCompare(left.id)
   })
 }
 
@@ -259,7 +284,7 @@ function filterConversations(
       return (input.archive === 'archived') === Boolean(conversation.archivedAt)
     })
     .filter((conversation) => !query || conversation.title.toLocaleLowerCase().includes(query))
-    .slice(0, input.limit ?? 100)
+    .slice(0, Math.max(input.limit ?? 100, nextConversationOffset))
 }
 
 function draftsForProject(drafts: AiWriteDraft[], projectId?: string): AiWriteDraft[] {
@@ -502,6 +527,9 @@ export function useAiAssistant() {
   const composerDisabledReason = computed(() => {
     if (loadingModels.value) return '正在读取模型配置…'
     if (conversationReadOnlyReason.value) return conversationReadOnlyReason.value
+    if (!selectedModelProfileId.value && modelsLoaded.value && !modelProfiles.value.some(profile => !profile.archivedAt)) {
+      return '请先配置并明确选择一个可用的对话模型'
+    }
     if (!selectedModelProfileId.value) return '请先明确选择一个可用的对话模型'
     const profile = selectedModel.value
     if (!profile) return '所选模型当前不可用，请重新选择'
@@ -548,6 +576,8 @@ export function useAiAssistant() {
   ) {
     const changesConversation = Boolean(conversationId.value)
     releaseConversationPreviewUrls(conversationId.value)
+    firstSequence.value = 1
+    loadingEarlier.value = false
     conversationScopeVersion += 1
     conversationOpenRequest += 1
     conversationId.value = undefined
@@ -637,6 +667,7 @@ export function useAiAssistant() {
       && conversationFilter.value.projectId === normalized) return
     clearSources()
     releaseStagedImages()
+    switchComposer(undefined, normalized)
     selectedProjectId.value = normalized
     conversationFilter.value = { ...conversationFilter.value, projectId: normalized }
     pendingDrafts.value = []
@@ -648,7 +679,9 @@ export function useAiAssistant() {
   }
 
   function newConversation() {
+    switchComposer(undefined, selectedProjectId.value)
     clearSources()
+    releaseStagedImages()
     resetConversation(true)
   }
 
@@ -792,7 +825,10 @@ export function useAiAssistant() {
     }
     const request = ++conversationListRequest
     const sessionVersion = assistantSessionVersion
-    const filter = { ...conversationFilter.value }
+    const filter = { ...conversationFilter.value, offset: 0 }
+    loadingMoreConversations.value = false
+    hasMoreConversations.value = false
+    nextConversationOffset = 0
     loadingConversations.value = true
     try {
       const loaded = gateway.queryAiConversations
@@ -803,6 +839,8 @@ export function useAiAssistant() {
           )
       if (request !== conversationListRequest || !isCurrentAssistantSession(sessionVersion)) return []
       conversations.value = sortConversations(loaded)
+      nextConversationOffset = loaded.length
+      hasMoreConversations.value = Boolean(gateway.queryAiConversations && loaded.length === (filter.limit ?? 100))
       const active = conversations.value.find((conversation) =>
         conversation.id === conversationId.value)
       if (active) currentConversation.value = active
@@ -814,12 +852,38 @@ export function useAiAssistant() {
     }
   }
 
+  async function loadMoreConversations() {
+    if (!gateway.queryAiConversations || !hasMoreConversations.value
+      || loadingConversations.value || loadingMoreConversations.value) return
+    const request = ++conversationListRequest
+    const session = assistantSessionVersion
+    const offset = nextConversationOffset
+    const filter = { ...conversationFilter.value, offset }
+    loadingMoreConversations.value = true
+    try {
+      const loaded = await gateway.queryAiConversations(filter)
+      if (request !== conversationListRequest || !isCurrentAssistantSession(session)) return
+      // A pin or a new message may have shifted the page between requests.
+      const seen = new Set(conversations.value.map(item => item.id))
+      const additions = loaded.filter(item => !seen.has(item.id))
+      conversations.value = sortConversations([...conversations.value, ...additions])
+      nextConversationOffset = offset + loaded.length
+      hasMoreConversations.value = loaded.length === (filter.limit ?? 100)
+        && nextConversationOffset <= 100_000 && additions.length > 0
+    } finally {
+      if (request === conversationListRequest && isCurrentAssistantSession(session)) {
+        loadingMoreConversations.value = false
+      }
+    }
+  }
+
   function setConversationFilter(nextFilter: Partial<AiConversationListInput>) {
     return refreshConversations(nextFilter)
   }
 
   async function openConversation(id: string) {
     const sessionVersion = assistantSessionVersion
+    loadingEarlier.value = false
     if (id !== conversationId.value) clearSources()
     conversationScopeVersion += 1
     const scopeVersion = conversationScopeVersion
@@ -848,14 +912,13 @@ export function useAiAssistant() {
           .at(-1) ?? defaultAutonomy()
       if (request !== conversationOpenRequest
         || !isCurrentConversationScope(sessionVersion, scopeVersion)) return
-      if (stagedImages.value.some((image) =>
-        image.uploaded?.image.conversation_id
-        && image.uploaded.image.conversation_id !== detail.conversation.id)) {
-        resetUploadedImagesForNewConversation()
-      }
+      if (detail.conversation.id !== id) throw new Error('返回的会话与选择的会话不一致')
       if (conversationId.value !== detail.conversation.id) {
+        releaseStagedImages()
+        switchComposer(detail.conversation.id, detail.conversation.projectId)
         releaseConversationPreviewUrls(conversationId.value)
       }
+      firstSequence.value = detail.messages[0]?.sequence ?? 1
       clearSources()
       const projectChanged = selectedProjectId.value !== detail.conversation.projectId
       if (projectChanged) {
@@ -906,6 +969,34 @@ export function useAiAssistant() {
         && isCurrentConversationScope(sessionVersion, scopeVersion)) {
         loadingConversation.value = false
       }
+    }
+  }
+
+  async function loadEarlierMessages() {
+    const id = conversationId.value
+    const project = selectedProjectId.value
+    const cursor = firstSequence.value
+    if (!id || cursor <= 1 || loadingEarlier.value || loadingConversation.value || sending.value) return
+    const version = conversationScopeVersion
+    const session = assistantSessionVersion
+    loadingEarlier.value = true
+    try {
+      const page = await gateway.getAiConversation(id, 100, cursor)
+      if (!isCurrentConversationScope(session, version, id) || cursor !== firstSequence.value) return
+      if (page.conversation.id !== id || page.conversation.projectId !== project
+        || !page.messages.length || page.messages.length > 100
+        || page.messages.some((m, i) => m.sequence !== cursor - page.messages.length + i)) {
+        throw new Error('较早的会话记录不连续，请重新打开会话')
+      }
+      // Browsing older messages cannot arm old attachments for the next provider request.
+      const previous = restoredMessages(page, project)
+      messages.value = [...previous, ...messages.value]
+      firstSequence.value = page.messages[0].sequence
+      mergeConversationDrafts(previous.flatMap(m => m.drafts ?? []))
+    } catch (error) {
+      if (isCurrentConversationScope(session, version, id)) throw error
+    } finally {
+      if (isCurrentConversationScope(session, version, id)) loadingEarlier.value = false
     }
   }
 
@@ -1458,7 +1549,7 @@ export function useAiAssistant() {
     }
     const normalizedStatement = statement?.trim() || undefined
     if (decision === 'approve' && draft.requirement === 'researcher_signature' && !normalizedStatement) {
-      throw new Error('批准科研测量前必须填写研究者签署声明')
+      throw new Error('批准科研草稿前必须填写研究者签署声明')
     }
     if (decision === 'approve' && draft.requirement === 'reinforced_confirmation') {
       if (!normalizedStatement) throw new Error('加强确认前必须填写确认声明')
@@ -1530,6 +1621,9 @@ export function useAiAssistant() {
     startingConversation,
     loadingDrafts,
     loadingConversations,
+    hasMoreConversations,
+    loadingMoreConversations,
+    loadMoreConversations,
     loadingConversation,
     autonomy,
     autonomyBusy,
@@ -1558,6 +1652,9 @@ export function useAiAssistant() {
     refreshConversations,
     setConversationFilter,
     openConversation,
+    firstSequence,
+    loadingEarlier,
+    loadEarlierMessages,
     updateConversation,
     conversationBusy,
     restoreLatestConversation,

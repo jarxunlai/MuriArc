@@ -13,6 +13,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import { useRouter } from 'vue-router'
+import { useQueryTab } from '@/composables/useQueryTab'
 import {
   Archive,
   Bot,
@@ -45,7 +46,6 @@ import PageHeader from '@/components/PageHeader.vue'
 const message = useMessage()
 const dataGateway = createDataGateway(gateway)
 const router = useRouter()
-const active = ref('workspace')
 const profileDisplayName = ref(currentAuthSession.value?.user.displayName ?? '')
 const currentPassword = ref('')
 const newPassword = ref('')
@@ -99,6 +99,8 @@ const menu = computed(() => [
   { key: 'security', label: '安全与审计', icon: ShieldCheck },
   { key: 'about', label: '关于 MuriArc', icon: FolderKanban },
 ])
+
+const active = useQueryTab(menu.value.map(item => item.key), 'workspace')
 
 const migrationClassLabels: Record<'m0' | 'm1' | 'm2' | 'm3', string> = {
   m0: 'M0 · 界面/无数据结构变化',
@@ -372,7 +374,7 @@ onMounted(() => {
 
     <section class="settings-layout surface">
       <nav aria-label="设置导航">
-        <button v-for="item in menu" :key="item.key" type="button" :class="{ active: active === item.key }" @click="active = item.key"><component :is="item.icon" :size="17" /><span>{{ item.label }}</span></button>
+        <button v-for="item in menu" :key="item.key" type="button" :class="{ active: active === item.key }" :aria-current="active === item.key ? 'page' : undefined" @click="active = item.key"><component :is="item.icon" :size="17" /><span>{{ item.label }}</span></button>
       </nav>
 
       <div class="settings-content">

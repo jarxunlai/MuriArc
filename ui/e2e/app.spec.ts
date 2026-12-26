@@ -19,13 +19,14 @@ async function expectDataEntryDialogFits(page: Page) {
     await page.setViewportSize({ width, height: 960 })
     await expect.poll(() => page.locator('.data-entry-dialog').evaluate((card) => {
       const cardRect = card.getBoundingClientRect()
-      const content = card.querySelector<HTMLElement>('.n-card__content')
-      const footer = card.querySelector<HTMLElement>('.n-card__footer')
+      const content = card.querySelector<HTMLElement>(':scope > .n-card-content')
+      const footer = card.querySelector<HTMLElement>(':scope > .n-card__footer')
       return {
         cardContained: cardRect.left >= -1 && cardRect.right <= window.innerWidth + 1,
         cardHasNoOverflow: card.scrollWidth <= card.clientWidth + 1,
-        contentHasNoOverflow: !content || content.scrollWidth <= content.clientWidth + 1,
-        footerHasNoOverflow: !footer || footer.scrollWidth <= footer.clientWidth + 1,
+        contentHasNoOverflow: !!content && content.scrollWidth <= content.clientWidth + 1,
+        footerHasNoOverflow: !!footer && footer.scrollWidth <= footer.clientWidth + 1,
+        footerVisible: !!footer && footer.getBoundingClientRect().bottom <= window.innerHeight + 1,
         documentHasNoOverflow:
           document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1,
       }
@@ -34,6 +35,7 @@ async function expectDataEntryDialogFits(page: Page) {
       cardHasNoOverflow: true,
       contentHasNoOverflow: true,
       footerHasNoOverflow: true,
+      footerVisible: true,
       documentHasNoOverflow: true,
     })
   }
@@ -46,7 +48,7 @@ test('以笼位视图启动并使用适配设备的导航', async ({ page }, tes
   await expect(page.getByRole('heading', { name: '笼位视图' })).toBeVisible()
   await expect(page.getByText('A01', { exact: true })).toBeVisible()
 
-  const compact = testInfo.project.name !== 'desktop-chromium'
+  const compact = !testInfo.project.name.startsWith('desktop-')
   await expect(page.getByRole('navigation', { name: '移动端主导航', exact: true })).toBeVisible({ visible: compact })
   await expect(page.getByRole('navigation', { name: '主导航', exact: true })).toBeVisible({ visible: !compact })
 })
@@ -78,7 +80,7 @@ test('可以通过真实 Gateway 入口登记新动物', async ({ page }, testIn
 
   await expect(page.getByText('已登记小鼠 M-999')).toBeVisible()
   await page.getByPlaceholder('搜索编号、品系、基因型或项目').fill('M-999')
-  const compact = testInfo.project.name !== 'desktop-chromium'
+  const compact = !testInfo.project.name.startsWith('desktop-')
   const desktopTable = page.locator('.table-wrap')
   const mobileCards = page.getByRole('region', { name: '小鼠卡片列表' })
   await expect(desktopTable).toBeVisible({ visible: !compact })
@@ -190,6 +192,9 @@ test('测量 CSV 绑定明确实验后以草稿测量计数写入', async ({ pag
 
   await expect(page.getByText('measurements-valid.csv', { exact: true })).toBeVisible()
   await expect(page.locator('.file-summary')).toContainText('实验测量')
+  await expect(page.locator('.row-preview [data-field="animal_display_id"]')).toHaveText('M-26001')
+  await expect(page.locator('.row-preview [data-field="value"]')).toHaveText('23.4')
+  await expect(page.locator('.row-preview [data-field="unit"]')).toHaveText('g')
   await expect(page.locator('.validation-ok')).toContainText('确认后将一次性保存')
   await page.getByRole('button', { name: '确认导入' }).click()
 
@@ -198,7 +203,7 @@ test('测量 CSV 绑定明确实验后以草稿测量计数写入', async ({ pag
 })
 
 test('动物导入与独立指南在目标视口无步骤重叠和页面横向滚动', async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== 'desktop-chromium', '由单一浏览器覆盖四个明确验收宽度')
+  test.skip(!testInfo.project.name.startsWith('desktop-'), '由单一浏览器覆盖四个明确验收宽度')
 
   for (const width of [375, 768, 1024, 1440]) {
     await page.setViewportSize({ width, height: 960 })
@@ -304,7 +309,7 @@ test('AI 工作页保留上下文、回答和数据引用', async ({ page }) => 
 })
 
 test('主动选 Full 才显示授权，取消后保留问题且不发送', async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== 'desktop-chromium', '授权契约不依赖视口')
+  test.skip(!testInfo.project.name.startsWith('desktop-'), '授权契约不依赖视口')
   await page.goto('/#/ai')
   await selectNaiveOption(page, '[data-testid="conversation-mode-select"]', 'Full')
   const prompt = page.getByLabel('发送给 AI 的消息')
@@ -321,7 +326,7 @@ test('主动选 Full 才显示授权，取消后保留问题且不发送', async
 })
 
 test('更多页面不离开当前任务，关闭后保留已输入的搜索', async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name === 'desktop-chromium', '桌面直接使用侧栏')
+  test.skip(testInfo.project.name.startsWith('desktop-'), '桌面直接使用侧栏')
   await page.goto('/#/animals')
   const search = page.getByPlaceholder('搜索编号、品系、基因型或项目')
   await search.fill('M-26006')
@@ -340,7 +345,7 @@ test('更多页面不离开当前任务，关闭后保留已输入的搜索', as
 })
 
 test('AI 浮动工作台可由键盘移动缩放并在目标视口内保持可用', async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== 'desktop-chromium', '由单一浏览器覆盖四个明确验收宽度')
+  test.skip(!testInfo.project.name.startsWith('desktop-'), '由单一浏览器覆盖四个明确验收宽度')
 
   await page.addInitScript(() => localStorage.clear())
   await page.setViewportSize({ width: 1440, height: 960 })
@@ -385,7 +390,7 @@ test('AI 浮动工作台可由键盘移动缩放并在目标视口内保持可�
 })
 
 test('聊天图片明确覆盖无默认、视觉中转与当前模型直接视觉', async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== 'desktop-chromium', '单一浏览器覆盖模型配置与两条视觉路径')
+  test.skip(!testInfo.project.name.startsWith('desktop-'), '单一浏览器覆盖模型配置与两条视觉路径')
 
   await page.goto('/#/settings')
   await page.getByRole('navigation', { name: '设置导航' })
@@ -437,7 +442,7 @@ test('聊天图片明确覆盖无默认、视觉中转与当前模型直接视�
 })
 
 test('实验数据图片候选支持多图、恢复、拒绝与人工批准', async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== 'desktop-chromium', '单一浏览器覆盖四个宽度与完整候选生命周期')
+  test.skip(!testInfo.project.name.startsWith('desktop-'), '单一浏览器覆盖四个宽度与完整候选生命周期')
   test.setTimeout(60_000)
 
   await page.goto('/#/experiments')
@@ -548,7 +553,7 @@ test('AI 模型与模式控制在 375 768 1024 1440 宽度无横向溢出', asyn
 })
 
 test('手机端使用选择动物再选择目标笼位的转笼流程', async ({ page }, testInfo) => {
-  test.skip(testInfo.project.name !== 'mobile-chromium', '仅验证手机交互出口')
+  test.skip(!testInfo.project.name.startsWith('mobile-'), '仅验证手机交互出口')
 
   await page.goto('/#/cages')
   const sourceCard = page.locator('.cage-card').filter({ hasText: 'A01' })
@@ -557,7 +562,7 @@ test('手机端使用选择动物再选择目标笼位的转笼流程', async ({
 
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('目标笼位').click()
-  await page.getByText('A03 · 0/5', { exact: true }).click()
+  await page.locator('.n-base-select-option:visible').filter({ hasText: /^A03 · 0\/5(?: · |$)/ }).click()
   const confirmMove = dialog.getByRole('button', { name: '确认移动', exact: true })
   await expect(confirmMove).toBeEnabled()
   await confirmMove.click()

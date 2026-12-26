@@ -2,7 +2,7 @@ import { defineConfig, devices } from '@playwright/test'
 
 const isCi = Boolean(process.env.CI)
 
-// Runs against an already started Server (Compose stack) with the production
+// Runs against an already started Server with the production
 // remote gateway. Unlike playwright.config.ts it never starts Vite or DemoGateway,
 // so these scenarios are end-to-end evidence for the real REST/Store path.
 export default defineConfig({
@@ -19,9 +19,9 @@ export default defineConfig({
   outputDir: 'test-results/server',
   use: {
     baseURL: process.env.MURIARC_E2E_BASE_URL ?? 'http://127.0.0.1:8787',
-    reducedMotion: 'reduce',
-    screenshot: 'only-on-failure',
-    trace: 'retain-on-failure',
+    contextOptions: { reducedMotion: 'reduce' },
+    // This suite signs in. Trace archives include request bodies and session cookies.
+    screenshot: 'off', trace: 'off', video: 'off',
   },
   projects: [
     {

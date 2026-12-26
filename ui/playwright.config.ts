@@ -2,6 +2,16 @@ import { defineConfig, devices } from '@playwright/test'
 
 const isCi = Boolean(process.env.CI)
 const browserChannel = process.env.PLAYWRIGHT_CHANNEL as 'chrome' | undefined
+const engine = process.env.MURIARC_E2E_ENGINE ?? 'chromium'
+if (engine !== 'chromium' && engine !== 'firefox' && engine !== 'webkit') {
+  throw new Error('MURIARC_E2E_ENGINE must be chromium, firefox or webkit')
+}
+const desktop = devices[engine === 'webkit' ? 'Desktop Safari' : engine === 'firefox' ? 'Desktop Firefox' : 'Desktop Chrome']
+// Firefox supports touch/viewport emulation, but not Playwright's isMobile flag.
+const phone = engine === 'webkit' ? devices['iPhone 13'] : engine === 'firefox'
+  ? { ...desktop, hasTouch: true, viewport: { width: 390, height: 844 } }
+  : devices['Pixel 7']
+
 
 export default defineConfig({
   testDir: './e2e',
@@ -16,8 +26,9 @@ export default defineConfig({
     : [['list'], ['html', { open: 'never' }]],
   use: {
     baseURL: 'http://127.0.0.1:4173',
-    channel: browserChannel,
-    reducedMotion: 'reduce',
+    browserName: engine,
+    channel: engine === 'chromium' ? browserChannel : undefined,
+    contextOptions: { reducedMotion: 'reduce' },
     screenshot: 'only-on-failure',
     trace: 'retain-on-failure',
     video: 'retain-on-failure',
@@ -34,21 +45,21 @@ export default defineConfig({
   },
   projects: [
     {
-      name: 'desktop-chromium',
-      use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 960 } },
+      name: `desktop-${engine}`,
+      use: { ...desktop, viewport: { width: 1440, height: 960 } },
     },
     {
-      name: 'tablet-chromium',
+      name: `tablet-${engine}`,
       use: {
-        ...devices['Desktop Chrome'],
+        ...desktop,
         viewport: { width: 768, height: 1024 },
         deviceScaleFactor: 2,
         hasTouch: true,
       },
     },
     {
-      name: 'mobile-chromium',
-      use: { ...devices['Pixel 7'] },
+      name: `mobile-${engine}`,
+      use: { ...phone },
     },
   ],
 })

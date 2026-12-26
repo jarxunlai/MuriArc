@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Download, FileImage, Link2, Plus, Search, Upload } from '@lucide/vue'
 import {
   NAlert,
@@ -44,9 +44,11 @@ import type {
   ProjectAnimalAssignment,
   ProjectSummary,
 } from '@/domain/models'
+import { loadRegistry, nextDisplayId } from '@/services/registry'
 import { currentGenotypingRecords } from '@/domain/genetics'
-import { gateway, type AttachmentMetadata } from '@/services/gateway'
+import { gateway, type AttachmentMetadata, type CageAvailability } from '@/services/gateway'
 import {
+  availableProjects,
   canManageBreeding,
   canManageProjectAnimals,
   canWriteAnimal,
@@ -63,7 +65,13 @@ const message = useMessage()
 
 const animals = ref<Animal[]>([])
 const cages = ref(new Map<string, string>())
-const cageOptions = ref<Array<{ label: string; value: string }>>([])
+const registrationCages = ref<CageAvailability[]>([])
+const cageOptions = computed(() => registrationCages.value.map(cage => ({
+  label: `${cage.code} · ${cage.section} · ${cage.occupied}/${cage.capacity}`,
+  value: cage.id, disabled: cage.occupied >= cage.capacity,
+})))
+const usedRegistrationCodes = new Set<string>()
+let registrationVersion = 0
 const projects = ref<ProjectSummary[]>([])
 const loading = ref(true)
 const busy = ref(false)
@@ -77,10 +85,21 @@ const detailError = ref('')
 const detailTabs = ['timeline', 'genotypes', 'experiments', 'measurements', 'breeding', 'samples', 'attachments', 'audit'] as const
 const detailTab = useQueryTab(detailTabs, 'timeline')
 const showCreate = ref(false)
+const continuousEntry = ref(false)
+const assignOnCreate = ref(false)
+const registrationCount = ref(0)
+const lastRegistration = ref('')
+const codeInput = ref<{ focus(): void; select(): void }>()
+let registryRequest = 0
+const directRecord = ref(false)
+const directFailure = ref('')
 const registrationDefinitionsLoading = ref(false)
 const showSampleCreate = ref(false)
 const sampleSaving = ref(false)
 const geneticsLoading = ref(false)
+const geneticsError = ref('')
+let geneticsRequest = 0
+let detailRequest = 0
 const geneLoci = ref<GeneLocus[]>([])
 const geneAlleles = ref<GeneAllele[]>([])
 const genotypes = ref<AnimalGenotype[]>([])
@@ -136,6 +155,11 @@ const projectId = computed(() => gateway.mode === 'remote'
 const accessContext = computed(() => projectId.value ? { projectId: projectId.value } : undefined)
 const projectOnly = computed(() => gateway.mode === 'remote' && !hasLabRegistryAccess())
 const animalWriteAllowed = computed(() => gateway.mode === 'local' || canWriteAnimal())
+const assignmentTarget = computed(() => {
+  const id = newAnimal.identifierScope === 'project' ? newAnimal.projectId : projectId.value
+  return canManageProjectAnimals() && id ? projects.value.find(project => project.id === id) : undefined
+})
+watch(() => assignmentTarget.value?.id, () => { assignOnCreate.value = false })
 const projectDataWriteAllowed = computed(() => gateway.mode === 'local' || canWriteProjectData())
 const genotypeWriteAllowed = computed(() => gateway.mode === 'local' || canManageBreeding())
 const projectBatchAvailable = computed(() => gateway.mode === 'remote'
@@ -291,7 +315,7 @@ function clearGenotypingBatchEvidence() {
   genotypingBatchImageUrls.value = new Map()
 }
 
-async function loadGenotypingBatchEvidence(records: GenotypingRecord[]) {
+async function loadGenotypingBatchEvidence(records: GenotypingRecord[], request: number) {
   clearGenotypingBatchEvidence()
   if (!gateway.getGenotypingBatchForRecord) return
   const batches = new Map<string, GenotypingBatch>()
@@ -299,6 +323,7 @@ async function loadGenotypingBatchEvidence(records: GenotypingRecord[]) {
     recordId: record.id,
     batch: await gateway.getGenotypingBatchForRecord?.(record.id, projectId.value),
   })))
+  if (request !== geneticsRequest) return
   for (const pair of pairs) if (pair.batch) batches.set(pair.recordId, pair.batch)
   genotypingBatchesByRecord.value = batches
   if (!gateway.listAttachments) return
@@ -311,6 +336,7 @@ async function loadGenotypingBatchEvidence(records: GenotypingRecord[]) {
       projectId: item.projectId,
     }) ?? [],
   })))
+  if (request !== geneticsRequest) return
   genotypingBatchAttachments.value = new Map(attachmentPairs.map((item) => [item.batch.id, item.attachments]))
   if (!gateway.downloadAttachment) return
   const urls = new Map<string, string>()
@@ -319,12 +345,13 @@ async function loadGenotypingBatchEvidence(records: GenotypingRecord[]) {
     .map(async (attachment) => {
       try {
         const blob = await gateway.downloadAttachment?.(attachment.id)
-        if (blob) urls.set(attachment.id, URL.createObjectURL(blob))
+        if (blob && request === geneticsRequest) urls.set(attachment.id, URL.createObjectURL(blob))
       } catch {
         // The batch link and explicit download remain available if thumbnail creation fails.
       }
     })))
-  genotypingBatchImageUrls.value = urls
+  if (request === geneticsRequest) genotypingBatchImageUrls.value = urls
+  else for (const url of urls.values()) URL.revokeObjectURL(url)
 }
 
 function batchGelAttachments(batchId: string) {
@@ -332,48 +359,72 @@ function batchGelAttachments(batchId: string) {
     .filter((attachment) => attachment.mediaType?.startsWith('image/'))
 }
 
-async function loadGenetics(animalId: string) {
-  geneticsLoading.value = true
-  try {
-    const [loci, rows, definitions, recordRows] = await Promise.all([
-      gateway.listGeneLoci(projectId.value, true),
-      gateway.listGenotypes(animalId, projectId.value),
-      gateway.listGenotypeDefinitions(projectId.value, true),
-      gateway.listGenotypingRecords(animalId, projectId.value),
-    ])
-    const alleleGroups = await Promise.all(loci.map((locus) => gateway.listAlleles(
-      locus.id,
-      projectId.value,
-      true,
-    )))
-    geneLoci.value = loci
-    geneAlleles.value = alleleGroups.flat()
-    genotypes.value = rows
-    genotypeDefinitions.value = definitions
-    genotypingRecords.value = recordRows
-    await loadGenotypingBatchEvidence(recordRows)
-  } finally {
-    geneticsLoading.value = false
-  }
-}
-
-async function hydrateSelected(animal: Animal) {
-  selected.value = animal
-  detail.value = null
+function resetGenetics() {
+  geneticsRequest++
+  geneticsLoading.value = false
+  geneticsError.value = ''
   geneLoci.value = []
   geneAlleles.value = []
   genotypes.value = []
   genotypingRecords.value = []
   clearGenotypingBatchEvidence()
+}
+
+async function loadGenetics(animalId: string) {
+  const request = ++geneticsRequest
+  const scope = projectId.value
+  geneticsLoading.value = true
+  geneticsError.value = ''
+  try {
+    const [rows, definitions, recordRows] = await Promise.all([
+      gateway.listGenotypes(animalId, scope),
+      gateway.listGenotypeDefinitions(scope, true),
+      gateway.listGenotypingRecords(animalId, scope),
+    ])
+    if (request !== geneticsRequest) return
+    genotypeDefinitions.value = definitions
+    genotypingRecords.value = recordRows
+    // Only legacy rows reference alleles. The primary timeline needs none of
+    // these calls, even in labs with hundreds of loci or large image batches.
+    const ids = [...new Set(rows.map(row => row.locusId))]
+    const [loci, alleleGroups] = await Promise.all([
+      ids.length ? gateway.listGeneLoci(scope, true) : Promise.resolve([]),
+      Promise.all(ids.map(id => gateway.listAlleles(id, scope, true))),
+    ])
+    if (request !== geneticsRequest) return
+    geneLoci.value = loci
+    geneAlleles.value = alleleGroups.flat()
+    genotypes.value = rows
+    await loadGenotypingBatchEvidence(currentGenotypingRecords(recordRows), request)
+  } catch (error) {
+    if (request === geneticsRequest) geneticsError.value = error instanceof Error ? error.message : '读取基因型失败'
+  } finally {
+    if (request === geneticsRequest) geneticsLoading.value = false
+  }
+}
+
+// Pin evidence to the selected record. A late response cannot replace another
+// animal's data or recreate a released image URL after the drawer is closed.
+watch([detail, detailTab, projectId], ([record, tab]) => {
+  resetGenetics()
+  if (record && tab === 'genotypes' && selected.value) void loadGenetics(selected.value.id)
+}, { flush: 'sync' })
+
+async function hydrateSelected(animal: Animal) {
+  const request = ++detailRequest
+  selected.value = animal
+  detail.value = null
   detailError.value = ''
   detailLoading.value = true
   try {
-    const [summary, result] = await Promise.all([
-      gateway.getAnimal(animal.id, accessContext.value),
-      gateway.getAnimalDetail(animal.id, accessContext.value),
-      loadGenetics(animal.id),
-    ])
-    if (selected.value?.id !== animal.id) return
+    const context = accessContext.value
+    const record = gateway.getAnimalRecord
+      ? gateway.getAnimalRecord(animal.id, cages.value, context)
+      : Promise.all([
+          gateway.getAnimal(animal.id, context), gateway.getAnimalDetail(animal.id, context),
+        ]).then(([summary, detail]) => ({ summary, detail }))
+    const { summary, detail: result } = await record
+    if (request !== detailRequest || selected.value?.id !== animal.id) return
     if (summary) {
       selected.value = summary
       const index = animals.value.findIndex((candidate) => candidate.id === summary.id)
@@ -384,12 +435,12 @@ async function hydrateSelected(animal: Animal) {
       ?? selectedProjectRefs.value[0]?.id
       ?? null
   } catch (error) {
-    if (selected.value?.id === animal.id) {
+    if (request === detailRequest && selected.value?.id === animal.id) {
       detailError.value = error instanceof Error ? error.message : '读取小鼠详情失败'
       message.error(detailError.value)
     }
   } finally {
-    if (selected.value?.id === animal.id) detailLoading.value = false
+    if (request === detailRequest && selected.value?.id === animal.id) detailLoading.value = false
   }
 }
 
@@ -491,42 +542,95 @@ async function confirmProjectBatch() {
   }
 }
 
-async function load() {
+async function load(afterWrite = false) {
+  const request = ++registryRequest
   loading.value = true
+  directFailure.value = ''
+  const target = route.query.animal
   try {
-    const [animalRows, cageRows, projectRows] = await Promise.all([
-      gateway.listAnimals(accessContext.value),
-      gateway.listCages(accessContext.value),
+    // For a link from a cage, the assistant or quick search, defer the list
+    // until the user closes the record. Never show partial registry totals.
+    if (!afterWrite && typeof target === 'string' && target && gateway.getAnimalRecord) {
+      directRecord.value = true
+      detailRequest++
+      selected.value = null
+      detail.value = null
+      detailError.value = ''
+      detailLoading.value = false
+      const record = await gateway.getAnimalRecord(target, undefined, accessContext.value)
+      if (request !== registryRequest || target !== route.query.animal) return
+      projects.value = availableProjects.value
+      cages.value = new Map(record.cageNames)
+      selected.value = record.summary
+      detail.value = record.detail
+      attachmentProjectId.value = projectId.value ?? selectedProjectRefs.value[0]?.id ?? null
+      return
+    }
+    directRecord.value = false
+    const [{ animals: animalRows, cages: cageRows }, projectRows] = await Promise.all([
+      loadRegistry(gateway, accessContext.value),
       gateway.listProjects(),
     ])
+    if (request !== registryRequest) return
     animals.value = animalRows
     projects.value = projectRows
     cages.value = new Map(cageRows.map((cage) => [cage.id, cage.code]))
-    cageOptions.value = cageRows.map((cage) => ({
-      label: `${cage.code} · ${cage.animalIds.length}/${cage.capacity}`,
-      value: cage.id,
-    }))
+    if (showCreate.value) for (const animal of animalRows) usedRegistrationCodes.add(animal.code)
     openFromQuery(route.query.animal)
   } catch (error) {
-    message.error(error instanceof Error ? error.message : '读取动物列表失败')
+    if (request !== registryRequest) return
+    if (directRecord.value) directFailure.value = '未能打开这条动物档案，请核对项目和访问权限。'
+    else if (afterWrite) message.warning('已登记，列表刷新失败。请刷新页面，不必重复登记。')
+    else message.error(error instanceof Error ? error.message : '读取动物列表失败')
   } finally {
-    loading.value = false
+    if (request === registryRequest) loading.value = false
+  }
+}
+
+function resetRegistrationForm() {
+  Object.assign(newAnimal, {
+    displayId: '',
+    identifierScope: projectOnly.value ? 'project' : 'lab',
+    projectId: projectOnly.value ? projectId.value ?? null : null,
+    cageId: null,
+    sex: 'unknown', strain: '', birthDate: null,
+    initialGenotypingRecords: [],
+  })
+}
+
+async function refreshRegistrationCages(version: number) {
+  try {
+    const availability = await gateway.cageAvailability()
+    if (version === registrationVersion) registrationCages.value = availability
+  } catch {
+    if (version !== registrationVersion) return
+    registrationCages.value = []
+    message.warning('暂时无法读取笼位容量，可先登记后转笼。')
   }
 }
 
 async function openCreate() {
-  if (projectOnly.value) {
-    newAnimal.identifierScope = 'project'
-    newAnimal.projectId = projectId.value ?? null
-  }
+  if (showCreate.value || !animalWriteAllowed.value) return
+  const version = ++registrationVersion
+  usedRegistrationCodes.clear()
+  for (const animal of animals.value) usedRegistrationCodes.add(animal.code)
+  registrationCages.value = []
+  registrationCount.value = 0
+  lastRegistration.value = ''
+  continuousEntry.value = false
+  assignOnCreate.value = false
+  resetRegistrationForm()
   showCreate.value = true
   registrationDefinitionsLoading.value = true
+  genotypeDefinitions.value = []
+  void refreshRegistrationCages(version)
   try {
-    genotypeDefinitions.value = await gateway.listGenotypeDefinitions(projectId.value)
+    const definitions = await gateway.listGenotypeDefinitions(projectId.value)
+    if (version === registrationVersion) genotypeDefinitions.value = definitions
   } catch (error) {
-    message.error(error instanceof Error ? error.message : '读取基因型定义失败')
+    if (version === registrationVersion) message.error(error instanceof Error ? error.message : '读取基因型定义失败')
   } finally {
-    registrationDefinitionsLoading.value = false
+    if (version === registrationVersion) registrationDefinitionsLoading.value = false
   }
 }
 
@@ -556,12 +660,13 @@ function availableDefinitionOptions(index: number) {
 }
 
 async function createAnimal() {
+  if (busy.value || !animalWriteAllowed.value) return
   if (!newAnimal.displayId.trim()) {
     message.warning('请输入小鼠编号')
     return
   }
   if (newAnimal.identifierScope === 'project' && !newAnimal.projectId) {
-    message.warning('项目编号命名空间必须选择项目')
+    message.warning('项目编号范围必须选择项目')
     return
   }
   const initialRecords = newAnimal.initialGenotypingRecords
@@ -584,13 +689,16 @@ async function createAnimal() {
     message.warning('当前权限只能登记预期或未知状态')
     return
   }
+  const version = registrationVersion
+  const assignedProjectId = assignOnCreate.value ? assignmentTarget.value?.id : undefined
   busy.value = true
   try {
     const created = await gateway.createAnimal({
       displayId: newAnimal.displayId.trim(),
       identifierScope: newAnimal.identifierScope,
       projectId: newAnimal.identifierScope === 'project' ? newAnimal.projectId ?? undefined : undefined,
-      cageId: gateway.mode === 'local' ? newAnimal.cageId ?? undefined : undefined,
+      cageId: newAnimal.cageId ?? undefined,
+      assignmentProjectId: assignedProjectId,
       sex: newAnimal.sex,
       strain: newAnimal.strain.trim(),
       birthDate: formatDate(newAnimal.birthDate),
@@ -602,19 +710,40 @@ async function createAnimal() {
         notes: record.notes.trim() || undefined,
       })),
     })
+    if (registrationVersion !== version) return
+    if (continuousEntry.value) {
+      registrationCount.value++
+      lastRegistration.value = created.code
+      usedRegistrationCodes.add(created.code)
+      newAnimal.displayId = nextDisplayId(created.code, usedRegistrationCodes)
+      newAnimal.sex = 'unknown'
+      newAnimal.birthDate = null
+      newAnimal.initialGenotypingRecords = []
+      // The server enforces capacity atomically. Update the hint immediately
+      // and refresh the whole scoped registry once when this dialog closes.
+      const cage = registrationCages.value.find(item => item.id === created.cageId)
+      if (cage) cage.occupied++
+      if (newAnimal.cageId && (!cage || cage.occupied >= cage.capacity)) {
+        newAnimal.cageId = null
+        message.info('原笼位已满或不可用，请重新选择。')
+      }
+      busy.value = false
+      await nextTick()
+      codeInput.value?.focus()
+      codeInput.value?.select()
+      return
+    }
     showCreate.value = false
-    Object.assign(newAnimal, {
-      displayId: '',
-      identifierScope: projectOnly.value ? 'project' : 'lab',
-      projectId: projectOnly.value ? projectId.value ?? null : null,
-      cageId: null,
-      sex: 'unknown', strain: '', birthDate: null,
-      initialGenotypingRecords: [],
-    })
-    await load()
-    message.success(`已登记小鼠 ${created.code}`)
+    if (!registrationCount.value) await load(true)
+    if (projectId.value && assignedProjectId !== projectId.value) {
+      message.success(`已登记小鼠 ${created.code}，未加入当前项目。可在全实验室动物档案中查看。`)
+    } else {
+      message.success(`已登记小鼠 ${created.code}`)
+    }
   } catch (error) {
+    if (version !== registrationVersion) return
     message.error(error instanceof Error ? error.message : '登记失败')
+    if (newAnimal.cageId) await refreshRegistrationCages(version)
   } finally {
     busy.value = false
   }
@@ -728,6 +857,10 @@ function openBreeding() {
 }
 
 function openRelatedAnimal(relation: PedigreeRelation) {
+  if (directRecord.value) {
+    void router.replace({ query: { ...route.query, animal: relation.relatedAnimal.id, tab: undefined } })
+    return
+  }
   const animal = animals.value.find((item) => item.id === relation.relatedAnimal.id)
   if (animal) openAnimal(animal)
 }
@@ -747,11 +880,30 @@ function openFromQuery(value: unknown) {
   if (animal) void hydrateSelected(animal)
 }
 
-watch(() => route.query.animal, openFromQuery)
-watch(() => route.query.project_id, () => void load())
-watch(currentProjectId, () => {
-  if (gateway.mode === 'remote') void load()
+watch(showCreate, (visible) => {
+  if (visible) return
+  registrationVersion++
+  usedRegistrationCodes.clear()
+  registrationCages.value = []
+  resetRegistrationForm()
+  if (registrationCount.value) void load(true)
 })
+watch(projectId, () => {
+  registrationVersion++
+  showCreate.value = false
+  resetRegistrationForm()
+  animals.value = []
+  cages.value = new Map()
+  selected.value = null
+  detail.value = null
+}, { flush: 'sync' })
+watch(() => route.query.animal, value => {
+  if (directRecord.value) {
+    if (typeof value !== 'string') openFromQuery(value)
+    void load()
+  } else openFromQuery(value)
+})
+watch(projectId, () => void load())
 watch(() => newAnimal.identifierScope, (scope) => {
   if (scope === 'lab') newAnimal.projectId = null
 })
@@ -759,18 +911,31 @@ watch(() => newSample.projectId, () => { newSample.experimentId = null })
 watch(projectBatchId, () => {
   if (showProjectBatch.value) void loadProjectBatchPreview()
 })
-onMounted(load)
-onBeforeUnmount(clearGenotypingBatchEvidence)
+function handleEntryAction(action: unknown) {
+  if (action !== 'register' || !animalWriteAllowed.value) return
+  void openCreate()
+  const { action: _action, ...query } = route.query
+  void router.replace({ path: route.path, query })
+}
+watch(() => route.query.action, handleEntryAction)
+onMounted(() => { void load(); handleEntryAction(route.query.action) })
+onBeforeUnmount(() => { registryRequest++; registrationVersion++; detailRequest++; resetGenetics() })
 </script>
 
 <template>
   <div class="page animals-page">
-    <PageHeader title="动物档案" section="动物管理" description="查看每只动物的身份、当前位置、实验数据与完整可追溯记录。">
+    <PageHeader title="动物档案" section="动物管理" description="查看动物身份、当前笼位、实验数据和时间线。">
       <template #actions>
-        <n-button v-if="animalWriteAllowed" type="primary" @click="openCreate"><template #icon><Plus :size="17" /></template>新增小鼠</n-button>
+        <n-button v-if="animalWriteAllowed && !directRecord" type="primary" @click="openCreate"><template #icon><Plus :size="17" /></template>新增小鼠</n-button>
       </template>
     </PageHeader>
 
+    <section v-if="directRecord" class="direct-record surface" role="status">
+      <span>{{ directFailure || (loading ? '正在读取动物档案…' : selected?.code) }}</span>
+      <n-button v-if="directFailure" size="small" @click="load()">重试</n-button>
+      <n-button size="small" secondary @click="closeAnimal">查看动物列表</n-button>
+    </section>
+    <template v-else>
     <section class="summary-row">
       <div class="surface"><span>在养动物</span><strong>{{ animals.filter((animal) => animal.status !== 'archived').length }}</strong></div>
       <div class="surface"><span>实验中</span><strong>{{ animals.filter((animal) => animal.status === 'experiment').length }}</strong></div>
@@ -802,6 +967,7 @@ onBeforeUnmount(clearGenotypingBatchEvidence)
       </button>
     </section>
 
+    </template>
     <transition name="selection">
       <div v-if="projectBatchAvailable && selectedAnimalIds.length" class="selection-bar">
         <span>已选择 <strong>{{ selectedAnimalIds.length }}</strong> 只动物</span>
@@ -811,7 +977,7 @@ onBeforeUnmount(clearGenotypingBatchEvidence)
       </div>
     </transition>
 
-    <n-modal v-model:show="showProjectBatch" preset="card" :title="projectBatchMode === 'assign' ? '批量分配到项目' : '批量从项目移除'" class="dialog-card" :bordered="false">
+    <n-modal v-model:show="showProjectBatch" preset="card" :title="projectBatchMode === 'assign' ? '批量分配到项目' : '批量从项目移除'" class="dialog-card animal-dialog" :bordered="false">
       <n-spin :show="projectBatchLoading">
         <n-form label-placement="top">
           <n-form-item label="目标项目" required>
@@ -836,30 +1002,40 @@ onBeforeUnmount(clearGenotypingBatchEvidence)
       <template #footer><div class="dialog-actions"><n-button @click="showProjectBatch = false">取消</n-button><n-button :type="projectBatchMode === 'remove' ? 'warning' : 'primary'" :disabled="!projectBatchId || !projectBatchEligibleIds.length" :loading="projectBatchSaving" @click="confirmProjectBatch">确认{{ projectBatchMode === 'assign' ? '分配' : '移除' }}</n-button></div></template>
     </n-modal>
 
-    <n-modal v-model:show="showCreate" preset="card" title="登记小鼠" class="dialog-card" :bordered="false">
-      <n-form label-placement="top">
+    <n-modal v-model:show="showCreate" preset="card" title="登记小鼠" class="dialog-card registration-dialog" :bordered="false" :mask-closable="false" :closable="!busy" :close-on-esc="!busy">
+      <n-alert v-if="continuousEntry && registrationCount" type="success" :show-icon="false" role="status">
+        本次已登记 {{ registrationCount }} 只，上一只为 {{ lastRegistration }}。请核对下一只的编号和个体信息。
+      </n-alert>
+      <n-form label-placement="top" :disabled="busy" @submit.prevent="createAnimal">
         <div class="form-grid">
-          <n-form-item label="显示编号" required><n-input v-model:value="newAnimal.displayId" placeholder="例如 M-26001" /></n-form-item>
+          <n-form-item label="显示编号" required><n-input ref="codeInput" v-model:value="newAnimal.displayId" :maxlength="64" :disabled="busy" placeholder="例如 M-26001" /></n-form-item>
           <n-form-item label="性别"><n-select v-model:value="newAnimal.sex" :options="[{label:'雄',value:'male'},{label:'雌',value:'female'},{label:'未知',value:'unknown'}]" /></n-form-item>
         </div>
         <div class="form-grid">
-          <n-form-item label="编号命名空间" required><n-select v-model:value="newAnimal.identifierScope" :disabled="projectOnly" :options="[{label:'实验室内唯一',value:'lab'},{label:'项目内唯一',value:'project'}]" /></n-form-item>
-          <n-form-item v-if="newAnimal.identifierScope === 'project'" label="科研项目" required><n-select v-model:value="newAnimal.projectId" :disabled="projectOnly" filterable :options="projectOptions" placeholder="选择项目" /></n-form-item>
-          <n-form-item v-else label="科研项目"><n-input value="可在实验纳入时关联" disabled /></n-form-item>
+          <n-form-item label="编号范围" required><n-select v-model:value="newAnimal.identifierScope" :disabled="projectOnly || busy" :options="[{label:'实验室内唯一',value:'lab'},{label:'项目内唯一',value:'project'}]" /></n-form-item>
+          <n-form-item v-if="newAnimal.identifierScope === 'project'" label="科研项目" required><n-select v-model:value="newAnimal.projectId" :disabled="projectOnly || busy" filterable :options="projectOptions" placeholder="选择项目" /></n-form-item>
+          <n-form-item v-else label="适用范围"><n-input value="整个实验室" disabled /></n-form-item>
         </div>
         <div class="form-grid">
           <n-form-item label="品系"><n-input v-model:value="newAnimal.strain" placeholder="例如 C57BL/6J" /></n-form-item>
           <n-form-item label="出生日期"><n-date-picker v-model:value="newAnimal.birthDate" type="date" clearable /></n-form-item>
         </div>
-        <n-form-item v-if="gateway.mode === 'local'" label="初始笼位"><n-select v-model:value="newAnimal.cageId" clearable filterable :options="cageOptions" placeholder="可稍后转笼" /></n-form-item>
-        <n-alert v-else type="info" :show-icon="false">共享版登记后通过受审计的转笼操作分配笼位。</n-alert>
+        <n-form-item v-if="animalWriteAllowed" label="初始笼位"><n-select v-model:value="newAnimal.cageId" clearable filterable :options="cageOptions" placeholder="可稍后转笼" /></n-form-item>
+        <div class="continuous-entry">
+          <n-checkbox v-if="assignmentTarget" v-model:checked="assignOnCreate" :disabled="busy">
+            同时加入项目「{{ assignmentTarget.name }}」
+          </n-checkbox>
+          <small v-if="assignmentTarget">勾选后项目成员可见。编号范围本身不授予访问权限。</small>
+          <n-checkbox v-model:checked="continuousEntry" :disabled="busy">连续登记</n-checkbox>
+          <small>保留品系、笼位和编号范围，建议下一个编号。每只单独确认。</small>
+        </div>
         <section class="initial-genetics">
           <header>
-            <div><strong>初始基因型（可选）</strong><span>仅选择 Genetics v2 中未归档的既有定义；可登记 0、1 或多条。</span></div>
-            <n-button size="small" secondary :disabled="registrationDefinitionsLoading || !genotypeDefinitionOptions.length" @click="addInitialGenotypingRecord"><template #icon><Plus :size="15" /></template>添加</n-button>
+            <div><strong>初始基因型（可选）</strong><span>可选择已有的基因型定义，也可以稍后补录。</span></div>
+            <n-button size="small" secondary :disabled="busy || registrationDefinitionsLoading || !genotypeDefinitionOptions.length" @click="addInitialGenotypingRecord"><template #icon><Plus :size="15" /></template>添加</n-button>
           </header>
           <n-spin :show="registrationDefinitionsLoading">
-            <n-alert v-if="!registrationDefinitionsLoading && !genotypeDefinitionOptions.length" type="info" :show-icon="false">暂无可用定义。请先到繁育管理中建立 Genetics v2 定义，也可以先完成动物登记。</n-alert>
+            <n-alert v-if="!registrationDefinitionsLoading && !genotypeDefinitionOptions.length" type="info" :show-icon="false">暂时没有可用定义。你可以先完成登记，再到繁育管理中添加。</n-alert>
             <article v-for="(record, index) in newAnimal.initialGenotypingRecords" :key="index" class="initial-genetics-row">
               <div class="form-grid">
                 <n-form-item label="基因型定义" required><n-select v-model:value="record.genotypeDefinitionId" filterable :options="availableDefinitionOptions(index)" placeholder="选择既有定义" /></n-form-item>
@@ -873,17 +1049,17 @@ onBeforeUnmount(clearGenotypingBatchEvidence)
               </div>
               <div class="initial-genetics-notes">
                 <n-input v-model:value="record.notes" type="textarea" :autosize="{ minRows: 1, maxRows: 3 }" placeholder="备注（可选）" />
-                <n-button size="small" tertiary type="error" @click="removeInitialGenotypingRecord(index)">移除</n-button>
+                <n-button size="small" tertiary type="error" :disabled="busy" @click="removeInitialGenotypingRecord(index)">移除</n-button>
               </div>
             </article>
           </n-spin>
           <small v-if="!genotypeWriteAllowed">当前权限可登记“预期”或“未知”；“已确认/已排除”需要繁育管理权限。</small>
         </section>
       </n-form>
-      <template #footer><div class="dialog-actions"><n-button @click="showCreate = false">取消</n-button><n-button type="primary" :loading="busy" @click="createAnimal">登记小鼠</n-button></div></template>
+      <template #footer><div class="dialog-actions"><n-button :disabled="busy" @click="showCreate = false">{{ registrationCount ? '结束登记' : '取消' }}</n-button><n-button type="primary" :loading="busy" @click="createAnimal">{{ continuousEntry ? '登记并继续' : '登记小鼠' }}</n-button></div></template>
     </n-modal>
 
-    <n-modal v-model:show="showSampleCreate" preset="card" title="登记样本" class="dialog-card" :bordered="false">
+    <n-modal v-model:show="showSampleCreate" preset="card" title="登记样本" class="dialog-card animal-dialog" :bordered="false">
       <n-alert v-if="!selectedProjectOptions.length" type="warning" :show-icon="false">动物需先参与科研项目和实验，才能登记项目样本。</n-alert>
       <n-form label-placement="top">
         <div class="form-grid">
@@ -918,7 +1094,15 @@ onBeforeUnmount(clearGenotypingBatchEvidence)
           <div><span>性别</span><strong>{{ sexLabel(selected.sex) }}</strong></div>
           <div><span>出生日期</span><strong>{{ selected.birthDate || '未记录' }}</strong></div>
           <div><span>当前笼位</span><strong>{{ selected.cageId ? (cages.get(selected.cageId) ?? '未知') : '未分配' }}</strong></div>
-          <div><span>最近体重</span><strong>{{ selected.weight == null ? '未记录' : `${selected.weight.toFixed(1)} g` }}</strong></div>
+          <div class="latest-weight">
+            <span>最近体重
+              <em v-if="selected.weight != null" :class="{ verified: selected.weightStatus === 'signed' }">
+                {{ selected.weightStatus === 'signed' ? '已签署' : selected.weightStatus === 'draft' ? '未签署' : '状态未知' }}
+              </em>
+            </span>
+            <strong v-if="selected.weight != null">{{ selected.weight }} {{ selected.weightUnit?.trim() || '单位未记录' }}</strong>
+            <strong v-else>未记录</strong>
+          </div>
         </div>
 
         <n-alert v-if="detailError" type="error" :show-icon="false" class="detail-error">
@@ -941,6 +1125,12 @@ onBeforeUnmount(clearGenotypingBatchEvidence)
 
             <n-tab-pane name="genotypes" tab="基因型">
               <div class="tab-actions"><span>当前值按每个定义最新的未作废 Genetics v2 记录计算。</span><n-button size="small" secondary @click="openBreeding">管理 Genetics v2</n-button></div>
+              <n-alert v-if="geneticsError" type="warning" :show-icon="false" class="detail-error">
+                <div class="detail-error-body">
+                  <span>{{ geneticsError }}</span>
+                  <n-button size="small" @click="loadGenetics(selected.id)">重试</n-button>
+                </div>
+              </n-alert>
               <n-spin :show="geneticsLoading">
                 <div v-if="currentGenotypeRows.length" class="record-list">
                   <article v-for="record in currentGenotypeRows" :key="record.id" class="record-card genotype-card">
@@ -963,7 +1153,7 @@ onBeforeUnmount(clearGenotypingBatchEvidence)
                     <small>revision {{ record.revision }}</small>
                   </article>
                 </div>
-                <n-empty v-else-if="!geneticsLoading" description="暂无有效 Genetics v2 当前记录" />
+                <n-empty v-else-if="!geneticsLoading && !geneticsError" description="暂无有效 Genetics v2 当前记录" />
                 <section v-if="genotypeRows.length" class="legacy-genotypes">
                   <header><strong>旧版 Genotype（只读）</strong><span>仅用于兼容历史数据，不再作为当前值或新写入入口。</span></header>
                   <div class="record-list">
@@ -1064,6 +1254,11 @@ onBeforeUnmount(clearGenotypingBatchEvidence)
 </template>
 
 <style scoped>
+.direct-record { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 18px; }
+.direct-record > span { margin-right: auto; overflow-wrap: anywhere; }
+.continuous-entry { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 12px; background: var(--muri-surface-muted); border-radius: var(--muri-radius); margin-bottom: 14px; }
+.continuous-entry small { color: var(--muri-text-secondary); line-height: 1.6; }
+.registration-dialog :deep(.n-alert) { margin-bottom: 12px; }
 .summary-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
 .summary-row > div { display: flex; align-items: center; justify-content: space-between; padding: 13px 16px; }
 .summary-row span { color: var(--muri-text-secondary); }
@@ -1109,6 +1304,9 @@ onBeforeUnmount(clearGenotypingBatchEvidence)
 .detail-title span { margin-top: 2px; color: var(--muri-text-secondary); font-size: 12px; font-weight: 400; }
 .detail-summary { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 14px; }
 .detail-summary > div { display: flex; padding: 10px; flex-direction: column; border: 1px solid var(--muri-border); border-radius: var(--muri-radius-sm); background: var(--muri-surface-muted); }
+.detail-summary .latest-weight em { color: var(--muri-warning-text); margin-left: 4px; font-style: normal; }
+.detail-summary .latest-weight .verified { color: var(--muri-success); }
+.detail-summary .latest-weight strong { white-space: normal; overflow-wrap: anywhere; }
 .detail-summary span { color: var(--muri-text-tertiary); font-size: 11px; }
 .detail-summary strong { margin-top: 2px; overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .detail-error { margin-bottom: 12px; }

@@ -139,6 +139,17 @@ describe('current Project context', () => {
     expect(currentProjectId.value).toBeUndefined()
   })
 
+  it('checks the assistant project independently from the navigation scope', () => {
+    const session = projectSession('editor')
+    session.user.projectRoles[1].role = 'viewer'
+    currentProjectId.value = 'project-1'
+    expect(canWriteExperiment(session)).toBe(true)
+    expect(canWriteExperiment(session, 'project-2')).toBe(false)
+    expect(canWriteExperiment(session, 'project-3')).toBe(false)
+    expect(canManageBreeding(session)).toBe(false)
+    expect(canWriteAnimal(session)).toBe(false)
+  })
+
   it('lets an active Project Admin manage members without lab AI administration', async () => {
     const session = projectSession('project_admin')
     await initializeProjectContext(session, async () => projects)

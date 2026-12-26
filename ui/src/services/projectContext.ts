@@ -24,8 +24,9 @@ export function isLabAdmin(session = currentAuthSession.value): boolean {
   return session?.user.labRoles.includes('lab_admin') ?? false
 }
 
-export function activeProjectRole(session = currentAuthSession.value): ProjectRole | undefined {
-  const projectId = currentProjectId.value
+export function activeProjectRole(
+  session = currentAuthSession.value, projectId = currentProjectId.value,
+): ProjectRole | undefined {
   if (!session || !projectId) return undefined
   const roles = session.user.projectRoles
     .filter((membership) => membership.projectId === projectId)
@@ -59,9 +60,11 @@ export function canManageBreeding(session = currentAuthSession.value): boolean {
     || session.user.labRoles.includes('animal_manager')
 }
 
-export function canWriteExperiment(session = currentAuthSession.value): boolean {
+export function canWriteExperiment(
+  session = currentAuthSession.value, projectId = currentProjectId.value,
+): boolean {
   if (!session) return true
-  const projectRole = activeProjectRole(session)
+  const projectRole = activeProjectRole(session, projectId)
   return isLabAdmin(session) || projectRole === 'project_admin' || projectRole === 'editor'
 }
 

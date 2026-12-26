@@ -385,28 +385,42 @@ async function loadGeneticsCatalogs() {
   )).flat()
 }
 
-async function loadPairResources(pairId?: string | null) {
-  if (!pairId) {
-    matingEvents.value = []
-    litters.value = []
-    drafts.value = []
-    return
-  }
+let pairRequest = 0
+let litterRequest = 0
+
+async function loadPairResources(pairId: string | null) {
+  const request = ++pairRequest
+  const previous = selectedLitterId.value
+  matingEvents.value = []
+  litters.value = []
+  void selectLitter(null)
+  if (!pairId) return
   try {
-    ;[matingEvents.value, litters.value] = await Promise.all([
+    const [events, records] = await Promise.all([
       gateway.listMatingEvents(pairId),
       gateway.listLitters(pairId),
     ])
-    const keep = litters.value.some((litter) => litter.id === selectedLitterId.value)
-    await selectLitter(keep ? selectedLitterId.value : litters.value[0]?.id ?? null)
+    if (request !== pairRequest) return
+    matingEvents.value = events
+    litters.value = records
+    const keep = records.some((litter) => litter.id === previous)
+    await selectLitter(keep ? previous : records[0]?.id ?? null)
   } catch (error) {
-    message.error(error instanceof Error ? error.message : '读取配对事件失败')
+    if (request === pairRequest) message.error(error instanceof Error ? error.message : '读取配对事件失败')
   }
 }
 
 async function selectLitter(litterId: string | null) {
+  const request = ++litterRequest
   selectedLitterId.value = litterId
-  drafts.value = litterId ? await gateway.listAnimalDrafts(litterId) : []
+  drafts.value = []
+  if (!litterId) return
+  try {
+    const rows = await gateway.listAnimalDrafts(litterId)
+    if (request === litterRequest) drafts.value = rows
+  } catch (error) {
+    if (request === litterRequest) message.error(error instanceof Error ? error.message : '读取窝次草稿失败')
+  }
 }
 
 function selectAnimal(animalId: string) {
@@ -424,9 +438,20 @@ function clearSelection() {
   void router.replace({ query })
 }
 
-async function selectPair(pairId: string | null) {
+async function selectPair(pairId: string | null, updateRoute = true) {
   selectedPairId.value = pairId
+  if (updateRoute) void router.replace({ query: { ...route.query, pair: pairId ?? undefined } })
   await loadPairResources(pairId)
+}
+
+function pairFromQuery() {
+  const requested = route.query.pair
+  if (requested !== undefined) {
+    if (typeof requested === 'string' && pairs.value.some(row => row.id === requested)) return requested
+    message.warning('找不到指定配对，请核对记录或当前权限')
+    return null
+  }
+  return pairs.value.find(row => row.id === selectedPairId.value)?.id ?? pairs.value[0]?.id ?? null
 }
 
 async function load() {
@@ -461,10 +486,7 @@ async function load() {
     if (!genotypingAnimalId.value && animals.value.length) {
       genotypingAnimalId.value = requested ?? animals.value[0].id
     }
-    const pairId = pairs.value.some((pair) => pair.id === selectedPairId.value)
-      ? selectedPairId.value
-      : pairs.value[0]?.id ?? null
-    await selectPair(pairId)
+    await selectPair(pairFromQuery(), false)
     await loadRecords(genotypingAnimalId.value)
   } catch (error) {
     message.error(error instanceof Error ? error.message : '读取繁育工作区失败')
@@ -512,6 +534,7 @@ function openRelated(relation: PedigreeRelation) {
   // The breeding tab key means nothing on the animal drawer; don't carry it over.
   const query: LocationQueryRaw = { ...route.query, animal: relation.relatedAnimal.id }
   delete query.tab
+  delete query.pair
   void router.push({ name: 'animals', query })
 }
 
@@ -1064,6 +1087,9 @@ watch(() => route.query.animal, (value) => {
     selectAnimal(value)
   }
 })
+watch(() => route.query.pair, (value) => {
+  if (!loading.value && value !== selectedPairId.value) void selectPair(pairFromQuery(), false)
+})
 watch(() => route.query.project_id, () => void load())
 watch(() => relationForm.parentType, () => { relationForm.parentId = null })
 watch(genotypingAnimalId, (value) => void loadRecords(value))
@@ -1527,7 +1553,7 @@ onMounted(load)
               <n-select
                 :value="selectedPairId"
                 :options="pairs.map((pair) => ({ label: pair.name, value: pair.id }))"
-                @update:value="selectPair"
+                @update:value="value => selectPair(value)"
               />
             </n-form-item>
             <button

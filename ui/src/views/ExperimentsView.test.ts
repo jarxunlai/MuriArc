@@ -25,6 +25,8 @@ const gatewayMock = vi.hoisted(() => ({
   listExperimentEvents: vi.fn(),
   listObservationDefinitions: vi.fn(),
   listObservations: vi.fn(),
+  currentObservations: vi.fn(),
+  recordObservation: vi.fn(),
   listObservationValues: vi.fn(),
   listAiModelProfiles: vi.fn(),
   getAiModelDefaults: vi.fn(),
@@ -213,6 +215,8 @@ describe('ExperimentsView project roles', () => {
     gatewayMock.listExperimentEvents.mockReset().mockResolvedValue([])
     gatewayMock.listObservationDefinitions.mockReset().mockResolvedValue([])
     gatewayMock.listObservations.mockReset().mockResolvedValue([])
+    gatewayMock.currentObservations.mockReset().mockResolvedValue([])
+    gatewayMock.recordObservation.mockReset()
     gatewayMock.listObservationValues.mockReset().mockResolvedValue([])
     gatewayMock.listAiModelProfiles.mockReset().mockResolvedValue([])
     gatewayMock.getAiModelDefaults.mockReset().mockResolvedValue({ revision: 1 })
@@ -237,6 +241,66 @@ describe('ExperimentsView project roles', () => {
     expect(gatewayMock.listExperiments).toHaveBeenCalledOnce()
     expect(wrapper.text()).toContain('Project experiment')
     expect(wrapper.text()).not.toContain('创建实验')
+  })
+
+  it('does not fetch the full registry for overview counts or mark an empty plan completed', async () => {
+    currentAuthSession.value = session('viewer')
+    gatewayMock.listExperiments.mockResolvedValue([{ ...experiment, totalSteps: 0, plannedSteps: 0 }])
+    const wrapper = mount(ExperimentsView, { global: { stubs } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('暂无步骤记录')
+    expect(wrapper.text()).not.toContain('流程已完成')
+    expect(gatewayMock.listAnimals).not.toHaveBeenCalled()
+    expect(gatewayMock.listGenotypeDefinitions).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('requires explicit yes/no per participant, skips closed and filled cells and clears notes', async () => {
+    currentAuthSession.value = session('editor')
+    routerMock.currentRoute.value = { params: { experimentId: experiment.id, section: 'data' }, query: {} }
+    const { participation, event, definition: original } = dataCellFixture()
+    const definition = { ...original, valueType: 'boolean' as const, unit: undefined }
+    const participants = ['enrolled', 'withdrawn', 'enrolled', 'enrolled'].map((status, i) => ({
+      ...participation, id: 'p' + (i + 1), animalId: 'animal-' + (i + 1), status,
+    }))
+    gatewayMock.listParticipations.mockResolvedValue(participants)
+    gatewayMock.listExperimentEvents.mockResolvedValue([event])
+    gatewayMock.listObservationDefinitions.mockResolvedValue([definition])
+    const result = (id: string) => ({
+      observation: {
+        id, experimentId: experiment.id, experimentEventId: event.id, definitionId: definition.id,
+        subjectType: 'animal', subjectId: id, currentValueVersion: 1,
+      }, value: { observationId: id, version: 1, value: { type: 'boolean', value: false } },
+    })
+    gatewayMock.currentObservations.mockResolvedValue([result('animal-3')])
+    gatewayMock.recordObservation.mockResolvedValue(result('animal-1'))
+    const wrapper = mount(ExperimentsView, { global: { stubs } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      editDataCell: (p: typeof participation, e: typeof event, d: unknown) => void
+      createObservation: (advance: boolean) => Promise<void>
+      observationValueForm: { booleanValue: boolean | null }
+      newObservation: { subjectId: string | null; notes: string; contextJson: string }
+    }
+    vm.editDataCell(participation, event, definition)
+    await flushPromises()
+    expect(vm.observationValueForm.booleanValue).toBeNull()
+    await vm.createObservation(true)
+    expect(messageMock.error).toHaveBeenCalledWith('请明确选择是或否')
+    expect(gatewayMock.recordObservation).not.toHaveBeenCalled()
+    vm.observationValueForm.booleanValue = false
+    vm.newObservation.notes = 'first'
+    vm.newObservation.contextJson = '{"site":"A"}'
+    await vm.createObservation(true)
+    await flushPromises()
+    expect(gatewayMock.recordObservation).toHaveBeenCalledWith(expect.objectContaining({
+      subjectId: 'animal-1', value: { type: 'boolean', value: false }, notes: 'first', context: { site: 'A' },
+    }))
+    expect(vm.newObservation).toMatchObject({ subjectId: 'animal-4', notes: '', contextJson: '{}' })
+    expect(vm.observationValueForm.booleanValue).toBeNull()
+    await vm.createObservation(false)
+    expect(gatewayMock.recordObservation).toHaveBeenCalledOnce()
+    wrapper.unmount()
   })
 
   it('shows list skeletons only until the first load finishes', async () => {
@@ -308,7 +372,8 @@ describe('ExperimentsView project roles', () => {
     await flushPromises()
 
     expect(gatewayMock.listCohorts).toHaveBeenCalledWith('experiment-1')
-    expect(gatewayMock.listObservations).toHaveBeenCalledWith({ experimentId: 'experiment-1' })
+    expect(gatewayMock.currentObservations).toHaveBeenCalledWith('experiment-1')
+    expect(gatewayMock.listObservationValues).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('返回实验列表')
     expect(wrapper.text()).toContain('下一步实验执行')
     expect(wrapper.text()).toContain('数据工作表')

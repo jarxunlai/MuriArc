@@ -597,12 +597,13 @@ export class DemoDataGateway implements MuriArcDataGateway {
     const mapping = { columns }
     const issues = validateDemoMapping(selection.importKind, table.headers, columns)
     let acceptedRows = 0
+    const measurementRows: ImportPreview['previewRows'] = []
 
     if (!hasGlobalImportError(issues)) {
       if (selection.importKind === 'animal') {
         acceptedRows = previewDemoAnimalRows(table, columns, animals, issues)
       } else {
-        acceptedRows = previewDemoMeasurementRows(table, columns, animals, issues)
+        acceptedRows = previewDemoMeasurementRows(table, columns, animals, issues, measurementRows)
       }
     }
     const jobId = crypto.randomUUID()
@@ -629,7 +630,7 @@ export class DemoDataGateway implements MuriArcDataGateway {
               row[table.headers.indexOf(source)] ?? '',
             ]),
           ))
-        : [],
+        : measurementRows,
       issues,
       canConfirm: !issues.some((issue) => issue.severity === 'error'),
     }
@@ -666,18 +667,18 @@ const DEMO_MEASUREMENT_REQUIRED = ['measurement_key', 'value_type', 'value', 'un
 function inferDemoColumns(kind: ImportKind, headers: string[]): Record<string, string> {
   const patterns: Record<string, RegExp> = kind === 'animal'
     ? {
-        display_id: /^(mouse[ _-]?id|display[ _-]?id|id|小鼠id|小鼠编号|编号)$/i,
+        display_id: /^(display[ _-]?id|animal[ _-]?id|mouse[ _-]?id|id|小鼠id|小鼠编号|动物编号|动物显示编号|显示编号|编号)$/i,
         sex: /^(sex|gender|性别)$/i,
         birth_date: /^(birth[ _-]?date|birthday|dob|出生日期)$/i,
         strain: /^(strain|品系)$/i,
-        cage: /^(cage|cage[ _-]?id|笼位|笼位id)$/i,
+        cage: /^(cage|cage[ _-]?id|笼位|笼位id|笼位编号|初始笼位)$/i,
         genotype: /^(genotype|基因型)$/i,
         father: /^(father|sire|父本)$/i,
         mother: /^(mother|dam|母本)$/i,
       }
     : {
         animal_uuid: /^(animal[ _-]?uuid|mouse[ _-]?uuid|动物uuid|小鼠uuid)$/i,
-        display_id: /^(display[ _-]?id|animal[ _-]?id|mouse[ _-]?id|id|小鼠id|小鼠编号|动物编号|编号)$/i,
+        display_id: /^(display[ _-]?id|animal[ _-]?id|mouse[ _-]?id|id|小鼠id|小鼠编号|动物编号|动物显示编号|显示编号|编号)$/i,
         measurement_key: /^(measurement[ _-]?key|measurement|metric|指标|测量指标)$/i,
         value_type: /^(value[ _-]?type|type|数据类型|值类型)$/i,
         value: /^(value|result|测量值|结果)$/i,
@@ -760,6 +761,7 @@ function previewDemoMeasurementRows(
   columns: Record<string, string>,
   animals: Awaited<ReturnType<MuriArcGateway['listAnimals']>>,
   issues: ImportIssue[],
+  previewRows: ImportPreview['previewRows'],
 ): number {
   const indexes = Object.fromEntries(
     Object.entries(columns).map(([target, source]) => [target, table.headers.indexOf(source)]),
@@ -775,6 +777,7 @@ function previewDemoMeasurementRows(
   table.rows.forEach((row, index) => {
     if (row.every((value) => !value.trim())) return
     const sourceRow = index + 2
+    const priorIssues = issues.length
     const uuid = indexes.animal_uuid == null ? '' : row[indexes.animal_uuid]?.trim()
     const displayId = indexes.display_id == null ? '' : row[indexes.display_id]?.trim()
     if (uuid) {
@@ -790,7 +793,16 @@ function previewDemoMeasurementRows(
       const value = row[indexes[required]]?.trim()
       if (!value) issues.push({ row: sourceRow, field: required, severity: 'error', code: `missing_${required}`, message: `测量字段 ${required} 不能为空` })
     }
-    if (!issues.some((issue) => issue.row === sourceRow && issue.severity === 'error')) accepted += 1
+    if (issues.length !== priorIssues) return
+    accepted += 1
+    if (previewRows.length < 20) {
+      const animal = uuid ? animalByUuid.get(uuid) : animalsByDisplayId.get(displayId)?.[0]
+      previewRows.push({
+        row_number: String(sourceRow), animal_id: animal?.id ?? '', animal_display_id: animal?.code ?? '',
+        measurement_key: row[indexes.measurement_key], value: row[indexes.value],
+        unit: row[indexes.unit], measured_at: row[indexes.measured_at],
+      })
+    }
   })
   return accepted
 }

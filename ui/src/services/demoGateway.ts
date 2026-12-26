@@ -243,6 +243,10 @@ class DemoDomainStore {
       ? this.projects.find((item) => item.id === input.projectId)
       : undefined
     if (input.identifierScope === 'project' && !project) throw new Error('请选择有效项目')
+    const assignment = this.projects.find(item => item.id === input.assignmentProjectId)
+    if (input.assignmentProjectId && (!assignment || (project && assignment.id !== project.id))) {
+      throw new Error('分配项目与编号范围不一致')
+    }
     if (this.animals.some((animal) => animal.code.toLowerCase() === input.displayId.toLowerCase())) {
       throw new Error(`小鼠编号 ${input.displayId} 已存在`)
     }
@@ -291,7 +295,8 @@ class DemoDomainStore {
       birthDate: input.birthDate ?? '',
       status: 'active',
       cageId: input.cageId ?? null,
-      projectNames: project ? [project.name] : [],
+      projectNames: assignment ? [assignment.name] : [],
+      projectRefs: assignment ? [assignment] : [],
       timeline: [{
         id: crypto.randomUUID(),
         at: now,
@@ -410,6 +415,11 @@ export class DemoGateway implements MuriArcGateway {
     return clone(item)
   }
 
+  async cageAvailability() {
+    return this.store.cages.map(cage => ({
+      id: cage.id, section: cage.room, code: cage.code, occupied: cage.animalIds.length, capacity: cage.capacity,
+    }))
+  }
   async listCages(_context?: AnimalAccessContext) { await pause(20); return clone(this.store.cages) }
   async createCage(input: CreateCageInput) { await pause(20); return this.store.createCage(input) }
   async createAnimal(input: CreateAnimalInput) { await pause(20); return this.store.createAnimal(input) }
@@ -957,7 +967,8 @@ export class DemoGateway implements MuriArcGateway {
       startDate: input.startDate ?? '',
       animalCount: 0,
       completedSteps: 0,
-      totalSteps: 1,
+      totalSteps: 0,
+      plannedSteps: 0,
       groups: [],
       revision: 1,
     }
@@ -1112,6 +1123,15 @@ export class DemoGateway implements MuriArcGateway {
     }
     this.store.observationDefinitions.push(definition)
     return clone(definition)
+  }
+  async currentObservations(experimentId: string): Promise<RecordedObservation[]> {
+    const rows = await this.listObservations({ experimentId })
+    const values = new Map(this.store.observationValues.map(v => [v.observationId + ':' + v.version, v]))
+    return rows.map(observation => {
+      const value = values.get(observation.id + ':' + observation.currentValueVersion)
+      if (!value) throw new Error('找不到当前观察值')
+      return { observation, value: clone(value) }
+    })
   }
   async listObservations(filter: ObservationFilter) {
     await pause(20)
@@ -1892,16 +1912,16 @@ export class DemoGateway implements MuriArcGateway {
       })
       .filter((conversation) => !query || conversation.title.toLocaleLowerCase().includes(query))
       .sort(compareAiConversations)
-      .slice(0, input.limit ?? 100)
+      .slice(input.offset ?? 0, (input.offset ?? 0) + (input.limit ?? 100))
       .map(clone)
   }
-  async getAiConversation(conversationId: string, limit = 200) {
+  async getAiConversation(conversationId: string, limit = 200, beforeSequence?: number) {
     await pause(20)
     const detail = this.aiConversations.get(conversationId)
     if (!detail) throw new Error('AI 会话不存在')
     return clone({
       conversation: detail.conversation,
-      messages: detail.messages.slice(-limit),
+      messages: detail.messages.filter(m => beforeSequence == null || m.sequence < beforeSequence).slice(-limit),
     })
   }
   async updateAiConversation(

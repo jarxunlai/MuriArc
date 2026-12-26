@@ -96,6 +96,94 @@ describe('DataCenter import preview', () => {
     currentProjectId.value = undefined
   })
 
+  it('renders the verified measurement data instead of animal template columns, even for zero', async () => {
+    data.previewImport.mockResolvedValueOnce({
+      fileName: 'weights.csv', jobId: 'j-3', previewHash: 'fixture-hash',
+      importKind: 'measurement', experimentId: 'experiment-1',
+      headers: ['指标'], mapping: { columns: { measurement_key: '指标' } }, canConfirm: true, issues: [],
+      previewRows: [{ animal_display_id: '0004', animal_id: 'a-4', row_number: '3', measurement_key: 'value_a',
+        value: '0', measured_at: '2026-12-26T08:00:00Z', unit: 'g' }],
+    })
+    const wrapper = await openPreview()
+    const table = wrapper.get('.row-preview')
+    expect(table.findAll('th').map(cell => cell.text())).toEqual(
+      ['动物编号', '测量指标', '测量值', '单位', '测量时间', '源行', '动物 UUID'],
+    )
+    expect(table.findAll('td').map(cell => cell.text())).toEqual(
+      ['0004', 'value_a', '0', 'g', '2026-12-26T08:00:00Z', '3', 'a-4'],
+    )
+    const vm = wrapper.vm as unknown as { updateMapping(source: string, target: string | null): void }
+    vm.updateMapping('指标', null)
+    await flushPromises()
+    expect(wrapper.find('.row-preview').exists()).toBe(false)
+    expect(wrapper.get('.mapping-changed').text()).toContain('重新校验')
+    wrapper.unmount()
+  })
+
+  it('keeps pasted content until explicit confirmation and isolates experimental drafts', async () => {
+    data.previewImport.mockRejectedValueOnce(new Error('表格校验未通过'))
+    data.confirmImport.mockResolvedValue({ counts: { animals: 1, animalEvents: 1, measurements: 0 } })
+    const wrapper = mount(DataCenterView)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      entryMode: 'file' | 'paste'; pastedText: string; importKind: 'animal' | 'measurement'
+      selectedExperimentId: string; previewPasted(): Promise<void>; confirmImport(): Promise<void>
+    }
+    vm.entryMode = 'paste'
+    vm.pastedText = 'display_id\tsex\n001\tfemale'
+    await vm.previewPasted()
+    await flushPromises()
+    expect(notify.error).toHaveBeenCalledWith('表格校验未通过')
+    expect((wrapper.get('#paste-table').element as HTMLTextAreaElement).value).toContain('001')
+    vm.importKind = 'measurement'
+    vm.selectedExperimentId = 'experiment-1'
+    expect(vm.pastedText).toBe('')
+    vm.pastedText = 'A'
+    vm.selectedExperimentId = 'experiment-2'
+    expect(vm.pastedText).toBe('')
+    vm.pastedText = 'B'
+    vm.selectedExperimentId = 'experiment-1'
+    expect(vm.pastedText).toBe('A')
+    vm.importKind = 'animal'
+    await vm.previewPasted()
+    expect(data.previewImport).toHaveBeenCalledTimes(2)
+    const file = data.previewImport.mock.calls[1][0] as File
+    expect(file.name).toBe('muriarc-animal-paste.csv')
+    expect(file.type).toBe('text/csv')
+    expect(file.size).toBe('display_id,sex\r\n001,female\r\n'.length)
+    expect(data.confirmImport).not.toHaveBeenCalled()
+    await vm.confirmImport()
+    expect(data.confirmImport).toHaveBeenCalledExactlyOnceWith('fixture-job', 'fixture-hash')
+    expect(vm.pastedText).toBe('')
+    wrapper.unmount()
+  })
+
+  it('discards a late preview on project change and never confirms another project’s job', async () => {
+    let finish!: (value: unknown) => void
+    data.previewImport.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const wrapper = mount(DataCenterView)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      pastedText: string; previewPasted(): Promise<void>; confirmImport(): Promise<void>; step: number
+    }
+    vm.pastedText = 'display_id\tsex\nM-100\tmale'
+    const pending = vm.previewPasted()
+    expect(vm.step).toBe(2)
+    currentProjectId.value = 'another-project'
+    finish({
+      fileName: 'old-file.csv', jobId: 'old-job', previewHash: 'old-hash',
+      headers: [], mapping: { columns: {} }, previewRows: [], issues: [], canConfirm: true,
+    })
+    await pending
+    expect(vm.pastedText).toBe('')
+    expect(vm.step).toBe(1)
+    await vm.confirmImport()
+    expect(data.confirmImport).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('old-file.csv')
+    wrapper.unmount()
+    currentProjectId.value = undefined
+  })
+
   it('retains the pending preview after a failed cancellation and clears it only after success', async () => {
     data.cancelImport.mockRejectedValueOnce(new Error('任务暂不可用')).mockResolvedValueOnce(undefined)
     const wrapper = await openPreview()

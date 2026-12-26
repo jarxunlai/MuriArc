@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   NAlert,
   NButton,
@@ -19,7 +19,7 @@ import {
   useMessage,
 } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
-import { Archive, BookOpen, CheckCircle2, Download, FileSpreadsheet, RefreshCw, UploadCloud, XCircle } from '@lucide/vue'
+import { Archive, BookOpen, CheckCircle2, ClipboardPaste, Download, FileSpreadsheet, RefreshCw, UploadCloud, XCircle } from '@lucide/vue'
 import type { DataJob, Experiment } from '@/domain/models'
 import { gateway } from '@/services/gateway'
 import {
@@ -37,6 +37,7 @@ import {
   canImportData,
   canManageBreeding,
   currentProjectId,
+  currentAuthSession,
   hasLabRegistryAccess,
 } from '@/services/projectContext'
 import {
@@ -46,6 +47,7 @@ import {
   sameCanonicalMapping,
   type EditableImportMapping,
 } from '@/services/importMapping'
+import { pastedTableCsv } from '@/services/pastedTable'
 import PageHeader from '@/components/PageHeader.vue'
 import { useArtifactDownload } from '@/composables/useArtifactDownload'
 import GenotypingBatchImport from '@/components/GenotypingBatchImport.vue'
@@ -87,7 +89,39 @@ const showingGenotypingBatch = computed(() => animalDataMode.value
   && animalWorkflow.value === 'genotyping')
 const importKind = ref<ImportKind>(animalImportAllowed.value ? 'animal' : 'measurement')
 const selectedExperimentId = ref<string>()
-const stepLabels = ['选择文件', '识别字段', '检查与预览', '导入完成']
+const entryMode = ref<'file' | 'paste'>('file')
+const pasteDrafts = reactive(new Map<string, string>())
+const pasteKey = computed(() => importKind.value === 'measurement'
+  ? `measurement:${selectedExperimentId.value ?? ''}` : 'animal')
+const pastedText = computed({
+  get: () => pasteDrafts.get(pasteKey.value) ?? '',
+  set: value => {
+    if (!value) pasteDrafts.delete(pasteKey.value)
+    else pasteDrafts.set(pasteKey.value, value)
+  },
+})
+const header = computed(() => importKind.value === 'animal'
+  ? 'display_id,sex,birth_date,strain,cage'
+  : 'display_id,measurement_key,value_type,value,unit,measured_at')
+const pasteError = ref('')
+watch([pastedText, pasteKey], () => { pasteError.value = '' })
+let scopeVersion = 0
+watch([currentProjectId, () => currentAuthSession.value?.user.id, animalDataMode], () => {
+  scopeVersion++
+  pasteDrafts.clear()
+  pasteError.value = ''
+  clearImport()
+  busy.value = false
+  selectedExperimentId.value = undefined
+  importKind.value = animalImportAllowed.value ? 'animal' : 'measurement'
+  jobs.value = []
+  experiments.value = []
+  genotypeDefinitions.value = []
+  animalImportSchema.value = undefined
+  void loadResources()
+}, { flush: 'sync' })
+onBeforeUnmount(() => { scopeVersion++ })
+const stepLabels = computed(() => [entryMode.value === 'paste' ? '粘贴表格' : '选择文件', '识别字段', '检查与预览', '导入完成'])
 const supportsXlsxTemplates = computed(() => dataGateway.animalImportTemplateFormats.includes('xlsx'))
 const pageTitle = computed(() => animalDataMode.value ? '动物数据' : '数据中心')
 const pageDescription = computed(() => animalDataMode.value
@@ -121,6 +155,19 @@ const targetLabels: Record<string, string> = {
   unit: '单位',
   measured_at: '测量时间',
 }
+const measurementPreviewFields = [
+  ['animal_display_id', '动物编号'], ['measurement_key', '测量指标'], ['value', '测量值'],
+  ['unit', '单位'], ['measured_at', '测量时间'], ['row_number', '源行'], ['animal_id', '动物 UUID'],
+].map(([key, label]) => ({ key, label }))
+const previewFields = computed(() => {
+  if (preview.value?.importKind === 'measurement') return measurementPreviewFields
+  return animalImportSchema.value?.fields.length
+    ? animalImportSchema.value.fields
+    : animalTargets.map(key => ({ key, label: targetLabels[key] }))
+})
+const previewExperiment = computed(() => preview.value?.importKind === 'measurement'
+  ? experimentOptions.value.find(option => option.value === preview.value?.experimentId)?.label
+  : undefined)
 const exportFieldOptions: Array<{ label: string; value: AnimalExportField; disabled?: boolean }> = [
   { label: '编号范围（固定）', value: 'identifier_scope', disabled: true },
   { label: '项目名称（固定）', value: 'project_name', disabled: true },
@@ -176,38 +223,81 @@ const blockingCount = computed(() => preview.value?.issues.filter((issue) => iss
 const warningCount = computed(() => preview.value?.issues.filter((issue) => issue.severity === 'warning').length ?? 0)
 
 async function refreshJobs() {
+  const version = scopeVersion
   loading.value = true
   try {
-    jobs.value = await gateway.listDataJobs()
+    const rows = await gateway.listDataJobs()
+    if (version !== scopeVersion) return
+    jobs.value = rows
     jobsError.value = false
   } catch {
-    jobsError.value = true
+    if (version === scopeVersion) jobsError.value = true
   } finally {
-    loading.value = false
+    if (version === scopeVersion) loading.value = false
   }
 }
 
 async function selectFile(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0]
-  if (!file) return
+  if (file) await previewFile(file)
+}
+
+const pasteTable = ref<HTMLTextAreaElement>()
+async function insertHeaders(localized: boolean) {
+  if (!canChooseFile.value || pastedText.value) return
+  const fields = header.value.split(',')
+  pastedText.value = fields.map(key => localized ? targetLabels[key] : key).join('\t') + '\n'
+  await nextTick()
+  pasteTable.value?.focus()
+  const end = pastedText.value.length
+  pasteTable.value?.setSelectionRange(end, end)
+}
+
+async function previewPasted() {
+  if (!canChooseFile.value || busy.value) return
+  try {
+    const csv = pastedTableCsv(pastedText.value)
+    const file = new File([csv], `muriarc-${importKind.value}-paste.csv`, { type: 'text/csv' })
+    await previewFile(file)
+  } catch (error) {
+    pasteError.value = error instanceof Error ? error.message : '无法识别表格'
+  }
+}
+
+async function dropFile(event: DragEvent) {
+  const files = event.dataTransfer?.files
+  if (!files?.length || !canChooseFile.value || busy.value) return
+  if (files.length !== 1) {
+    message.warning('一次只能预览一份表格')
+    return
+  }
+  await previewFile(files[0])
+}
+
+async function previewFile(file: File) {
+  if (!importAllowed.value || !canChooseFile.value || step.value !== 1 || busy.value) return
   selectedFile.value = file
   preview.value = undefined
   editableMapping.value = {}
   receipt.value = undefined
   step.value = 2
+  const version = scopeVersion
   busy.value = true
   try {
-    applyPreview(await dataGateway.previewImport(file, {
+    const result = await dataGateway.previewImport(file, {
       importKind: importKind.value,
       experimentId: importKind.value === 'measurement' ? selectedExperimentId.value : undefined,
-    }))
+    })
+    if (version !== scopeVersion) return
+    applyPreview(result)
     step.value = 3
     await refreshJobs()
   } catch (error) {
+    if (version !== scopeVersion) return
     message.error(error instanceof Error ? error.message : '文件解析失败')
     clearImport()
   } finally {
-    busy.value = false
+    if (version === scopeVersion) busy.value = false
   }
 }
 
@@ -223,45 +313,57 @@ function updateMapping(source: string, target: string | null) {
 async function revalidateMapping() {
   const current = preview.value
   if (busy.value || !current || !mappingDirty.value) return
+  const version = scopeVersion
   busy.value = true
   try {
-    applyPreview(await dataGateway.remapImport(current.jobId, currentCanonicalMapping.value))
+    const result = await dataGateway.remapImport(current.jobId, currentCanonicalMapping.value)
+    if (version !== scopeVersion) return
+    applyPreview(result)
     message.success('已按新映射重新解析并生成可复核预览')
     await refreshJobs()
   } catch (error) {
+    if (version !== scopeVersion) return
     message.error(error instanceof Error ? error.message : '重新校验映射失败；原预览仍可用')
   } finally {
-    busy.value = false
+    if (version === scopeVersion) busy.value = false
   }
 }
 
 async function confirmImport() {
   const current = preview.value
   if (busy.value || !current || !current.canConfirm || mappingDirty.value) return
+  const version = scopeVersion
   busy.value = true
   try {
-    receipt.value = await dataGateway.confirmImport(current.jobId, current.previewHash)
+    const result = await dataGateway.confirmImport(current.jobId, current.previewHash)
+    if (version !== scopeVersion) return
+    receipt.value = result
+    if (entryMode.value === 'paste') pastedText.value = ''
     step.value = 4
     message.success(`导入完成：动物 ${receipt.value.counts.animals} 条，测量 ${receipt.value.counts.measurements} 条`)
     await refreshJobs()
   } catch (error) {
+    if (version !== scopeVersion) return
     message.error(error instanceof Error ? error.message : '确认导入失败')
   } finally {
-    busy.value = false
+    if (version === scopeVersion) busy.value = false
   }
 }
 
 async function cancelPendingImport() {
   if (busy.value || !preview.value || receipt.value) return
+  const version = scopeVersion
   busy.value = true
   try {
     await dataGateway.cancelImport(preview.value.jobId)
+    if (version !== scopeVersion) return
     clearImport()
     await refreshJobs()
   } catch (error) {
+    if (version !== scopeVersion) return
     message.error(`未能取消导入，当前预览已保留。${error instanceof Error ? error.message : ''}`)
   } finally {
-    busy.value = false
+    if (version === scopeVersion) busy.value = false
   }
 }
 
@@ -343,25 +445,47 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MiB`
 }
 
-onMounted(async () => {
-  if (animalDataMode.value) importKind.value = 'animal'
-  await Promise.all([
+function handleEntryAction(action: unknown) {
+  if (action !== 'paste' || !importAllowed.value) return
+  if (step.value === 1 && !busy.value) {
+    animalWorkflow.value = 'registration'
+    entryMode.value = 'paste'
+    if (!animalDataMode.value) importKind.value = 'measurement'
+  } else {
+    message.info('请先处理当前导入预览')
+  }
+  const { action: _action, ...query } = route.query
+  void router.replace({ path: route.path, query })
+}
+watch(() => route.query?.action, handleEntryAction)
+async function loadResources() {
+  const version = scopeVersion
+  const results = await Promise.allSettled([
     refreshJobs(),
     animalDataMode.value
       ? Promise.resolve()
-      : gateway.listExperiments().then((items) => { experiments.value = items }),
+      : gateway.listExperiments().then((items) => { if (version === scopeVersion) experiments.value = items }),
     animalImportAllowed.value && importAllowed.value
-      ? dataGateway.getAnimalImportSchema().then((schema) => { animalImportSchema.value = schema })
+      ? dataGateway.getAnimalImportSchema().then((schema) => { if (version === scopeVersion) animalImportSchema.value = schema })
       : Promise.resolve(),
     exportAllowed.value
       ? gateway.listGenotypeDefinitions(currentProjectId.value).then((items) => {
+        if (version !== scopeVersion) return
         genotypeDefinitions.value = items.map((definition) => ({
           label: definition.name,
           value: definition.name,
         }))
-      }).catch(() => { genotypeDefinitions.value = [] })
+      })
       : Promise.resolve(),
   ])
+  if (version === scopeVersion && results.some(result => result.status === 'rejected')) {
+    message.warning('部分导入或导出选项暂时无法读取，请刷新后重试。')
+  }
+}
+onMounted(() => {
+  if (animalDataMode.value) importKind.value = 'animal'
+  handleEntryAction(route.query?.action)
+  return loadResources()
 })
 </script>
 
@@ -398,7 +522,7 @@ onMounted(async () => {
           <div><UploadCloud :size="19" /><div><strong>{{ importTitle }}</strong><span>CSV / XLSX · 最大 32 MiB</span></div></div>
           <n-popconfirm v-if="step === 3 && preview" positive-text="取消本次导入" negative-text="保留预览" @positive-click="cancelPendingImport">
             <template #trigger><button type="button" :disabled="busy">取消本次导入</button></template>
-            取消 {{ preview.fileName }} 的导入？不会导入文件中的数据；如需再次导入，请重新选择文件。
+            取消 {{ preview.fileName }} 的导入？不会写入业务数据。{{ entryMode === 'paste' ? '将保留粘贴内容，可以修改后再次预览。' : '如需再次导入，请重新选择文件。' }}
           </n-popconfirm>
         </header>
         <ol class="steps" aria-label="导入进度">
@@ -449,9 +573,30 @@ onMounted(async () => {
           </div>
           <small v-if="!supportsXlsxTemplates" class="resource-note">当前运行环境仅提供 CSV；指南页会说明 XLSX 降级范围。</small>
         </section>
-        <div v-if="step === 1" class="drop-zone" :class="{ disabled: !canChooseFile }" @click="canChooseFile && input?.click()">
+        <div v-if="step === 1" class="entry-selector" role="group" aria-label="录入方式">
+          <button type="button" :aria-pressed="entryMode === 'file'" @click="entryMode = 'file'"><FileSpreadsheet :size="16" />上传表格</button>
+          <button type="button" :aria-pressed="entryMode === 'paste'" @click="entryMode = 'paste'"><ClipboardPaste :size="16" />粘贴表格</button>
+        </div>
+        <div v-if="step === 1 && entryMode === 'paste'" class="paste-workspace">
+          <label for="paste-table">从 Excel 或其他表格复制数据，包含首行表头</label>
+          <small>{{ canChooseFile ? '支持制表符和 CSV，粘贴上限 2 MiB。点击预览后才会提交校验。' : '请先选择所属实验' }}</small>
+          <textarea id="paste-table" ref="pasteTable" v-model="pastedText" rows="7" :disabled="!canChooseFile" :placeholder="header"
+            spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"
+            @keydown.enter.exact.ctrl.prevent="!$event.isComposing && previewPasted()"
+            @keydown.enter.exact.meta.prevent="!$event.isComposing && previewPasted()" />
+          <p v-if="pasteError" role="alert">{{ pasteError }}</p>
+          <div class="paste-actions">
+            <template v-if="!pastedText">
+              <n-button secondary :disabled="!canChooseFile" @click="insertHeaders(true)">填入中文表头</n-button>
+              <n-button secondary :disabled="!canChooseFile" @click="insertHeaders(false)">填入表头</n-button>
+            </template>
+            <small v-else class="desktop-only">Ctrl / ⌘ + Enter 预览</small>
+            <n-button type="primary" :disabled="!canChooseFile || !pastedText.trim()" @click="previewPasted">校验并预览</n-button>
+          </div>
+        </div>
+        <div v-else-if="step === 1" class="drop-zone" :class="{ disabled: !canChooseFile }" @dragover.prevent @drop.prevent="dropFile" @click="canChooseFile && input?.click()">
           <input ref="input" type="file" accept=".xlsx,.csv" hidden @change="selectFile" />
-          <FileSpreadsheet :size="31" /><strong>选择一个表格文件</strong>
+          <FileSpreadsheet :size="31" /><strong>选择一个表格文件</strong><small>也可以把文件拖到这里</small>
           <span>{{ importKind === 'measurement' && !selectedExperimentId ? '请先选择所属实验' : '文件先解析、校验并形成预览，不会直接写入数据库' }}</span>
           <n-button type="primary" secondary :disabled="!canChooseFile">浏览文件</n-button>
         </div>
@@ -464,6 +609,7 @@ onMounted(async () => {
             <FileSpreadsheet :size="19" />
             <div><strong>{{ preview.fileName }}</strong><span>{{ preview.importKind === 'measurement' ? '实验测量' : '动物登记' }} · {{ preview.sheetName }} · {{ preview.totalRows }} 行 · 可导入 {{ preview.acceptedRows }} 行 · {{ selectedFile ? formatBytes(selectedFile.size) : '' }}</span></div>
           </div>
+          <p v-if="previewExperiment" class="preview-experiment">所属实验 · {{ previewExperiment }}</p>
           <div class="mapping-table">
             <div class="mapping-head"><span>源字段</span><span>MuriArc 字段</span><span>状态</span></div>
             <div v-for="row in mappingRows" :key="row.key">
@@ -479,12 +625,14 @@ onMounted(async () => {
               <n-tag :type="row.state === '已匹配' ? 'success' : row.state === '待校验' ? 'warning' : 'default'" size="small" :bordered="false">{{ row.state }}</n-tag>
             </div>
           </div>
-          <div v-if="preview.previewRows.length" class="row-preview">
+          <div v-if="!mappingDirty && preview.previewRows.length" class="row-preview">
             <strong>数据预览（最多 20 行）</strong>
-            <div class="row-preview-scroll">
+            <div class="row-preview-scroll" role="region" aria-label="已校验的导入数据" tabindex="0">
               <table>
-                <thead><tr><th v-for="field in animalImportSchema?.fields ?? []" :key="field.key">{{ field.key }}</th></tr></thead>
-                <tbody><tr v-for="(row, index) in preview.previewRows" :key="index"><td v-for="field in animalImportSchema?.fields ?? []" :key="field.key">{{ row[field.key] || '—' }}</td></tr></tbody>
+                <thead><tr><th v-for="field in previewFields" :key="field.key" scope="col">{{ field.label }}</th></tr></thead>
+                <tbody><tr v-for="(row, index) in preview.previewRows" :key="index">
+                  <td v-for="field in previewFields" :key="field.key" :data-label="field.label" :data-field="field.key">{{ row[field.key] || '—' }}</td>
+                </tr></tbody>
               </table>
             </div>
           </div>
@@ -577,6 +725,26 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.preview-experiment { margin: 0 0 12px; font-weight: 600; overflow-wrap: anywhere; }
+.row-preview-scroll { max-height: min(50dvh, 440px); overscroll-behavior-x: contain; }
+.row-preview-scroll:focus-visible { outline: 2px solid var(--muri-primary); outline-offset: 3px; }
+.row-preview-scroll th { position: sticky; top: 0; z-index: 1; }
+@media (min-width: 601px) {
+  .row-preview-scroll :is(td, th):first-child { position: sticky; left: 0; z-index: 1; background: var(--muri-surface); max-width: 200px; }
+  .row-preview-scroll th:first-child { z-index: 2; background: var(--muri-surface-muted); }
+}
+.row-preview-scroll td[data-field="value"] { font-weight: 600; font-variant-numeric: tabular-nums; }
+.entry-selector, .paste-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.entry-selector { margin: 14px 0; padding: 4px; background: var(--muri-surface-sunken); border-radius: var(--muri-radius); }
+.entry-selector button { flex: 1; display:flex; gap:8px; justify-content:center; align-items:center; min-height:40px; border:0; background:transparent; border-radius:var(--muri-radius-sm); color:var(--muri-text-secondary); cursor:pointer; transition:background var(--muri-transition-fast),color var(--muri-transition-fast); }
+.entry-selector button[aria-pressed="true"] { background:var(--muri-surface); color:var(--muri-primary); font-weight:600; box-shadow:var(--muri-shadow-sm); }
+.paste-workspace { display:grid; grid-template-columns:minmax(0,1fr); gap:9px; }
+.paste-workspace label { font-weight:600; }
+.paste-workspace small { color:var(--muri-text-secondary); }
+.paste-workspace p { margin:0; color:var(--muri-danger-text); }
+.paste-workspace textarea { padding:12px; font:14px/1.7 var(--muri-font-mono); tab-size:12; color:var(--muri-text); background:var(--muri-surface); border:1px solid var(--muri-border-strong); border-radius:var(--muri-radius); resize:vertical; }
+.paste-actions { justify-content:flex-end; }
+@media(max-width:600px){ .paste-workspace textarea { font-size:16px; } }
 .workflow-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; margin-bottom: 13px; overflow: hidden; background: var(--muri-border); }
 .workflow-switch button { display: flex; min-width: 0; align-items: center; gap: 9px; padding: 12px 14px; border: 0; color: var(--muri-text-secondary); background: var(--muri-surface); cursor: pointer; text-align: left; }
 .workflow-switch button.active { color: var(--muri-text); background: var(--muri-surface); box-shadow: inset 0 -2px 0 var(--muri-text); font-weight: 500; }
@@ -602,11 +770,41 @@ onMounted(async () => {
 .resource-note { flex-basis: 100%; color: var(--muri-text-tertiary); font-size: 11px; text-align: right; }
 .drop-zone { display: flex; min-height: 250px; align-items: center; justify-content: center; flex-direction: column; gap: 8px; margin: 15px 18px 18px; border: 1px dashed var(--muri-border-strong); border-radius: var(--muri-radius); color: var(--muri-text-secondary); background: var(--muri-surface-muted); cursor: pointer; }.drop-zone.disabled { opacity: .62; cursor: not-allowed; }.drop-zone svg { color: var(--muri-text-secondary); }.drop-zone span { margin-bottom: 7px; color: var(--muri-text-tertiary); font-size: 12px; }.processing,.created { display: flex; min-height: 310px; align-items: center; justify-content: center; flex-direction: column; gap: 8px; }.processing span,.created span { color: var(--muri-text-secondary); }.created svg { color: var(--muri-success); }.created button { margin-top: 5px; }
 .mapping-preview { padding: 18px; }.file-summary { display: flex; align-items: center; gap: 9px; margin-bottom: 13px; }.file-summary svg { color: var(--muri-text-secondary); }.file-summary div { display: flex; flex-direction: column; }.file-summary span { color: var(--muri-text-tertiary); font-size: 11px; }.mapping-table { border: 1px solid var(--muri-border); border-radius: var(--muri-radius-sm); overflow: hidden; }.mapping-table > div { display: grid; grid-template-columns: 1fr 1fr 90px; align-items: center; min-height: 38px; padding: 0 11px; border-bottom: 1px solid var(--muri-border); }.mapping-table > div:last-child { border-bottom: 0; }.mapping-head { color: var(--muri-text-tertiary); background: var(--muri-surface-muted); font-size: 11px; }.mapping-table code { min-width: 0; overflow: hidden; color: var(--muri-primary); text-overflow: ellipsis; white-space: nowrap; }.mapping-changed { border-color: var(--muri-warning); }.validation-note,.validation-ok { display: flex; padding: 10px 12px; gap: 2px; margin-top: 12px; border-left: 3px solid var(--muri-warning); background: var(--muri-warning-soft); flex-direction: column; }.validation-note.blocking { border-color: var(--muri-danger); background: var(--muri-danger-soft); }.validation-note strong { color: var(--muri-warning-text); font-size: 12px; }.validation-note.blocking strong { color: var(--muri-danger-text); }.validation-note span { color: var(--muri-warning-text); font-size: 11px; }.validation-ok { align-items: center; border-color: var(--muri-success); color: var(--muri-success); background: var(--muri-success-soft); flex-direction: row; font-size: 12px; }.import-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 13px; }
-.row-preview { margin-top: 13px; }.row-preview > strong { display: block; margin-bottom: 7px; font-size: 12px; }.row-preview-scroll { overflow: auto; border: 1px solid var(--muri-border); border-radius: var(--muri-radius-sm); }.row-preview table { width: 100%; min-width: 800px; border-collapse: collapse; font-size: 11px; }.row-preview th, .row-preview td { max-width: 240px; padding: 7px 9px; overflow: hidden; border-right: 1px solid var(--muri-border); border-bottom: 1px solid var(--muri-border); text-align: left; text-overflow: ellipsis; white-space: nowrap; }.row-preview th { color: var(--muri-text-tertiary); background: var(--muri-surface-muted); }.row-preview tr:last-child td { border-bottom: 0; }
+.row-preview { margin-top: 13px; }.row-preview > strong { display: block; margin-bottom: 7px; font-size: 12px; }.row-preview-scroll { overflow: auto; border: 1px solid var(--muri-border); border-radius: var(--muri-radius-sm); }.row-preview table { width: 100%; min-width: 800px; border-collapse: separate; border-spacing: 0; font-size: 12px; }.row-preview th, .row-preview td { max-width: 240px; padding: 8px 10px; border-right: 1px solid var(--muri-border); border-bottom: 1px solid var(--muri-border); text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; }.row-preview th { color: var(--muri-text-tertiary); background: var(--muri-surface-muted); }.row-preview tr:last-child td { border-bottom: 0; }
 .principles { padding: 16px; }.principles h3 { margin: 0 0 12px; font-size: 14px; }.principles ul { display: flex; padding: 0; flex-direction: column; gap: 10px; margin: 0 0 18px; list-style: none; color: var(--muri-text-secondary); font-size: 12px; }.principles li { display: flex; align-items: center; gap: 7px; }.principles li svg { color: var(--muri-success); }.principles li:nth-child(3) svg { color: var(--muri-danger); }
 .jobs-section { margin-top: 22px; }.jobs-section > header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }.jobs-section header div { display: flex; align-items: baseline; gap: 8px; }.jobs-section h2 { margin: 0; font-size: 16px; }.jobs-section header span { color: var(--muri-text-tertiary); font-size: 11px; }.job-list article { display: grid; grid-template-columns: 32px 1fr auto; align-items: center; gap: 10px; min-height: 58px; padding: 8px 12px; border-bottom: 1px solid var(--muri-border); }.job-list article:last-child { border-bottom: 0; }.job-icon { display: grid; width: 30px; height: 30px; place-items: center; border-radius: var(--muri-radius-sm); color: var(--muri-text-secondary); background: var(--muri-surface-sunken); }.job-list article > div:nth-child(2) { display: flex; min-width: 0; flex-direction: column; }.job-list article span { color: var(--muri-text-tertiary); font-size: 11px; }.empty-jobs { padding: 28px; color: var(--muri-text-tertiary); text-align: center; font-size: 12px; }
 .export-dialog { width: min(820px, calc(100vw - 28px)); }.export-dialog .n-alert { margin-bottom: 14px; }.export-grid, .tag-filter-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }.field-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }.export-actions { display: flex; justify-content: flex-end; gap: 8px; }
 @media (max-width: 1180px) { .data-layout,.data-layout.compact { grid-template-columns: 1fr; } }
 @media (max-width: 760px) { .import-resources { align-items: stretch; flex-direction: column; }.resource-actions { justify-content: flex-start; }.resource-note { text-align: left; } }
 @media (max-width: 600px) { .workflow-switch { grid-template-columns: 1fr; }.steps { padding-bottom: 13px; }.steps span { display: none; }.steps li:not(:last-child)::after { right: calc(-50% + 16px); left: calc(50% + 16px); }.mobile-step-label { display: block; }.import-selection { grid-template-columns: 1fr; }.resource-actions { display: grid; grid-template-columns: 1fr 1fr; }.resource-actions > :first-child { grid-column: 1 / -1; }.drop-zone { min-height: 220px; text-align: center; }.mapping-table > div { grid-template-columns: 1fr 1fr 70px; padding: 0 7px; }.job-list article { grid-template-columns: 32px 1fr auto; }.export-grid, .tag-filter-grid, .field-grid { grid-template-columns: 1fr; } }
+@media (max-width: 600px) {
+  .row-preview-scroll { max-height: min(56dvh, 460px); scroll-margin-block: 80px; }
+  .row-preview-scroll table, .row-preview-scroll tbody { display: block; min-width: 0; }
+  .row-preview-scroll thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .row-preview-scroll tbody tr { display: block; padding: 9px 12px; }
+  .row-preview-scroll tbody tr + tr { border-top: 1px solid var(--muri-border-strong); }
+  .row-preview-scroll tbody tr td,
+  .row-preview-scroll tbody tr td:first-child {
+    position: static;
+    display: grid;
+    grid-template-columns: 76px minmax(0, 1fr);
+    gap: 10px;
+    padding: 4px 0;
+    width: 100%;
+    max-width: none;
+    border: 0;
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .row-preview-scroll td::before { content: attr(data-label); color: var(--muri-text-secondary); font-weight: 400; }
+  .row-preview-scroll td:first-child { color: var(--muri-primary-pressed); font-weight: 600; }
+  .row-preview-scroll tbody tr td[data-field="animal_id"] { font-size: 12px; color: var(--muri-text-secondary); }
+}
 </style>

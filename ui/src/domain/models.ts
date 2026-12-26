@@ -37,6 +37,8 @@ export interface Animal {
   projectNames: string[]
   projectRefs?: ProjectSummary[]
   weight?: number
+  weightUnit?: string | null
+  weightStatus?: 'draft' | 'signed' | null
   timeline: TimelineEvent[]
 }
 
@@ -110,6 +112,7 @@ export interface Experiment {
   startDate: string
   animalCount: number
   completedSteps: number
+  plannedSteps?: number
   totalSteps: number
   groups: Array<{ name: string; count: number; color: string }>
   nextAction?: string
@@ -771,6 +774,8 @@ export interface AiImportPreview {
 
 export interface AiWriteDraft {
   id: string
+  tool?: string
+  appliedEntityId?: string
   kind: AiDraftKind
   projectId?: string
   changes: AiFieldChange[]
@@ -804,6 +809,10 @@ export interface AiAssistantTrace {
   }
   context: {
     estimatedInputTokens: number
+    retainedHistoryTurns?: number
+    maxInputTokens?: number
+    packedInputTokens?: number
+    unpackedInputTokens?: number
     inputTokenCountIsEstimate: boolean
     contextTrimmed: boolean
     trimmedHistoryTurns: number
@@ -907,6 +916,7 @@ export interface AiConversationListInput {
   projectId?: string
   titleQuery?: string
   archive?: AiConversationArchiveFilter
+  offset?: number
   limit?: number
 }
 

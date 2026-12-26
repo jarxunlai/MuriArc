@@ -996,6 +996,7 @@ mod tests {
         for code in animal_codes {
             let animal = state
                 .create_animal(CreateAnimalInput {
+                    assignment_project_id: None,
                     display_id: (*code).to_owned(),
                     identifier_scope: AnimalIdentifierScopeInput::Project,
                     project_id: Some(project_id.clone()),

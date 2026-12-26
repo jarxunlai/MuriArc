@@ -99,6 +99,16 @@ pub async fn create_breeding_pair(
     command: CreateBreedingPairCommand,
     audit: &AuditContext,
 ) -> ApplicationResult<BreedingPair> {
+    let pair = prepare_breeding_pair(command)?;
+    store.create_breeding_pair(&pair, audit).await?;
+    Ok(pair)
+}
+
+/// Normalize a proposal without writing. Human entry and the AI preview
+/// share this path. The adapter rechecks relationships on commit.
+pub fn prepare_breeding_pair(
+    command: CreateBreedingPairCommand,
+) -> ApplicationResult<BreedingPair> {
     let name = normalized_required("breeding_pair.name", command.name, MAX_BREEDING_NAME_CHARS)?;
     let mut pair = BreedingPair::new(
         command.lab_id,
@@ -125,7 +135,6 @@ pub async fn create_breeding_pair(
         )?);
     }
     pair.replace_members(members)?;
-    store.create_breeding_pair(&pair, audit).await?;
     Ok(pair)
 }
 

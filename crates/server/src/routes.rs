@@ -102,7 +102,9 @@ pub fn application_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
     match ui_dir {
         Some(ui_dir) => {
             let index = ServeFile::new(ui_dir.join("index.html"));
-            router.fallback_service(ServeDir::new(ui_dir).fallback(index))
+            // Compression is opt-in at package time. The service negotiates
+            // prebuilt encodings only for public UI files, never API responses.
+            router.fallback_service(ServeDir::new(ui_dir).precompressed_gzip().fallback(index))
         }
         None => router.fallback(fallback),
     }

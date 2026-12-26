@@ -384,6 +384,64 @@ async fn create_animal_uses_shared_normalization_and_validation() {
 }
 
 #[tokio::test]
+async fn registration_places_animal_atomically_and_rejects_full_cages_and_unauthorized_operators() {
+    let f = Fixture::new(None).await;
+    let mut cage = Cage::new(f.lab_id, "Test", "R1", chrono::Utc::now()).unwrap();
+    cage.set_capacity(1).unwrap();
+    f.store
+        .create_cage(&cage, &AuditContext::system(WriteSource::Migration))
+        .await
+        .unwrap();
+    let register = |token, code| {
+        f.app.clone().oneshot(f.request(
+            Method::POST,
+            "/api/v1/animals",
+            token,
+            json!({"display_id":code,"sex":"unknown","initial_cage_id":cage.id,"assignment_project_id":f.project_id}),
+        ))
+    };
+    assert_eq!(
+        register(PROJECT_EDITOR_TOKEN, "BLOCKED")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let created = register(ANIMAL_MANAGER_TOKEN, "C-01").await.unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let body = response_json(created).await;
+    assert_eq!(body["data"]["current_cage_id"], cage.id.to_string());
+    let id = Uuid::parse_str(body["data"]["id"].as_str().unwrap()).unwrap();
+    let member = f
+        .store
+        .get_scoped_animal(f.lab_id, Some(f.project_id), id)
+        .await
+        .unwrap();
+    assert_eq!(member.current_cage_id, Some(cage.id));
+    let events = f.store.list_animal_events(id).await.unwrap();
+    assert!(events.iter().any(|event| matches!(event.kind,
+        AnimalEventKind::Transferred { from_cage_id:None,to_cage_id:Some(target) } if target == cage.id)));
+    assert_eq!(
+        register(ANIMAL_MANAGER_TOKEN, "C-02")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        f.store
+            .list_animals(&muriarc_core::AnimalFilter {
+                lab_id: f.lab_id,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn project_scoped_timeline_never_leaks_other_project_or_unscoped_events() {
     let fixture = Fixture::new(None).await;
     let now = chrono::Utc::now();
@@ -750,6 +808,7 @@ async fn project_viewer_animal_detail_is_isolated_and_audit_summaries_are_redact
         ),
         (std::collections::BTreeSet::from([fixture.project_id]), 21.5,)
     );
+    assert_eq!(subject_overview["latest_weight"]["status"], "draft");
     for overview in overview_rows {
         let projects = overview["projects"].as_array().unwrap();
         assert_eq!(projects.len(), 1);
@@ -797,6 +856,17 @@ async fn project_viewer_animal_detail_is_isolated_and_audit_summaries_are_redact
     assert_eq!(response.status(), StatusCode::OK);
     let detail = response_json(response).await;
     let data = &detail["data"];
+    assert_eq!(data["overview"]["animal"]["id"], json!(animal.id));
+    assert_eq!(data["overview"]["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        data["overview"]["projects"][0]["id"],
+        json!(fixture.project_id)
+    );
+    assert_eq!(
+        data["overview"]["latest_weight"]["value"].as_f64(),
+        Some(21.5)
+    );
+    assert_eq!(data["overview"]["latest_weight"]["status"], "draft");
     assert!(
         data["events"]
             .as_array()
@@ -1167,6 +1237,26 @@ async fn create_cage_accepts_capacity_and_rejects_nonpositive_values() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
     assert_eq!(response_json(response).await["data"]["capacity"], json!(9));
+    for (token, status) in [
+        (HUMAN_TOKEN, StatusCode::OK),
+        (PROJECT_TOKEN, StatusCode::FORBIDDEN),
+    ] {
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(fixture.request(Method::GET, "/api/v1/cages/availability", token, json!({})))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        if status == StatusCode::OK {
+            let result = response_json(response).await;
+            let row = &result["data"][0];
+            assert_eq!(row["capacity"], 9);
+            assert_eq!(row["occupied"], 0);
+            assert_eq!(row["code"], "A-01");
+            assert!(row.get("animal_ids").is_none());
+        }
+    }
 
     let response = fixture
         .app
@@ -1490,12 +1580,18 @@ async fn research_routes_publish_templates_with_revision_checks_and_audit() {
     );
     assert_eq!(template_audits[1].actor.user_id, Some(fixture.user_id));
 
-    let experiment = Experiment::new(fixture.lab_id, fixture.project_id, "Study", now).unwrap();
-    fixture
-        .store
-        .create_experiment(&experiment, &audit)
-        .await
-        .unwrap();
+    let response = fixture.app.clone().oneshot(fixture.request(
+        Method::POST, "/api/v1/experiments", HUMAN_TOKEN,
+        json!({"project_id": fixture.project_id, "name": "Study", "template_version_id": template_id,
+            "starts_at": "2026-09-17T00:00:00Z"}),
+    )).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let experiment: Experiment =
+        serde_json::from_value(response_json(response).await["data"].clone()).unwrap();
+    assert_eq!(
+        experiment.starts_at.unwrap().date_naive().to_string(),
+        "2026-09-17"
+    );
     let animal = Animal::new_mouse(fixture.lab_id, "REST-001", Sex::Female, now).unwrap();
     fixture.store.create_animal(&animal, &audit).await.unwrap();
     fixture
@@ -1575,6 +1671,32 @@ async fn research_routes_publish_templates_with_revision_checks_and_audit() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
+
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(fixture.request(
+            Method::GET,
+            &format!("/api/v1/experiments?project_id={}", fixture.project_id),
+            PROJECT_TOKEN,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let rows = response_json(response).await;
+    let row = rows["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(experiment.id))
+        .unwrap();
+    assert_eq!(row["starts_at"], json!("2026-09-17T00:00:00Z"));
+    assert_eq!(row["animal_count"], 1);
+    assert_eq!(row["completed_steps"], 1);
+    assert_eq!(row["total_steps"], 1);
+    assert_eq!(row["planned_steps"], 0);
+    assert_eq!(row["groups"], json!([{"name":"Control","count":1}]));
 
     for uri in [
         format!(

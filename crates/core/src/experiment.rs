@@ -127,6 +127,38 @@ pub struct Experiment {
     pub meta: RecordMeta,
 }
 
+/// Counts include every non-deleted enrollment, including historical exits.
+/// Procedure totals include skipped/cancelled records. Only planned steps are pending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentOverview {
+    #[serde(flatten)]
+    pub experiment: Experiment,
+    pub animal_count: i64,
+    pub completed_steps: i64,
+    pub planned_steps: i64,
+    pub total_steps: i64,
+    pub groups: Vec<ExperimentGroupCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentGroupCount {
+    pub name: String,
+    pub count: i64,
+}
+
+impl From<Experiment> for ExperimentOverview {
+    fn from(experiment: Experiment) -> Self {
+        Self {
+            experiment,
+            animal_count: 0,
+            completed_steps: 0,
+            planned_steps: 0,
+            total_steps: 0,
+            groups: Vec::new(),
+        }
+    }
+}
+
 impl Experiment {
     pub fn new(
         lab_id: Uuid,

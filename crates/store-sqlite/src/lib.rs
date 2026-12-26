@@ -1,6 +1,7 @@
 mod ai_models;
 mod ai_operations;
 mod genotyping_batches;
+mod registry_writes;
 mod upgrade_compatibility;
 mod workspace;
 
@@ -2142,80 +2143,8 @@ impl MuriArcStore for SqliteStore {
         assignments: &[ProjectAnimalAssignment],
         audit: &AuditContext,
     ) -> StoreResult<Vec<ProjectAnimalAssignment>> {
-        if assignments.is_empty() || assignments.len() > 100 {
-            return Err(StoreError::Validation(
-                "project animal assignment batch must contain 1-100 items".to_owned(),
-            ));
-        }
-        let first = &assignments[0];
-        if assignments.iter().any(|assignment| {
-            assignment.lab_id != first.lab_id
-                || assignment.project_id != first.project_id
-                || assignment.meta.deleted_at.is_some()
-                || assignment.meta.revision != 1
-        }) {
-            return Err(StoreError::Validation(
-                "project animal assignments must be one new lab/project batch".to_owned(),
-            ));
-        }
-        if audit.actor.actor_type == ActorType::Human
-            && assignments
-                .iter()
-                .any(|assignment| assignment.assigned_by != audit.actor.user_id)
-        {
-            return Err(StoreError::Validation(
-                "assignment actor must match the human audit actor".to_owned(),
-            ));
-        }
-
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let project_lab = required_lab_id(&mut tx, "projects", first.project_id, "project").await?;
-        require_same_uuid(project_lab, first.lab_id, "project animal assignment")?;
-        for assignment in assignments {
-            let animal_lab =
-                required_lab_id(&mut tx, "animals", assignment.animal_id, "animal").await?;
-            require_same_uuid(animal_lab, first.lab_id, "project animal assignment")?;
-        }
-        for assignment in assignments {
-            sqlx::query("INSERT INTO project_animal_assignments (id, lab_id, project_id, animal_id, assigned_by, reason, created_at, updated_at, deleted_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                .bind(assignment.id.to_string())
-                .bind(assignment.lab_id.to_string())
-                .bind(assignment.project_id.to_string())
-                .bind(assignment.animal_id.to_string())
-                .bind(assignment.assigned_by.map(|id| id.to_string()))
-                .bind(&assignment.reason)
-                .bind(assignment.meta.created_at)
-                .bind(assignment.meta.updated_at)
-                .bind(assignment.meta.deleted_at)
-                .bind(assignment.meta.revision)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlx)?;
-            write_audit(
-                &mut tx,
-                assignment.lab_id,
-                Some(assignment.project_id),
-                EntityType::ProjectAnimalAssignment,
-                assignment.id,
-                AuditAction::Create,
-                audit,
-                None,
-                Some(snapshot(assignment)?),
-            )
-            .await?;
-            insert_provenance_tx(
-                &mut tx,
-                &Provenance::from_audit(
-                    assignment.lab_id,
-                    Some(assignment.project_id),
-                    EntityType::ProjectAnimalAssignment,
-                    assignment.id,
-                    audit,
-                    assignment.meta.created_at,
-                ),
-            )
-            .await?;
-        }
+        registry_writes::assign(&mut tx, assignments, audit, None).await?;
         tx.commit().await.map_err(map_sqlx)?;
         Ok(assignments.to_vec())
     }
@@ -2381,6 +2310,28 @@ impl MuriArcStore for SqliteStore {
         rows.iter().map(cage_from_row).collect()
     }
 
+    async fn cage_occupancy(&self, lab_id: Uuid) -> StoreResult<Vec<(Cage, i64)>> {
+        let rows = sqlx::query(
+            "SELECT c.*, COUNT(a.id) AS occupied
+             FROM cages c LEFT JOIN animals a ON a.current_cage_id = c.id
+                  AND a.lab_id = c.lab_id AND a.deleted_at IS NULL
+             WHERE c.lab_id = ? AND c.deleted_at IS NULL
+             GROUP BY c.id ORDER BY c.sort_order, c.section, c.display_id, c.id",
+        )
+        .bind(lab_id.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        rows.iter()
+            .map(|row| {
+                Ok((
+                    cage_from_row(row)?,
+                    row.try_get("occupied").map_err(map_sqlx)?,
+                ))
+            })
+            .collect()
+    }
+
     async fn list_cages_for_project(
         &self,
         lab_id: Uuid,
@@ -2402,152 +2353,25 @@ impl MuriArcStore for SqliteStore {
             .await
     }
 
-    async fn create_animal_with_genotyping_records(
+    async fn register_animal(
         &self,
         animal: &Animal,
         genotyping_records: &[GenotypingRecord],
+        assignment_project_id: Option<Uuid>,
         audit: &AuditContext,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        insert_animal_tx(&mut tx, animal, audit, AuditAction::Create).await?;
-        let mut events = vec![AnimalEvent::new(
-            animal.lab_id,
-            animal.id,
-            AnimalEventKind::Registered,
-            animal.meta.created_at,
-            animal.meta.created_at,
-        )];
-        if let Some(birth_date) = animal.birth_date {
-            events.push(AnimalEvent::new(
+        registry_writes::register(&mut tx, animal, genotyping_records, audit, None).await?;
+        if let Some(project_id) = assignment_project_id {
+            let assignment = ProjectAnimalAssignment::new(
                 animal.lab_id,
+                project_id,
                 animal.id,
-                AnimalEventKind::Born { birth_date },
-                animal.meta.created_at,
-                animal.meta.created_at,
-            ));
-        }
-        if let Some(cage_id) = animal.current_cage_id {
-            events.push(AnimalEvent::new(
-                animal.lab_id,
-                animal.id,
-                AnimalEventKind::Transferred {
-                    from_cage_id: None,
-                    to_cage_id: Some(cage_id),
-                },
-                animal.meta.created_at,
-                animal.meta.created_at,
-            ));
-        }
-        for event in &mut events {
-            event.recorded_by = audit.actor.user_id;
-            insert_animal_event_tx(&mut tx, event, audit, AuditAction::Create).await?;
-        }
-        let provenance = Provenance::from_audit(
-            animal.lab_id,
-            None,
-            EntityType::Animal,
-            animal.id,
-            audit,
-            animal.meta.created_at,
-        );
-        insert_provenance_tx(&mut tx, &provenance).await?;
-        let mut definition_ids = BTreeSet::new();
-        for record in genotyping_records {
-            record
-                .validate()
-                .map_err(|error| StoreError::Validation(error.to_string()))?;
-            if record.lab_id != animal.lab_id
-                || record.animal_id != animal.id
-                || record.supersedes_record_id.is_some()
-                || record.is_voided()
-                || record.meta.deleted_at.is_some()
-                || !definition_ids.insert(record.genotype_definition_id)
-            {
-                return Err(StoreError::Validation(
-                    "initial genotyping record has incompatible identity or lifecycle fields"
-                        .to_owned(),
-                ));
-            }
-            let definition_lab = sqlx::query_scalar::<_, String>(
-                "SELECT lab_id FROM genotype_definitions WHERE id = ? AND deleted_at IS NULL",
-            )
-            .bind(record.genotype_definition_id.to_string())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx)?
-            .ok_or(StoreError::NotFound {
-                entity: "genotype_definition",
-                id: record.genotype_definition_id,
-            })?;
-            require_same_uuid(
-                uuid(&definition_lab)?,
-                animal.lab_id,
-                "initial genotyping record definition",
-            )?;
-            if let Some(project_id) = record.project_id {
-                let project_lab =
-                    required_lab_id(&mut tx, "projects", project_id, "project").await?;
-                require_same_uuid(
-                    project_lab,
-                    animal.lab_id,
-                    "initial genotyping record project",
-                )?;
-            }
-            sqlx::query("INSERT INTO genotyping_records (id, lab_id, project_id, animal_id, genotype_definition_id, state, assessed_at, method, notes, supersedes_record_id, voided_at, void_reason, created_at, updated_at, deleted_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                .bind(record.id.to_string())
-                .bind(record.lab_id.to_string())
-                .bind(record.project_id.map(|id| id.to_string()))
-                .bind(record.animal_id.to_string())
-                .bind(record.genotype_definition_id.to_string())
-                .bind(encode(&record.state)?)
-                .bind(record.assessed_at)
-                .bind(&record.method)
-                .bind(&record.notes)
-                .bind(record.supersedes_record_id.map(|id| id.to_string()))
-                .bind(record.voided_at)
-                .bind(&record.void_reason)
-                .bind(record.meta.created_at)
-                .bind(record.meta.updated_at)
-                .bind(record.meta.deleted_at)
-                .bind(record.meta.revision)
-                .execute(&mut *tx)
-                .await
-                .map_err(map_sqlx)?;
-            write_audit(
-                &mut tx,
-                record.lab_id,
-                record.project_id,
-                EntityType::GenotypingRecord,
-                record.id,
-                AuditAction::Create,
-                audit,
+                audit.actor.user_id,
                 None,
-                Some(snapshot(record)?),
-            )
-            .await?;
-            let provenance = Provenance::from_audit(
-                record.lab_id,
-                record.project_id,
-                EntityType::GenotypingRecord,
-                record.id,
-                audit,
-                record.meta.created_at,
+                animal.meta.created_at,
             );
-            insert_provenance_tx(&mut tx, &provenance).await?;
-            let mut event = AnimalEvent::new(
-                record.lab_id,
-                record.animal_id,
-                AnimalEventKind::GenotypingRecorded {
-                    record_id: record.id,
-                    genotype_definition_id: record.genotype_definition_id,
-                    state: record.state,
-                },
-                record.assessed_at.unwrap_or(record.meta.created_at),
-                record.meta.created_at,
-            );
-            event.project_id = record.project_id;
-            event.recorded_by = audit.actor.user_id;
-            append_derived_animal_event_tx(&mut tx, &event, audit).await?;
+            registry_writes::assign(&mut tx, &[assignment], audit, None).await?;
         }
         tx.commit().await.map_err(map_sqlx)
     }
@@ -2572,6 +2396,9 @@ impl MuriArcStore for SqliteStore {
         ));
         query.push_bind(filter.lab_id.to_string());
         query.push(" AND a.deleted_at IS NULL");
+        if let Some(animal_id) = filter.animal_id {
+            query.push(" AND a.id = ").push_bind(animal_id.to_string());
+        }
         if let Some(project_id) = filter.project_id {
             query.push(" AND EXISTS (SELECT 1 FROM project_animal_assignments paa WHERE paa.animal_id = a.id AND paa.deleted_at IS NULL AND paa.project_id = ");
             query.push_bind(project_id.to_string());
@@ -2627,6 +2454,9 @@ impl MuriArcStore for SqliteStore {
         ));
         query.push_bind(filter.lab_id.to_string());
         query.push(" AND a.deleted_at IS NULL");
+        if let Some(animal_id) = filter.animal_id {
+            query.push(" AND a.id = ").push_bind(animal_id.to_string());
+        }
         if let Some(project_id) = filter.project_id {
             query.push(" AND EXISTS (SELECT 1 FROM project_animal_assignments paa WHERE paa.animal_id = a.id AND paa.deleted_at IS NULL AND paa.project_id = ");
             query.push_bind(project_id.to_string());
@@ -2754,7 +2584,7 @@ impl MuriArcStore for SqliteStore {
         }
 
         let mut weight_query = QueryBuilder::<Sqlite>::new(
-            "SELECT animal_id, measurement_id, revision, value_number, unit, measured_at FROM (SELECT m.animal_id, m.id AS measurement_id, m.revision, m.value_number, m.unit, m.measured_at, ROW_NUMBER() OVER (PARTITION BY m.animal_id ORDER BY m.measured_at DESC, m.id DESC) AS row_number FROM measurements m WHERE m.deleted_at IS NULL AND m.value_number IS NOT NULL AND lower(m.measurement_key) IN ('weight', 'body_weight')",
+            "SELECT animal_id, measurement_id, revision, status, value_number, unit, measured_at FROM (SELECT m.animal_id, m.id AS measurement_id, m.revision, m.status, m.value_number, m.unit, m.measured_at, ROW_NUMBER() OVER (PARTITION BY m.animal_id ORDER BY m.measured_at DESC, m.id DESC) AS row_number FROM measurements m WHERE m.deleted_at IS NULL AND m.value_number IS NOT NULL AND lower(m.measurement_key) IN ('weight', 'body_weight')",
         );
         if let Some(project_id) = filter.project_id {
             weight_query
@@ -2781,6 +2611,7 @@ impl MuriArcStore for SqliteStore {
                     measurement_id: uuid(row.try_get("measurement_id").map_err(map_sqlx)?)?,
                     revision: row.try_get("revision").map_err(map_sqlx)?,
                     value: row.try_get("value_number").map_err(map_sqlx)?,
+                    status: decode(row.try_get("status").map_err(map_sqlx)?)?,
                     unit: row.try_get("unit").map_err(map_sqlx)?,
                     measured_at: row.try_get("measured_at").map_err(map_sqlx)?,
                 });
@@ -3055,36 +2886,7 @@ impl MuriArcStore for SqliteStore {
         audit: &AuditContext,
     ) -> StoreResult<()> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        validate_experiment_relationships(&mut tx, experiment).await?;
-        sqlx::query("INSERT INTO experiments (id, lab_id, project_id, template_version_id, name, description, status, starts_at, ends_at, created_at, updated_at, deleted_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-            .bind(experiment.id.to_string())
-            .bind(experiment.lab_id.to_string())
-            .bind(experiment.project_id.to_string())
-            .bind(experiment.template_version_id.map(|id| id.to_string()))
-            .bind(&experiment.name)
-            .bind(&experiment.description)
-            .bind(encode(&experiment.status)?)
-            .bind(experiment.starts_at)
-            .bind(experiment.ends_at)
-            .bind(experiment.meta.created_at)
-            .bind(experiment.meta.updated_at)
-            .bind(experiment.meta.deleted_at)
-            .bind(experiment.meta.revision)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx)?;
-        write_audit(
-            &mut tx,
-            experiment.lab_id,
-            Some(experiment.project_id),
-            EntityType::Experiment,
-            experiment.id,
-            AuditAction::Create,
-            audit,
-            None,
-            Some(snapshot(experiment)?),
-        )
-        .await?;
+        registry_writes::experiment(&mut tx, experiment, audit).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 
@@ -3120,6 +2922,73 @@ impl MuriArcStore for SqliteStore {
             .await
             .map_err(map_sqlx)?;
         rows.iter().map(experiment_from_row).collect()
+    }
+
+    async fn experiment_overviews(
+        &self,
+        lab_id: Uuid,
+        filter: &ExperimentFilter,
+    ) -> StoreResult<Vec<ExperimentOverview>> {
+        // Aggregate each one-to-many relation before joining to avoid multiplying
+        // counts, including when a cohort is empty or a participant has no cohort.
+        let mut q = QueryBuilder::<Sqlite>::new(format!(
+            "WITH visible AS (SELECT {EXPERIMENT_COLUMNS} FROM experiments WHERE lab_id = "
+        ));
+        q.push_bind(lab_id.to_string())
+            .push(" AND project_id = ")
+            .push_bind(filter.project_id.to_string())
+            .push(" AND deleted_at IS NULL");
+        if let Some(status) = filter.status {
+            q.push(" AND status = ").push_bind(encode(&status)?);
+        }
+        q.push(
+            "), members AS (
+                SELECT p.experiment_id, p.cohort_id, COUNT(*) AS size
+                FROM experiment_participations p JOIN visible v ON v.id = p.experiment_id
+                WHERE p.deleted_at IS NULL GROUP BY p.experiment_id, p.cohort_id
+            ), enrollment AS (
+                SELECT experiment_id, CAST(SUM(size) AS BIGINT) AS animal_count
+                FROM members GROUP BY experiment_id
+            ), steps AS (
+                SELECT p.experiment_id, COUNT(*) AS total_steps,
+                       COUNT(*) FILTER (WHERE p.status = 'completed') AS completed_steps,
+                       COUNT(*) FILTER (WHERE p.status = 'planned') AS planned_steps
+                FROM procedures p JOIN visible v ON v.id = p.experiment_id
+                WHERE p.deleted_at IS NULL GROUP BY p.experiment_id
+            ), group_sizes AS (
+                SELECT c.experiment_id, c.id, c.name, COALESCE(m.size, 0) AS member_count
+                FROM cohorts c JOIN visible v ON v.id = c.experiment_id
+                LEFT JOIN members m ON m.experiment_id = c.experiment_id AND m.cohort_id = c.id
+                WHERE c.deleted_at IS NULL
+            ), grouped AS (
+                SELECT experiment_id,
+                       json_group_array(json_object('name', name, 'count', member_count) ORDER BY name, id) AS groups_json
+                FROM group_sizes GROUP BY experiment_id
+            )
+            SELECT v.*, COALESCE(e.animal_count, 0) AS animal_count,
+                   COALESCE(s.total_steps, 0) AS total_steps,
+                   COALESCE(s.completed_steps, 0) AS completed_steps,
+                   COALESCE(s.planned_steps, 0) AS planned_steps,
+                   COALESCE(g.groups_json, '[]') AS groups_json
+            FROM visible v
+            LEFT JOIN enrollment e ON e.experiment_id = v.id
+            LEFT JOIN steps s ON s.experiment_id = v.id
+            LEFT JOIN grouped g ON g.experiment_id = v.id
+            ORDER BY v.created_at DESC, v.id",
+        );
+        let rows = q.build().fetch_all(&self.pool).await.map_err(map_sqlx)?;
+        rows.iter()
+            .map(|row| {
+                Ok(ExperimentOverview {
+                    experiment: experiment_from_row(row)?,
+                    animal_count: row.try_get("animal_count").map_err(map_sqlx)?,
+                    total_steps: row.try_get("total_steps").map_err(map_sqlx)?,
+                    completed_steps: row.try_get("completed_steps").map_err(map_sqlx)?,
+                    planned_steps: row.try_get("planned_steps").map_err(map_sqlx)?,
+                    groups: decode(row.try_get("groups_json").map_err(map_sqlx)?)?,
+                })
+            })
+            .collect()
     }
 
     async fn transition_experiment(
@@ -5828,101 +5697,8 @@ impl MuriArcStore for SqliteStore {
         pair: &BreedingPair,
         audit: &AuditContext,
     ) -> StoreResult<()> {
-        let mut validated = pair.clone();
-        validated
-            .replace_members(pair.members.clone())
-            .map_err(|error| StoreError::Validation(error.to_string()))?;
-        if pair.status != BreedingPairStatus::Active || pair.ended_at.is_some() {
-            return Err(StoreError::Validation(
-                "new breeding pair must be active".to_owned(),
-            ));
-        }
         let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
-        let colony_lab = required_lab_id(&mut tx, "colonies", pair.colony_id, "colony").await?;
-        require_same_uuid(colony_lab, pair.lab_id, "breeding pair colony")?;
-        sqlx::query("INSERT INTO breeding_pairs (id, lab_id, colony_id, name, status, started_at, ended_at, created_at, updated_at, deleted_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-            .bind(pair.id.to_string()).bind(pair.lab_id.to_string()).bind(pair.colony_id.to_string())
-            .bind(&pair.name).bind(encode(&pair.status)?).bind(pair.started_at).bind(pair.ended_at)
-            .bind(pair.meta.created_at).bind(pair.meta.updated_at).bind(pair.meta.deleted_at).bind(pair.meta.revision)
-            .execute(&mut *tx).await.map_err(map_sqlx)?;
-        for member in &pair.members {
-            let animal_row =
-                sqlx::query("SELECT lab_id, sex FROM animals WHERE id = ? AND deleted_at IS NULL")
-                    .bind(member.animal_id.to_string())
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(map_sqlx)?
-                    .ok_or(StoreError::NotFound {
-                        entity: "animal",
-                        id: member.animal_id,
-                    })?;
-            let animal_lab = uuid(animal_row.try_get("lab_id").map_err(map_sqlx)?)?;
-            require_same_uuid(animal_lab, pair.lab_id, "breeding pair animal")?;
-            let sex: Sex = decode(animal_row.try_get("sex").map_err(map_sqlx)?)?;
-            if !matches!(
-                (member.role, sex),
-                (BreedingMemberRole::Male, Sex::Male) | (BreedingMemberRole::Female, Sex::Female)
-            ) {
-                return Err(StoreError::Validation(
-                    "breeding pair member role does not match animal sex".to_owned(),
-                ));
-            }
-            let active_memberships: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM breeding_pair_members bpm JOIN breeding_pairs bp ON bp.id = bpm.breeding_pair_id WHERE bpm.animal_id = ? AND bpm.left_at IS NULL AND bpm.deleted_at IS NULL AND bp.status = ? AND bp.deleted_at IS NULL")
-                .bind(member.animal_id.to_string()).bind(encode(&BreedingPairStatus::Active)?)
-                .fetch_one(&mut *tx).await.map_err(map_sqlx)?;
-            if active_memberships > 0 {
-                return Err(StoreError::Conflict(
-                    "animal already belongs to an active breeding pair".to_owned(),
-                ));
-            }
-            sqlx::query("INSERT INTO breeding_pair_members (id, breeding_pair_id, animal_id, role, joined_at, left_at, created_at, updated_at, deleted_at, revision) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-                .bind(member.id.to_string()).bind(member.breeding_pair_id.to_string()).bind(member.animal_id.to_string())
-                .bind(encode(&member.role)?).bind(member.joined_at).bind(member.left_at)
-                .bind(member.meta.created_at).bind(member.meta.updated_at).bind(member.meta.deleted_at).bind(member.meta.revision)
-                .execute(&mut *tx).await.map_err(map_sqlx)?;
-            write_audit(
-                &mut tx,
-                pair.lab_id,
-                None,
-                EntityType::BreedingPairMember,
-                member.id,
-                AuditAction::Create,
-                audit,
-                None,
-                Some(snapshot(member)?),
-            )
-            .await?;
-            let provenance = Provenance::from_audit(
-                pair.lab_id,
-                None,
-                EntityType::BreedingPairMember,
-                member.id,
-                audit,
-                member.meta.created_at,
-            );
-            insert_provenance_tx(&mut tx, &provenance).await?;
-        }
-        write_audit(
-            &mut tx,
-            pair.lab_id,
-            None,
-            EntityType::BreedingPair,
-            pair.id,
-            AuditAction::Create,
-            audit,
-            None,
-            Some(snapshot(pair)?),
-        )
-        .await?;
-        let provenance = Provenance::from_audit(
-            pair.lab_id,
-            None,
-            EntityType::BreedingPair,
-            pair.id,
-            audit,
-            pair.meta.created_at,
-        );
-        insert_provenance_tx(&mut tx, &provenance).await?;
+        registry_writes::pair(&mut tx, pair, audit, None).await?;
         tx.commit().await.map_err(map_sqlx)
     }
 
@@ -6742,6 +6518,56 @@ impl MuriArcStore for SqliteStore {
             .await
             .map_err(map_sqlx)?;
         rows.iter().map(observation_from_row).collect()
+    }
+
+    async fn current_observation_page(
+        &self,
+        experiment: &Experiment,
+        offset: u32,
+        limit: u32,
+    ) -> StoreResult<Vec<CurrentObservation>> {
+        if !(1..=MAX_OBSERVATION_PAGE).contains(&limit) || offset > MAX_OBSERVATION_OFFSET {
+            return Err(StoreError::Validation(
+                "observation page outside allowed range".to_owned(),
+            ));
+        }
+        let rows = sqlx::query(&format!(
+            "WITH page AS (
+                SELECT {OBSERVATION_COLUMNS} FROM observations
+                WHERE lab_id = ? AND project_id = ? AND experiment_id = ? AND deleted_at IS NULL
+                ORDER BY created_at, id LIMIT ? OFFSET ?
+             )
+             SELECT o.*, v.id AS value_id, v.version, v.value_json, v.recorded_at, v.recorded_by,
+                    v.notes, v.created_at AS value_created, v.updated_at AS value_updated, v.revision AS value_revision
+             FROM page o LEFT JOIN observation_values v
+                ON v.observation_id = o.id AND v.version = o.current_value_version AND v.deleted_at IS NULL
+             ORDER BY o.created_at, o.id"
+        ))
+        .bind(experiment.lab_id.to_string()).bind(experiment.project_id.to_string()).bind(experiment.id.to_string())
+        .bind(i64::from(limit)).bind(i64::from(offset))
+        .fetch_all(&self.pool).await.map_err(map_sqlx)?;
+        rows.iter()
+            .map(|row| {
+                let observation = observation_from_row(row)?;
+                let value = ObservationValueRecord {
+                    id: uuid(row.try_get("value_id").map_err(map_sqlx)?)?,
+                    observation_id: observation.id,
+                    version: row.try_get("version").map_err(map_sqlx)?,
+                    value: serde_json::from_str(row.try_get("value_json").map_err(map_sqlx)?)
+                        .map_err(|err| StoreError::Serialization(err.to_string()))?,
+                    recorded_at: row.try_get("recorded_at").map_err(map_sqlx)?,
+                    recorded_by: optional_uuid(row.try_get("recorded_by").map_err(map_sqlx)?)?,
+                    notes: row.try_get("notes").map_err(map_sqlx)?,
+                    meta: RecordMeta {
+                        created_at: row.try_get("value_created").map_err(map_sqlx)?,
+                        updated_at: row.try_get("value_updated").map_err(map_sqlx)?,
+                        deleted_at: None,
+                        revision: row.try_get("value_revision").map_err(map_sqlx)?,
+                    },
+                };
+                Ok(CurrentObservation { observation, value })
+            })
+            .collect()
     }
 
     async fn get_observation_value(&self, id: Uuid) -> StoreResult<ObservationValueRecord> {

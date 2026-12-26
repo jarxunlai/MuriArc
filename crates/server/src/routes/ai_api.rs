@@ -887,6 +887,7 @@ struct ConversationListQuery {
     title_query: Option<String>,
     #[serde(default)]
     archive: AiConversationArchiveFilter,
+    offset: Option<u32>,
     limit: Option<u32>,
 }
 
@@ -900,11 +901,12 @@ async fn list_conversations(
     let workflow = workflow(&state, &metadata)?;
     let context = execution_context(&state, &principal, &metadata).await?;
     let conversations = workflow
-        .list_conversations(
+        .conversation_page(
             &context,
             query.project_id,
             query.q.or(query.title_query),
             query.archive,
+            query.offset.unwrap_or(0),
             query.limit.unwrap_or(50),
         )
         .await
@@ -979,6 +981,7 @@ async fn update_conversation(
 #[serde(deny_unknown_fields)]
 struct ConversationDetailQuery {
     limit: Option<u32>,
+    before_sequence: Option<i64>,
 }
 
 async fn get_conversation(
@@ -992,7 +995,12 @@ async fn get_conversation(
     let workflow = workflow(&state, &metadata)?;
     let context = execution_context(&state, &principal, &metadata).await?;
     let conversation = workflow
-        .get_conversation(&context, id, query.limit.unwrap_or(200))
+        .get_conversation_before(
+            &context,
+            id,
+            query.before_sequence,
+            query.limit.unwrap_or(200),
+        )
         .await
         .map_err(|error| workflow_error(error, &metadata))?;
     Ok(item(conversation, &metadata))
@@ -1399,6 +1407,26 @@ async fn execution_context(
         .copied()
         .filter(|project_id| principal.can(Permission::WriteMeasurementDraft, Some(*project_id)))
         .collect::<BTreeSet<_>>();
+    // Neither project editor nor measurement rights imply animal management.
+    // The external AI token surface keeps its original, narrower set of tools.
+    let management = allowed_project_ids
+        .iter()
+        .map(|id| {
+            let access = if principal.is_external_ai() {
+                muriarc_ai::ManagementAccess::default()
+            } else {
+                let write_animal = principal.can(Permission::WriteAnimal, None);
+                muriarc_ai::ManagementAccess {
+                    register_animals: write_animal
+                        && principal.can(Permission::ManageProjectAnimals, Some(*id)),
+                    annotate_animals: write_animal,
+                    design_experiments: principal.can(Permission::WriteExperiment, Some(*id)),
+                    manage_breeding: principal.can(Permission::ManageBreeding, None),
+                }
+            };
+            (*id, access)
+        })
+        .collect::<Vec<_>>();
     let importable_project_ids = allowed_project_ids
         .iter()
         .copied()
@@ -1426,7 +1454,11 @@ async fn execution_context(
     if lab_registry_read || !allowed_project_ids.is_empty() {
         effective_scopes.insert(ToolScope::Read);
     }
-    if !writable_project_ids.is_empty() {
+    if !writable_project_ids.is_empty()
+        || management
+            .iter()
+            .any(|(_, access)| *access != muriarc_ai::ManagementAccess::default())
+    {
         effective_scopes.insert(ToolScope::WriteDraft);
     }
     if lab_import || !importable_project_ids.is_empty() {
@@ -1455,6 +1487,7 @@ async fn execution_context(
         lab_registry_read,
         access_grant,
     )
+    .with_management_access(management)
     .with_data_access(importable_project_ids, exportable_project_ids, lab_import)
     .with_governance_reads(read_activity, read_audit))
 }

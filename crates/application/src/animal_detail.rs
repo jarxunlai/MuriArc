@@ -17,7 +17,6 @@ use crate::{ApplicationError, ApplicationResult};
 
 pub const MAX_ANIMAL_DETAIL_PROJECTS: usize = 64;
 pub const MAX_ANIMAL_DETAIL_PEDIGREE_EDGES: usize = 500;
-const PROJECT_LOOKUP_LIMIT: u32 = 500;
 
 /// A detail request whose visibility has already been authorized by the
 /// transport. The use case never widens the listed projects or sections.
@@ -85,28 +84,49 @@ pub struct AnimalProvenanceEntry {
     pub actor_name: Option<String>,
 }
 
+/// An exact overview is used by the drawer and project membership resolver.
+/// A fuzzy name search could omit animals after 500 colliding display IDs.
+pub async fn load_animal_overview(
+    store: &dyn MuriArcStore,
+    lab_id: Uuid,
+    project_id: Option<Uuid>,
+    animal_id: Uuid,
+) -> ApplicationResult<muriarc_core::AnimalOverview> {
+    let filter = AnimalFilter {
+        lab_id,
+        project_id,
+        animal_id: Some(animal_id),
+        ..Default::default()
+    };
+    store
+        .list_animal_overviews(&filter, 0, 1)
+        .await?
+        .into_iter()
+        .find(|record| {
+            record.animal.id == animal_id
+                && record.animal.lab_id == lab_id
+                && record.animal.meta.deleted_at.is_none()
+                && project_id
+                    .is_none_or(|id| record.projects.len() == 1 && record.projects[0].id == id)
+        })
+        .ok_or_else(|| {
+            StoreError::NotFound {
+                entity: "animal",
+                id: animal_id,
+            }
+            .into()
+        })
+}
+
 /// Projects the animal is currently assigned to.
 pub async fn animal_project_refs(
     store: &dyn MuriArcStore,
     lab_id: Uuid,
     animal: &Animal,
 ) -> ApplicationResult<Vec<AnimalProjectRef>> {
-    let candidates = store
-        .list_animal_overviews(
-            &AnimalFilter {
-                lab_id,
-                query: Some(animal.display_id.clone()),
-                ..AnimalFilter::default()
-            },
-            0,
-            PROJECT_LOOKUP_LIMIT,
-        )
-        .await?;
-    Ok(candidates
-        .into_iter()
-        .find(|candidate| candidate.animal.id == animal.id)
-        .map(|candidate| candidate.projects)
-        .unwrap_or_default())
+    Ok(load_animal_overview(store, lab_id, None, animal.id)
+        .await?
+        .projects)
 }
 
 pub async fn load_animal_detail(

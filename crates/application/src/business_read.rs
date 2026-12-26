@@ -959,6 +959,7 @@ impl BusinessReadService {
                     .store
                     .list_animal_overviews(
                         &AnimalFilter {
+                            animal_id: None,
                             lab_id: self.access.lab_id,
                             project_id: request.project_id,
                             cage_id: request.cage_id,

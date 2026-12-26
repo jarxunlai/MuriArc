@@ -4,9 +4,8 @@ use uuid::Uuid;
 
 use crate::{Animal, GenotypingBatchStatus, GenotypingRecord, GenotypingState};
 
-/// Project membership attached to an animal through an experiment
-/// participation. This is deliberately a compact read model rather than a
-/// second source of truth for projects.
+/// Project membership resolved from explicit animal assignments. This compact
+/// read model carries labels for the authorized scope only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnimalProjectRef {
     pub id: Uuid,
@@ -22,6 +21,7 @@ pub struct LatestAnimalWeight {
     #[serde(default, skip_serializing)]
     pub revision: i64,
     pub value: f64,
+    pub status: crate::RecordStatus,
     pub unit: Option<String>,
     pub measured_at: DateTime<Utc>,
 }

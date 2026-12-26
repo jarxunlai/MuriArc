@@ -47,10 +47,28 @@ pub async fn create_animal(
     command: CreateAnimalCommand,
     audit: &AuditContext,
 ) -> ApplicationResult<Animal> {
+    register_animal(store, command, None, audit).await
+}
+
+/// Create an animal, optionally adding project visibility in the same commit.
+/// Project-specific identifiers cannot silently target a different project.
+pub async fn register_animal(
+    store: &dyn MuriArcStore,
+    command: CreateAnimalCommand,
+    assignment_project_id: Option<Uuid>,
+    audit: &AuditContext,
+) -> ApplicationResult<Animal> {
     let project_id = match command.identifier_scope {
         CreateAnimalIdentifierScope::Lab => None,
         CreateAnimalIdentifierScope::Project(project_id) => Some(project_id),
     };
+    if let Some(assignment_id) = assignment_project_id
+        && (assignment_id.is_nil() || project_id.is_some_and(|id| id != assignment_id))
+    {
+        return Err(ApplicationError::Validation(
+            "inconsistent assignment project".to_owned(),
+        ));
+    }
     let record_inputs = command.initial_genotyping_records.clone();
     let animal = prepare_animal(command)?;
     let mut definition_ids = BTreeSet::new();
@@ -84,12 +102,12 @@ pub async fn create_animal(
         records.push(record);
     }
     store
-        .create_animal_with_genotyping_records(&animal, &records, audit)
+        .register_animal(&animal, &records, assignment_project_id, audit)
         .await?;
     Ok(store.get_animal(animal.id).await?)
 }
 
-pub(crate) fn prepare_animal(command: CreateAnimalCommand) -> ApplicationResult<Animal> {
+pub fn prepare_animal(command: CreateAnimalCommand) -> ApplicationResult<Animal> {
     let display_id = normalized_required(
         "animal.display_id",
         command.display_id,

@@ -1,7 +1,7 @@
 use axum::{Json, Router, extract::State, routing::get};
 use muriarc_application::{
     AnimalAuditEntry, AnimalDetailQuery, AnimalPedigreeDirection, AnimalPedigreeEntry,
-    MAX_ANIMAL_DETAIL_PROJECTS, animal_project_refs, load_animal_detail,
+    MAX_ANIMAL_DETAIL_PROJECTS, load_animal_detail, load_animal_overview,
 };
 use muriarc_core::{
     Animal, AnimalEvent, AnimalFilter, AnimalOverview, AnimalProjectRef, AnimalStatus, Attachment,
@@ -28,6 +28,7 @@ pub(super) fn router() -> Router<AppState> {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OverviewQuery {
+    animal_id: Option<Uuid>,
     project_id: Option<Uuid>,
     cage_id: Option<Uuid>,
     status: Option<AnimalStatus>,
@@ -89,6 +90,7 @@ async fn list_overviews(
     let rows = store(
         state.store.list_animal_overviews(
             &AnimalFilter {
+                animal_id: query.animal_id,
                 lab_id: principal.lab_id,
                 project_id: query.project_id,
                 cage_id: query.cage_id,
@@ -295,6 +297,7 @@ struct ProvenanceSummaryView {
 
 #[derive(Debug, Serialize)]
 struct AnimalDetailView {
+    overview: AnimalOverviewView,
     events: Vec<AnimalEvent>,
     experiments: Vec<AnimalExperimentView>,
     measurements: Vec<MeasurementView>,
@@ -313,18 +316,29 @@ async fn get_detail(
     ApiPath(animal_id): ApiPath<Uuid>,
     ApiQuery(query): ApiQuery<DetailQuery>,
 ) -> Result<Json<ItemResponse<AnimalDetailView>>, ApiError> {
-    let animal = scope::animal_with_permission(
+    scope::optional_project_permission(
         &state,
         &principal,
         &metadata,
-        animal_id,
         query.project_id,
         Permission::ReadAnimal,
     )
     .await?;
     let limit = collection_limit(query.limit, &metadata)?;
-    let projects =
-        detail_projects(&state, &principal, &metadata, &animal, query.project_id).await?;
+    let mut overview = application(
+        load_animal_overview(
+            state.store.as_ref(),
+            principal.lab_id,
+            query.project_id,
+            animal_id,
+        ),
+        &metadata,
+    )
+    .await?;
+    if !principal.can(Permission::ReadMeasurement, query.project_id) {
+        overview.latest_weight = None;
+    }
+    let projects = overview.projects.clone();
     // Reject oversized scopes before issuing one permission check per project.
     if projects.len() > MAX_ANIMAL_DETAIL_PROJECTS {
         return Err(validation(
@@ -371,6 +385,7 @@ async fn get_detail(
 
     Ok(item(
         AnimalDetailView {
+            overview: overview.into(),
             events: detail.events,
             experiments: detail
                 .experiments
@@ -409,34 +424,6 @@ async fn get_detail(
         },
         &metadata,
     ))
-}
-
-async fn detail_projects(
-    state: &AppState,
-    principal: &AuthPrincipal,
-    metadata: &RequestMetadata,
-    animal: &Animal,
-    project_id: Option<Uuid>,
-) -> Result<Vec<AnimalProjectRef>, ApiError> {
-    if let Some(project_id) = project_id {
-        let project = scope::project_with_permission(
-            state,
-            principal,
-            metadata,
-            project_id,
-            Permission::ReadAnimal,
-        )
-        .await?;
-        return Ok(vec![AnimalProjectRef {
-            id: project.id,
-            name: project.name,
-        }]);
-    }
-    application(
-        animal_project_refs(state.store.as_ref(), principal.lab_id, animal),
-        metadata,
-    )
-    .await
 }
 
 fn pedigree_view(entry: AnimalPedigreeEntry) -> PedigreeRelationView {

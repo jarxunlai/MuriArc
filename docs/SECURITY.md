@@ -44,6 +44,20 @@ Project users see only explicitly assigned animals and related research records.
 - Model writes become reviewable drafts. Animal transfer/death, deletion, bulk import, user governance, research signing, image evidence approval, and technical-log deletion remain human operations.
 - Provider/model failures return stable sanitized diagnostics without echoing credentials, bodies, or internal database errors.
 
+### Project-scoped assistant reviews
+
+Cross-project conversations are read-only. A single-project conversation uses the current person's permissions. External tokens cannot use the new management tools. Changing a model or selecting Auto or Full does not grant additional permissions.
+
+| Proposed action | Required permissions | Review and revalidation |
+| --- | --- | --- |
+| Register and assign an animal | Write animals and manage project assignments | Project, identifier, sex, strain and birth date. The initial cage is empty |
+| Add an animal note | Write animals and read this project | Active assignment, animal revision and note text |
+| Create a draft experiment | Write experiments | Researcher signature. An optional template must still be the same published version in the same lab |
+| Create cohorts and enroll animals | Write experiments | Researcher signature. The review displays the seed, identifiers in each group and exclusions. Membership, revisions and the projection are checked again |
+| Create a breeding pair | Manage breeding in the lab and read this project | Researcher signature. Recheck colony, members, roles, status, assignments and revisions. Mating and birth events require separate records |
+
+Measurement draft access alone does not authorize grouping. Business changes, approval, audit and provenance share a transaction. A conflict rolls back the operation so the reviewer can inspect or reject the original draft. Summaries are request-scoped, carry no approval authority and cannot restore disabled history.
+
 ## Uploads, attachments, and private AI assets
 
 File names are plain metadata, never paths or response headers. Uploads enforce independent size, extension, media, structure, pixel/frame, and decompression limits. Images are sanitized before model access. Object keys and hashes are verified before reads/removals; traversal and symbolic-link attacks fail closed.

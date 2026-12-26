@@ -17,14 +17,16 @@ mod validation;
 
 pub use animal::{
     CreateAnimalCommand, CreateAnimalIdentifierScope, InitialGenotypingRecordInput,
-    MAX_ANIMAL_DISPLAY_ID_CHARS, MAX_ANIMAL_STRAIN_CHARS, create_animal,
+    MAX_ANIMAL_DISPLAY_ID_CHARS, MAX_ANIMAL_STRAIN_CHARS, create_animal, prepare_animal,
+    register_animal,
 };
 pub use animal_detail::*;
 pub use breeding::*;
 pub use business_read::*;
 pub use cage::{
-    CreateCageCommand, MAX_CAGE_DISPLAY_ID_CHARS, MAX_CAGE_LOCATION_CHARS, MAX_CAGE_SECTION_CHARS,
-    MAX_TRANSFER_NOTES_BYTES, TransferAnimalsCommand, create_cage, transfer_animals,
+    CageAvailability, CreateCageCommand, MAX_CAGE_DISPLAY_ID_CHARS, MAX_CAGE_LOCATION_CHARS,
+    MAX_CAGE_SECTION_CHARS, MAX_TRANSFER_NOTES_BYTES, TransferAnimalsCommand, cage_availability,
+    create_cage, transfer_animals,
 };
 pub use experiment::*;
 pub use genetics::*;

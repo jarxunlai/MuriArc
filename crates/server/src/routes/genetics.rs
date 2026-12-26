@@ -13,7 +13,7 @@ use muriarc_application::{
     restore_gene_locus, restore_genotype_definition, void_genotyping_record,
 };
 use muriarc_core::{
-    Allele, AnimalFilter, GeneLocus, GeneticsReferenceCounts, Genotype, GenotypeComponentMode,
+    Allele, GeneLocus, GeneticsReferenceCounts, Genotype, GenotypeComponentMode,
     GenotypeDefinition, GenotypingRecord, GenotypingState, ParentType, Pedigree, Permission,
 };
 use serde::{Deserialize, Serialize};
@@ -1030,20 +1030,18 @@ async fn list_pedigrees(
     .await?;
     let mut pedigrees = store(state.store.list_pedigrees(query.animal_id), &metadata).await?;
     if let Some(project_id) = query.project_id {
-        let visible_ids: HashSet<_> = store(
-            state.store.list_animals(&AnimalFilter {
-                lab_id: principal.lab_id,
-                project_id: Some(project_id),
-                cage_id: None,
-                status: None,
-                query: None,
-            }),
-            &metadata,
-        )
-        .await?
-        .into_iter()
-        .map(|animal| animal.id)
-        .collect();
+        let parent_ids: Vec<_> = pedigrees.iter().map(|entry| entry.parent_id).collect();
+        let mut visible_ids = HashSet::new();
+        for ids in parent_ids.chunks(512) {
+            let parents = store(
+                state
+                    .store
+                    .list_animals_by_ids(principal.lab_id, Some(project_id), ids),
+                &metadata,
+            )
+            .await?;
+            visible_ids.extend(parents.into_iter().map(|parent| parent.id));
+        }
         pedigrees.retain(|pedigree| visible_ids.contains(&pedigree.parent_id));
     }
     truncate(&mut pedigrees, collection_limit(query.limit, &metadata)?);

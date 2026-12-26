@@ -27,6 +27,12 @@ impl AiActionPolicy {
             ToolName::ImportCommitDraft
             | ToolName::MutationDraft
             | ToolName::ExperimentGroupingDraft
+            | ToolName::AnimalRegistrationDraft
+            | ToolName::AnimalNoteDraft
+            | ToolName::ExperimentDraft
+            | ToolName::BreedingPairDraft
+            | ToolName::ExperimentTemplateCatalog
+            | ToolName::BreedingCatalog
             | ToolName::ExperimentTemplateDraft
             | ToolName::SourceImportPreview
             | ToolName::ImportPreview

@@ -38,11 +38,48 @@ pub struct CreateExperimentCommand {
     pub now: DateTime<Utc>,
 }
 
+pub async fn experiment_overviews(
+    store: &dyn MuriArcStore,
+    lab_id: Uuid,
+    filter: &muriarc_core::ExperimentFilter,
+) -> ApplicationResult<Vec<muriarc_core::ExperimentOverview>> {
+    let rows = store.experiment_overviews(lab_id, filter).await?;
+    for row in &rows {
+        let experiment = &row.experiment;
+        if experiment.lab_id != lab_id
+            || experiment.project_id != filter.project_id
+            || experiment.meta.deleted_at.is_some()
+            || filter
+                .status
+                .is_some_and(|status| experiment.status != status)
+            || row.completed_steps < 0
+            || row.planned_steps < 0
+            || row.total_steps < row.planned_steps.saturating_add(row.completed_steps)
+            || row.animal_count < 0
+            || row.groups.iter().any(|group| group.count < 0)
+            || row.groups.iter().map(|group| group.count).sum::<i64>() > row.animal_count
+        {
+            return Err(ApplicationError::Validation(
+                "inconsistent experiment overview".into(),
+            ));
+        }
+    }
+    Ok(rows)
+}
+
 pub async fn create_experiment(
     store: &dyn MuriArcStore,
     command: CreateExperimentCommand,
     audit: &AuditContext,
 ) -> ApplicationResult<Experiment> {
+    let experiment = prepare_experiment(command)?;
+    store.create_experiment(&experiment, audit).await?;
+    Ok(experiment)
+}
+
+/// Normalize a proposal without writing. Human entry and the AI preview
+/// share this path. The adapter rechecks relationships on commit.
+pub fn prepare_experiment(command: CreateExperimentCommand) -> ApplicationResult<Experiment> {
     let name = normalized_required("experiment.name", command.name, MAX_EXPERIMENT_NAME_CHARS)?;
     let mut experiment = Experiment::new(command.lab_id, command.project_id, name, command.now)?;
     experiment.description = normalized_optional(
@@ -52,7 +89,6 @@ pub async fn create_experiment(
     )?;
     experiment.template_version_id = command.template_version_id;
     experiment.starts_at = command.starts_at;
-    store.create_experiment(&experiment, audit).await?;
     Ok(experiment)
 }
 

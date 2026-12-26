@@ -22,6 +22,42 @@ pub struct CreateCageCommand {
     pub now: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CageAvailability {
+    pub id: Uuid,
+    pub code: String,
+    pub section: String,
+    pub occupied: i64,
+    pub capacity: i32,
+}
+
+/// Capacity hints are a point-in-time projection. Registration still locks
+/// the target and rechecks occupancy in its own transaction.
+pub async fn cage_availability(
+    store: &dyn MuriArcStore,
+    lab_id: Uuid,
+) -> ApplicationResult<Vec<CageAvailability>> {
+    store
+        .cage_occupancy(lab_id)
+        .await?
+        .into_iter()
+        .map(|(cage, occupied)| {
+            if cage.lab_id != lab_id || cage.meta.deleted_at.is_some() || occupied < 0 {
+                return Err(crate::ApplicationError::Validation(
+                    "invalid cage occupancy".into(),
+                ));
+            }
+            Ok(CageAvailability {
+                id: cage.id,
+                code: cage.display_id,
+                section: cage.section,
+                occupied,
+                capacity: cage.capacity,
+            })
+        })
+        .collect()
+}
+
 pub async fn create_cage(
     store: &dyn MuriArcStore,
     command: CreateCageCommand,

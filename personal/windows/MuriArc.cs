@@ -21,7 +21,8 @@ internal static class Program
                                    "MuriArc-Personal-Preview");
         foreach (string arg in args)
         {
-            if (arg == "--browser" || arg == "--stop" || arg == "--access") mode = arg.Substring(2);
+            if (arg == "--browser" || arg == "--stop" || arg == "--access" || arg == "--update")
+                mode = arg.Substring(2);
             else if (arg.StartsWith("--home=", StringComparison.Ordinal)) home = arg.Substring(7);
             else return;
         }
@@ -99,6 +100,15 @@ internal sealed class PersonalWindow : Form
         Shown += async delegate
         {
             if (mode == "stop") Stop(null, EventArgs.Empty);
+            else if (mode == "update")
+            {
+                SetBusy(true, "正在核对新版本，已打开的页面可继续使用…");
+                if (await Run("update"))
+                    MessageBox.Show(this, "已启用此版本。已打开的页面可以继续使用，保存后刷新即可查看新版。下次请从这个目录启动。",
+                                    Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                SetBusy(false, "");
+                Close();
+            }
             else if (mode == "access")
             {
                 SetBusy(true, "请在私密终端查看敏感操作的验证密码。");
@@ -186,6 +196,12 @@ internal sealed class PersonalWindow : Form
         }
         catch { code = 16; }
         if (code == 0) return true;
+        if (code == 18)
+        {
+            MessageBox.Show(this, "新版已准备好，当前服务保持原状。下次正常停止服务后，请从这个新目录启动。仅关闭窗口不会停止服务。",
+                            Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return false;
+        }
         string text;
         switch (code)
         {
@@ -195,7 +211,9 @@ internal sealed class PersonalWindow : Form
             case 13: text = "个人版端口已占用。请检查是否有其他实例正在运行，勿关闭不明进程。"; break;
             case 16: text = "运行文件缺失或已更改。请核对压缩包并完整解压。"; break;
             case 17: text = "此电脑的数据库工具无法使用当前路径。请将程序解压到本机英文目录，例如 D:\\MuriArc，并使用系统支持的目录名。"; break;
-            default: text = "本机服务未能完成操作。请检查磁盘空间、目录权限及是否正在重复启动。";
+            default: text = action == "update"
+                            ? "更新未完成。请保留两个程序目录和数据，检查版本兼容性及服务状态。"
+                            : "本机服务未能完成操作。请检查磁盘空间、目录权限及是否正在重复启动。";
                      break;
         }
         MessageBox.Show(this, text + "\n\n数据目录\n" + home + "\n\n错误代码 " + code,

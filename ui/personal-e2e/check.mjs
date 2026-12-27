@@ -6,8 +6,8 @@ import { createServer } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
-if (process.platform !== 'win32' || process.argv.length !== 4) {
-  throw new Error('Usage: node ui/personal-e2e/check.mjs EXTRACTED_PACKAGE EXTERNAL_TEST_PARENT')
+if (process.platform !== 'win32' || process.argv.length !== 5) {
+  throw new Error('Use scripts/check_personal_windows.py with a new test directory')
 }
 const bundle = resolve(process.argv[2])
 const parent = resolve(process.argv[3])
@@ -15,7 +15,8 @@ for (let dir = parent; dir !== dirname(dir); dir = dirname(dir)) {
   if (existsSync(join(dir, '.git'))) throw new Error('Choose an external test directory')
 }
 const origin = 'http://127.0.0.23:18723'
-const runtime = join(bundle, 'runtime')
+let runtime = join(bundle, 'runtime')
+const replacement = join(resolve(process.argv[4]), 'runtime')
 const app = join(bundle, 'MuriArc.Test.exe')
 const home = join(mkdtempSync(join(parent, 'personal-')), '个人 测试')
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
@@ -31,9 +32,9 @@ let desktop
 let embedded
 let browser
 
-function control(action) {
-  const result = spawnSync(join(runtime, 'python', 'python.exe'),
-    ['-IB', join(runtime, 'controller.py'), action, home], { env, windowsHide: true, stdio: 'pipe' })
+function control(action, source = runtime) {
+  const result = spawnSync(join(source, 'python', 'python.exe'),
+    ['-IB', join(source, 'controller.py'), action, home], { env, windowsHide: true, stdio: 'pipe' })
   if (result.status !== 0) throw new Error('Controller ' + action + ' failed (' + result.status + ')')
 }
 
@@ -213,6 +214,19 @@ try {
   const modal = web.getByRole('dialog').last()
   const unsaved = modal.locator('input').first()
   await unsaved.fill('UNSAVED')
+  const route = () => JSON.parse(readFileSync(join(home, 'instance.json'), 'utf8'))
+  const entry = route().entry.id
+  control('update', replacement)
+  runtime = replacement
+  if (route().entry.id !== entry || first === serverId()) throw new Error('Expected a live switch')
+  control('check')
+  await delay(2000)
+  for (const page of [client, web]) {
+    await expect(page.locator('.personal-sync')).toHaveAttribute('data-state', 'live', wait)
+    expect(await page.evaluate(() => window.sameDocument)).toBe(true)
+  }
+  await expect(unsaved).toHaveValue('UNSAVED')
+  console.log('PASS update kept both documents, the listener and the open draft, with sync online')
   await seen(web, 'browser', 'DESK-001', await createCage(client, 'DESK-001'))
   await expect(unsaved).toHaveValue('UNSAVED')
   await button(modal, '取消').click()
@@ -254,5 +268,7 @@ try {
 } finally {
   await closeDesktop()
   if (browser) await browser.close()
-  if (existsSync(join(home, 'config.json'))) control('stop')
+  if (existsSync(join(home, 'config.json'))) {
+    control('stop', config().bundle === join(replacement, 'web') ? replacement : join(bundle, 'runtime'))
+  }
 }

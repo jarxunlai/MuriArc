@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position=0)]
-    [ValidateSet('install', 'start', 'open', 'status', 'check', 'stop', 'show-access')]
+    [ValidateSet('install', 'update', 'start', 'open', 'status', 'check', 'stop', 'show-access')]
     [string] $Action = 'open',
     [string] $DataHome = (Join-Path $env:LOCALAPPDATA 'MuriArc-Web-Preview'),
     [ValidateRange(1024, 65535)] [int] $Port = 8787,

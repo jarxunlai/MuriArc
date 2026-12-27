@@ -85,7 +85,7 @@ def compile_launcher(output: Path):
     entries = []
     for file in sorted(output.rglob("*")):
         if file.is_file() and (not file.is_relative_to(runtime / "web")
-                               or file.name in ("native_web.py", "bundle.json")):
+                               or file.name in ("native_web.py", "native_auto.py", "update-root.json", "bundle.json")):
             entries.append(f"{native.digest(file)}  {file.relative_to(output).as_posix()}\n")
     catalog.write_text("".join(entries), encoding="utf-8")
     compile_window(output, catalog, "MuriArc.exe")
@@ -108,7 +108,7 @@ def compile_window(output: Path, catalog: Path, name: str, *flags: str):
                         SOURCE / "MuriArc.cs", constants], check=True)
 
 
-def build(destination: Path, cache: Path):
+def build(destination: Path, cache: Path, *, update_root=None, build_version=None):
     if sys.platform != "win32" or platform.machine().lower() not in ("amd64", "x86_64"):
         raise SystemExit("Build on Windows x64.")
     output, cache = external(destination), external(cache)
@@ -119,7 +119,7 @@ def build(destination: Path, cache: Path):
     previous = os.environ.get("VITE_MURIARC_PERSONAL")
     try:
         os.environ["VITE_MURIARC_PERSONAL"] = "true"
-        web.build(output / "runtime" / "web")
+        web.build(output / "runtime" / "web", update_root=update_root, build_version=build_version)
     finally:
         if previous is None:
             os.environ.pop("VITE_MURIARC_PERSONAL", None)
@@ -127,7 +127,8 @@ def build(destination: Path, cache: Path):
             os.environ["VITE_MURIARC_PERSONAL"] = previous
     runtime_files(output, cache)
     compile_launcher(output)
-    for name, option in (("在浏览器打开", "browser"), ("敏感操作验证", "access"), ("停止服务", "stop")):
+    for name, option in (("在浏览器打开", "browser"), ("敏感操作验证", "access"), ("停止服务", "stop"),
+                         ("更新已有个人版", "update")):
         (output / f"{name}.cmd").write_bytes(
             f'@echo off\r\nstart "" "%~dp0MuriArc.exe" --{option}\r\n'.encode("ascii"))
     for name, suffix, heading in (("使用说明", "_cn", "开发构建"), ("Instructions", "", "Developer build")):
@@ -154,5 +155,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cache", type=Path, required=True, help="Reusable verified third-party archives")
+    parser.add_argument("--update-root", type=Path, help="Pinned public root.json from the release operator")
+    parser.add_argument("--build-version", help="Native preview version, for example 0.1.0")
     args = parser.parse_args()
-    build(args.output, args.cache)
+    build(args.output, args.cache, update_root=args.update_root, build_version=args.build_version)

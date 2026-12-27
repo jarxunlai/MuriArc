@@ -30,6 +30,18 @@ The default data directory is %LOCALAPPDATA%\MuriArc-Personal-Preview . After sh
 
 This is a private Server with PostgreSQL 17 on this PC. The Tauri Desktop SQLite database, other native web deployments and standard demonstrations are separate. There is no automatic adoption of those records. Never overwrite one database with another.
 
+## Updating an existing personal installation
+
+For first adoption, keep a complete backup, verify the new archive source and SHA-256, and extract it to a separate permanent directory. Keep the original directory. In the new folder run MuriArc.exe --update or use the bundled update shortcut. For a custom data home, use the example below. An update never creates a new database.
+
+When adopting the shipped 15e468c or faab84c preview, the original service keeps running. Once staged, save your work at the next convenient shutdown, stop the service from the old directory and then start MuriArc.exe from the new one. An already stopped instance can start directly from the new directory after staging. This first adoption includes a normal restart interval. For faab84c this changes password sign-in to Windows user verification and adds live synchronization. Use it only on a trusted personal Windows account.
+
+Packages with runtime/web/update-root.json check GitHub Releases about five seconds after service startup and every 15 to 16.5 minutes thereafter. Newer signed builds with compatible data and interfaces automatically download, verify and replace the local worker and web assets. Keep using the same MuriArc.exe and browser address. Both windows can keep editing. Notifications reconnect automatically. Save before refreshing to see the new UI. The original launcher, Python and PostgreSQL tools stay in place.
+
+Failed checks retry while the service is running. Offline use continues. To suspend future checks create an empty updates-paused file in the personal data directory. Remove it to resume on the next poll. The update-status.json file records the installed build, last check, result and next interval. Keep both the original installation and the verified versions stored in the private data directory.
+
+Before activation a failed check leaves the original service in place. If an update fails, preserve both packages and the data and check the current state. Unknown earlier packages, cross-edition moves, schema migrations and reversal after publication are excluded. Allow space for retained browser assets and memory for a second process during the update.
+
 ## Troubleshooting
 
 - Start from the extracted program folder if the address is unavailable. Only 127.0.0.23 is used. The web port is 18723 and the database port is 55723. Never forward either port.
@@ -46,6 +58,7 @@ Open PowerShell in the program directory. Choose a new dedicated location and pa
 .\MuriArc.exe --browser "--home=D:\MuriArcData"
 .\MuriArc.exe --access "--home=D:\MuriArcData"
 .\MuriArc.exe --stop "--home=D:\MuriArcData"
+.\MuriArc.exe --update "--home=D:\MuriArcData"
 ~~~
 
 ## Developer build

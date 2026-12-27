@@ -91,8 +91,19 @@ def installation(home: Path):
     return native.WebLab(home, cfg)
 
 
+def update_personal(home: Path, cfg, *, resume=False):
+    if (cfg["demo"] is not False or cfg.get("secure_cookie") is not False
+            or (cfg["port"], cfg["db_port"]) != (WEB_PORT, DB_PORT)):
+        raise Refusal(12)
+    tools = postgres_tools(home, create=True)
+    if native.tree_digest(Path(cfg["pg_bin"]).parent) != native.tree_digest(tools.parent):
+        raise Refusal(12)
+    if not native.update(home, cfg, edition="personal", pg_bin=tools, resume=resume):
+        raise Refusal(18)
+
+
 def control(action: str, home: Path) -> None:
-    if action not in ("start", "stop", "check", "show-access"):
+    if action not in ("start", "stop", "check", "show-access", "update"):
         raise Refusal(10)
     native.HOST = HOST
     native.PERSONAL_WINDOWS = True
@@ -111,8 +122,17 @@ def control(action: str, home: Path) -> None:
                                  download_postgres=False, secure_cookie=False, demo=False), home)
         return
 
-    lab = installation(home)
     with native.exclusive(home):
+        if not (home / "config.json").is_file() or (home / "install-pending.json").exists():
+            raise Refusal(11)
+        cfg = native.read_config(home)
+        if action == "update":
+            update_personal(home, cfg)
+            return
+        if (action == "start" and Path(cfg["bundle"]) != native.BUNDLE
+                and (home / "pending-update.json").exists()):
+            update_personal(home, cfg, resume=True)
+        lab = installation(home)
         if action == "stop":
             lab.stop()
         elif action == "show-access":
@@ -128,6 +148,8 @@ def control(action: str, home: Path) -> None:
                     raise Refusal(13)
                 lab.start()
             lab.check()
+            if action == "start":
+                lab.start_updates()
 
 
 def main(args: list[str]) -> int:
@@ -144,7 +166,7 @@ def main(args: list[str]) -> int:
                 control(action, Path(location))
     except Refusal as error:
         return error.args[0]
-    except (native.LocalError, OSError, ValueError, KeyError, TypeError, EOFError, subprocess.SubprocessError):
+    except (native.LocalError, native.HTTPException, OSError, ValueError, KeyError, TypeError, EOFError, subprocess.SubprocessError):
         return 15
     return 0
 

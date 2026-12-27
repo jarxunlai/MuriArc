@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 from http.client import HTTPConnection
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -83,9 +85,21 @@ def check(archive: Path, location: Path):
         if (home / "config.json").exists():
             control("stop").check_returncode()
 
-    # Only this extracted test copy gets a second executable with CDP support.
-    package.compile_window(out, runtime / "files.sha256", "MuriArc.Test.exe", "/define:PERSONAL_E2E")
-    subprocess.run(["node", "ui/personal-e2e/check.mjs", out, root], check=True, env=environment)
+    # Only the synthetic predecessor gets a CDP test host. Both the update
+    # target and its pinned catalog remain exactly as extracted.
+    prior = root / "earlier"
+    shutil.copytree(out, prior)
+    manifest = prior / "runtime/web/bundle.json"
+    meta = json.loads(manifest.read_text(encoding="utf-8"))
+    meta.update(dirty=True, test_fixture="synthetic-earlier-build")
+    package.native.write_json(manifest, meta)
+    catalog = prior / "runtime/files.sha256"
+    lines = catalog.read_text(encoding="utf-8").splitlines(keepends=True)
+    catalog.write_text("".join(package.native.digest(manifest) + line[64:]
+                               if line[66:].strip() == "runtime/web/bundle.json" else line
+                               for line in lines), encoding="utf-8")
+    package.compile_window(prior, catalog, "MuriArc.Test.exe", "/define:PERSONAL_E2E")
+    subprocess.run(["node", "ui/personal-e2e/check.mjs", prior, root, out], check=True, env=environment)
 
 
 if __name__ == "__main__":

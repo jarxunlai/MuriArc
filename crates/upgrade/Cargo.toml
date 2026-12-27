@@ -33,4 +33,5 @@ windows-sys = { version = "0.61.2", features = [
 [dev-dependencies]
 muriarc-core = { path = "../core", features = ["test-support"] }
 muriarc-store-postgres = { path = "../store-postgres" }
+muriarc-store-sqlite = { path = "../store-sqlite" }
 tempfile = "3.24.0"

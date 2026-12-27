@@ -106,7 +106,12 @@ pub fn application_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
             let index = ServeFile::new(ui_dir.join("index.html"));
             // Compression is opt-in at package time. The service negotiates
             // prebuilt encodings only for public UI files, never API responses.
-            router.fallback_service(ServeDir::new(ui_dir).precompressed_gzip().fallback(index))
+            let files = ServeDir::new(ui_dir).precompressed_gzip().fallback(index);
+            router.fallback_service(
+                Router::new()
+                    .fallback_service(files)
+                    .layer(middleware::from_fn(fresh_web_entry)),
+            )
         }
         None => router.fallback(fallback),
     };
@@ -115,6 +120,27 @@ pub fn application_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
         return router.layer(middleware::from_fn(crate::personal::local_origin));
     }
     router
+}
+
+/// A fresh navigation should pick up the published entry, even when two
+/// packages have the same file timestamp. Hashed chunks remain cacheable.
+async fn fresh_web_entry(mut request: Request, next: Next) -> axum::response::Response {
+    use axum::http::header::{CONTENT_TYPE, IF_MODIFIED_SINCE};
+
+    if !request.uri().path().starts_with("/assets/") {
+        request.headers_mut().remove(IF_MODIFIED_SINCE);
+    }
+    let mut response = next.run(request).await;
+    if response
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"text/html"))
+    {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 fn base_router(state: AppState) -> Router {

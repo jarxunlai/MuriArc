@@ -24,7 +24,7 @@ def git(*args):
     return run("git", *args, stdout=subprocess.PIPE, text=True).stdout.strip()
 
 
-def build(output: Path):
+def build(output: Path, *, update_root=None, build_version=None):
     if Path.cwd().resolve() != ROOT or Path(git("rev-parse", "--show-toplevel")).resolve() != ROOT:
         raise SystemExit("Run at the root of the worktree being packaged.")
     output = output.expanduser().resolve()
@@ -41,7 +41,7 @@ def build(output: Path):
     env = {**os.environ, "VITE_MURIARC_GATEWAY": "remote", "VITE_MURIARC_API_BASE": "/api/v1"}
     run(pnpm, "--dir", "ui", "run", "build", env=env)
     run(pnpm, "--dir", "ui", "run", "build:preview")
-    assemble(output)
+    assemble(output, update_root=update_root, build_version=build_version)
 
 
 def require_remote_ui(ui_dir: Path):
@@ -60,24 +60,37 @@ def postgres_versions() -> list[int]:
     return versions
 
 
-def assemble(output: Path):
+def assemble(output: Path, *, update_root=None, build_version=None):
     """Pair a remote UI built in this worktree with the current Cargo build."""
     if output.exists() or any((p / ".git").exists() for p in (output, *output.parents)):
         raise SystemExit("Choose a new package directory outside Git.")
     require_remote_ui(ROOT / "ui" / "dist")
+    if bool(update_root) != bool(build_version):
+        raise SystemExit("Pass both --update-root and --build-version for an automatic build.")
+    bins = BINS.copy()
+    extra = []
+    if update_root:
+        import native_auto
+        native_auto.revision(build_version)
+        update_root = Path(update_root).resolve(strict=True)
+        public = json.loads(update_root.read_bytes())
+        if public["signed"]["_type"] != "root" or not public["signatures"]:
+            raise SystemExit("Expected the public preview root metadata.")
+        bins.add("muriarc-native-verify")
+        extra = ["-p", "muriarc-upgrade"]
     run(sys.executable, "-B", "scripts/check_migration_checksums.py")
     # Cargo's actual compiler artifacts are authoritative, including custom targets.
     result = run("cargo", "build", "--release", "--locked", "-p", "muriarc-server",
-                 "-p", "muriarc-standard-fixture", "--features", "postgres", "--bins",
+                 "-p", "muriarc-standard-fixture", *extra, "--features", "postgres", "--bins",
                  "--message-format=json-render-diagnostics", stdout=subprocess.PIPE)
     binaries = {}
     for line in result.stdout.splitlines():
         record = json.loads(line)
         if record.get("reason") == "compiler-artifact" and record.get("executable"):
             name = record["target"]["name"]
-            if name in BINS:
+            if name in bins:
                 binaries[name] = Path(record["executable"])
-    if set(binaries) != BINS:
+    if set(binaries) != bins:
         raise SystemExit("Missing native web build artifacts.")
     output.mkdir(parents=True)
     (output / "bin").mkdir()
@@ -92,6 +105,9 @@ def assemble(output: Path):
     for name in ("LICENSE", "NOTICE"):
         shutil.copy2(ROOT / name, output / name)
     shutil.copy2(ROOT / "scripts" / "native_web.py", output / "native_web.py")
+    if update_root:
+        shutil.copy2(ROOT / "scripts" / "native_auto.py", output / "native_auto.py")
+        shutil.copyfile(update_root, output / "update-root.json")
     if os.name == "nt":
         shutil.copy2(ROOT / "scripts" / "MuriArc.ps1", output / "MuriArc.ps1")
     else:
@@ -121,7 +137,14 @@ def assemble(output: Path):
         "format": 1,
         "platform": sys.platform,
         "source_commit": git("rev-parse", "HEAD"),
+        **({"build_version": build_version} if update_root else {}),
         "postgres_migrations": postgres_versions(),
+        "native_update": {
+            "protocol": 1,
+            "edition": "personal" if os.environ.get("VITE_MURIARC_PERSONAL") == "true" else "web",
+            "identity": json.loads(run(output / "bin" / binaries["muriarc-server"].name, "--native-identity",
+                                       stdout=subprocess.PIPE).stdout),
+        },
         "dirty": bool(git("status", "--porcelain")),
         "files": {f.relative_to(output).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest()
                   for f in sorted(output.rglob("*")) if f.is_file()},
@@ -133,4 +156,7 @@ def assemble(output: Path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    build(parser.parse_args().output)
+    parser.add_argument("--update-root", type=Path, help="Pinned public root.json from the release operator")
+    parser.add_argument("--build-version", help="Native preview version, for example 0.1.0")
+    args = parser.parse_args()
+    build(args.output, update_root=args.update_root, build_version=args.build_version)

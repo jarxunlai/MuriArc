@@ -29,6 +29,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 mod runtime_compatibility;
+#[cfg(windows)]
+mod windows_owner;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -59,6 +61,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .map(|id| id.parse::<Uuid>())
         .transpose()?;
     let initialize_only = optional_bool_env("MURIARC_LOCAL_INIT_ONLY", false)?;
+    let personal = optional_bool_env("MURIARC_PERSONAL_WINDOWS", false)?;
+    if personal
+        && (!cfg!(windows)
+            || local_instance.is_none()
+            || initialize_only
+            || bind_address != muriarc_server::WindowsPersonal::ADDRESS
+            || deployment_security.external_api().enabled()
+            || session_cookie.secure)
+    {
+        return Err(
+            "personal mode requires the Windows launcher and its private local address".into(),
+        );
+    }
     if local_instance.is_some() || initialize_only {
         validate_local_controls(
             bind_address,
@@ -113,7 +128,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let bootstrap_authenticator = bootstrap_authenticator(&root_config)?;
     let environment_root_user_id = root_config.user_id;
-    drop(root_config);
+    #[cfg(windows)]
+    let personal_runtime = personal.then(|| {
+        Arc::new(muriarc_server::WindowsPersonal::new(
+            root_config,
+            windows_owner::same_user,
+        ))
+    });
+    #[cfg(not(windows))]
+    let personal_runtime: Option<Arc<muriarc_server::WindowsPersonal>> = {
+        drop(root_config);
+        None
+    };
     let persistent_auth = Arc::new(PostgresAuthBackend::new_with_policy(
         store.as_ref().clone(),
         store.clone(),
@@ -143,6 +169,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         environment_root_user_id,
         deployment_security.credential_policy(),
     ));
+    state.personal = personal_runtime.clone();
     if runtime.access_mode == RuntimeAccessMode::ReadWrite {
         state = state.with_technical_logs(Arc::new(PostgresTechnicalLogService::new(
             store.as_ref().clone(),
@@ -168,9 +195,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let listener = tokio::net::TcpListener::bind(bind_address).await?;
 
     tracing::info!(address = %bind_address, "MuriArc server listening");
-    axum::serve(listener, application_router(state, ui_dir))
-        .with_graceful_shutdown(shutdown_signal(stop_request))
-        .await?;
+    axum::serve(
+        listener,
+        application_router(state, ui_dir).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal(stop_request).await;
+        if let Some(runtime) = personal_runtime {
+            runtime.shutdown();
+        }
+    })
+    .await?;
     if let Some(ai_source_cleanup) = ai_source_cleanup {
         ai_source_cleanup.abort();
         let _ = ai_source_cleanup.await;

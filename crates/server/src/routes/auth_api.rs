@@ -28,7 +28,11 @@ const MAX_TOKEN_NAME_BYTES: usize = 120;
 const MAX_EXTERNAL_TOKEN_DAYS: u16 = 365;
 const DEFAULT_EXTERNAL_TOKEN_DAYS: u16 = 90;
 
-pub(super) fn public_router() -> Router<AppState> {
+pub(super) fn public_router(_state: &AppState) -> Router<AppState> {
+    #[cfg(feature = "postgres")]
+    if _state.personal.is_some() {
+        return Router::new().route("/auth/personal", post(enter_personal));
+    }
     Router::new().route("/auth/login", post(login))
 }
 
@@ -142,6 +146,46 @@ async fn login(
         );
     }
 
+    issue_session(&state, metadata, &payload.email, &payload.password).await
+}
+
+#[cfg(feature = "postgres")]
+async fn enter_personal(
+    State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let runtime = state.personal.as_ref().ok_or_else(ApiError::forbidden)?;
+    runtime.verify_entry(&headers, peer).await?;
+    let metadata = crate::auth::request_metadata(&headers);
+    if let Some(token) =
+        crate::auth::session_cookie(&headers).map_err(|error| auth_error(error, &metadata))?
+    {
+        match state.sessions.authenticate_session(token).await {
+            Ok(existing) if runtime.is_owner(&existing.principal) => {
+                let body = LoginResponse {
+                    user: user_response(&existing.principal, "session"),
+                    csrf_token: derive_csrf_token(token)
+                        .map_err(|error| auth_error(error, &metadata))?,
+                    expires_at: existing.expires_at,
+                };
+                return Ok(item(body, &metadata).into_response());
+            }
+            Ok(_) => return Err(ApiError::forbidden()),
+            Err(crate::AuthError::InvalidCredentials | crate::AuthError::InvalidToken) => {}
+            Err(error) => return Err(auth_error(error, &metadata)),
+        }
+    }
+    let owner = &runtime.owner;
+    issue_session(&state, metadata, &owner.user_email, owner.password()).await
+}
+
+async fn issue_session(
+    state: &AppState,
+    metadata: RequestMetadata,
+    email: &str,
+    password: &str,
+) -> Result<Response, ApiError> {
     let session_token =
         generate_secret_token("mas_").map_err(|error| auth_error(error, &metadata))?;
     let csrf_token =
@@ -156,9 +200,17 @@ async fn login(
     };
     let authenticated = state
         .sessions
-        .login(&payload.email, &payload.password, &session)
+        .login(email, password, &session)
         .await
         .map_err(|error| auth_error(error, &metadata))?;
+    #[cfg(feature = "postgres")]
+    if state
+        .personal
+        .as_ref()
+        .is_some_and(|runtime| !runtime.is_owner(&authenticated.principal))
+    {
+        return Err(ApiError::forbidden());
+    }
 
     let body = LoginResponse {
         user: user_response(&authenticated.principal, "session"),
@@ -820,6 +872,28 @@ mod tests {
             json_body(bearer).await["error"]["code"],
             "external_api_disabled"
         );
+    }
+
+    #[tokio::test]
+    async fn ordinary_server_never_exposes_personal_entry_or_events() {
+        let app = test_app().await;
+        for (method, path) in [
+            ("POST", "/api/v1/auth/personal"),
+            ("GET", "/api/v1/personal/changes"),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("host", "127.0.0.23:18723")
+                .header("origin", "http://127.0.0.23:18723")
+                .header("sec-fetch-site", "same-origin")
+                .header("x-muriarc-personal", "open")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            assert!(!response.headers().contains_key(SET_COOKIE));
+        }
     }
 
     #[tokio::test]

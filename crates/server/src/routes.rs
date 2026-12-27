@@ -98,8 +98,10 @@ pub fn api_router(state: AppState) -> Router {
 /// Full shared-server router. API and MCP paths retain their JSON semantics;
 /// all other paths may fall back to the Vue entry point for client-side routes.
 pub fn application_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
+    #[cfg(feature = "postgres")]
+    let personal = state.personal.is_some();
     let router = base_router(state);
-    match ui_dir {
+    let router = match ui_dir {
         Some(ui_dir) => {
             let index = ServeFile::new(ui_dir.join("index.html"));
             // Compression is opt-in at package time. The service negotiates
@@ -107,11 +109,16 @@ pub fn application_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
             router.fallback_service(ServeDir::new(ui_dir).precompressed_gzip().fallback(index))
         }
         None => router.fallback(fallback),
+    };
+    #[cfg(feature = "postgres")]
+    if personal {
+        return router.layer(middleware::from_fn(crate::personal::local_origin));
     }
+    router
 }
 
 fn base_router(state: AppState) -> Router {
-    let public = auth_api::public_router().layer(DefaultBodyLimit::max(MAX_API_JSON_BYTES));
+    let public = auth_api::public_router(&state).layer(DefaultBodyLimit::max(MAX_API_JSON_BYTES));
     #[cfg(feature = "postgres")]
     let public = if admin_users::registration_available(&state) {
         public.merge(admin_users::registration_router().layer(DefaultBodyLimit::max(8192)))
@@ -145,6 +152,12 @@ fn base_router(state: AppState) -> Router {
             &state,
         )))
         .merge(technical_logs::router());
+    #[cfg(feature = "postgres")]
+    let ready_json = if state.personal.is_some() {
+        ready_json.route("/personal/changes", get(crate::personal::changes))
+    } else {
+        ready_json
+    };
     let ready = Router::new()
         .merge(ready_json.layer(DefaultBodyLimit::max(MAX_API_JSON_BYTES)))
         .merge(attachments::router())

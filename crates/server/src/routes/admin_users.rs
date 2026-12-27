@@ -18,7 +18,8 @@ use crate::{
 use super::{ApiJson, ApiPath, ApiQuery, CollectionResponse, ItemResponse, collection, item};
 
 pub(super) fn registration_available(state: &AppState) -> bool {
-    state.user_governance.is_some()
+    state.personal.is_none()
+        && state.user_governance.is_some()
         && state.deployment_security.profile() == crate::DeploymentProfile::Private
 }
 

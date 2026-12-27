@@ -40,13 +40,32 @@ def build(output: Path):
     run(pnpm, "--dir", "ui", "install", "--frozen-lockfile")
     env = {**os.environ, "VITE_MURIARC_GATEWAY": "remote", "VITE_MURIARC_API_BASE": "/api/v1"}
     run(pnpm, "--dir", "ui", "run", "build", env=env)
+    run(pnpm, "--dir", "ui", "run", "build:preview")
     assemble(output)
+
+
+def require_remote_ui(ui_dir: Path):
+    index = ui_dir / "index.html"
+    marker = '<meta name="muriarc-gateway" content="remote">'
+    if (not index.is_file() or index.is_symlink() or marker not in index.read_text(encoding="utf-8")
+            or (ui_dir / "MuriArc-Preview.html").exists()):
+        raise SystemExit("Build a remote web client before packaging the Server.")
+
+
+def postgres_versions() -> list[int]:
+    versions = sorted(int(path.name.split("_", 1)[0])
+                      for path in (ROOT / "migrations" / "postgres").glob("*.sql"))
+    if not versions or len(set(versions)) != len(versions):
+        raise SystemExit("Missing or duplicate PostgreSQL migration version.")
+    return versions
 
 
 def assemble(output: Path):
     """Pair a remote UI built in this worktree with the current Cargo build."""
     if output.exists() or any((p / ".git").exists() for p in (output, *output.parents)):
         raise SystemExit("Choose a new package directory outside Git.")
+    require_remote_ui(ROOT / "ui" / "dist")
+    run(sys.executable, "-B", "scripts/check_migration_checksums.py")
     # Cargo's actual compiler artifacts are authoritative, including custom targets.
     result = run("cargo", "build", "--release", "--locked", "-p", "muriarc-server",
                  "-p", "muriarc-standard-fixture", "--features", "postgres", "--bins",
@@ -64,6 +83,12 @@ def assemble(output: Path):
     (output / "bin").mkdir()
     for binary in binaries.values():
         shutil.copy2(binary, output / "bin" / binary.name)
+    # A desktop-openable sample that can never be served as the login page.
+    preview = ROOT / "ui" / "preview" / "MuriArc-Preview.html"
+    if not preview.is_file() or preview.is_symlink():
+        raise SystemExit("Build the isolated offline preview first.")
+    shutil.copy2(preview, output / preview.name)
+    shutil.copy2(ROOT / "deploy/native-preview/nginx-lab.conf.example", output / "nginx-lab.conf.example")
     for name in ("LICENSE", "NOTICE"):
         shutil.copy2(ROOT / name, output / name)
     shutil.copy2(ROOT / "scripts" / "native_web.py", output / "native_web.py")
@@ -96,6 +121,7 @@ def assemble(output: Path):
         "format": 1,
         "platform": sys.platform,
         "source_commit": git("rev-parse", "HEAD"),
+        "postgres_migrations": postgres_versions(),
         "dirty": bool(git("status", "--porcelain")),
         "files": {f.relative_to(output).as_posix(): hashlib.sha256(f.read_bytes()).hexdigest()
                   for f in sorted(output.rglob("*")) if f.is_file()},

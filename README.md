@@ -18,6 +18,8 @@ MuriArc is independently developed and maintained by `jarxunlai`, with AI-assist
 
 **Start in a browser.** For an existing lab, sign in using the address and account provided by its administrator. For a local trial, [install the native web preview](docs/NATIVE_WEB.md) on Windows x64 or Linux without Docker. Computers, tablets and phones share the same responsive interface. The default preview listens only on the local machine. Other devices need a trusted private HTTPS endpoint.
 
+**Lab members can register by invitation.** On a Private Server with account governance, the lab administrator picks an email and project. The recipient has 24 hours to use the single-use code and choose a personal password. The initial grant is viewer access to that project. Admin provisioning remains available. To explore the interface offline, double-click `MuriArc-Preview.html` in the native package and reload to reset the sample.
+
 Use `Ctrl+K` or `Cmd+K` to find a page, register consecutive animals or paste a spreadsheet. Enter `@` followed by an animal identifier to open its record directly. Worksheets support per-animal entry and version history. AI conversations support project filtering, earlier messages and context compression details. In a selected project the assistant can prepare registrations, timeline notes, experiment plans, experimental groups and breeding pairs within the operator's permissions.
 
 > [!WARNING]

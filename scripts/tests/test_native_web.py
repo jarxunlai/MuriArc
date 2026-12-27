@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import native_web as native
+import package_native_web as package
 
 
 class Response(io.BytesIO):
@@ -52,6 +53,26 @@ class NativeControllerTests(unittest.TestCase):
             dest.write_bytes(entry.encode("utf-8"))
             files[entry] = native.digest(dest)
         (self.bundle / "bundle.json").write_text(json.dumps({**self.metadata, "files": files}), encoding="utf-8")
+
+    def test_server_packaging_rejects_an_offline_or_local_frontend(self):
+        index = self.bundle / "index.html"
+        for mode in ("local", "demo", "auto"):
+            index.write_text(f'<meta name="muriarc-gateway" content="{mode}">', encoding="utf-8")
+            with self.subTest(mode=mode), self.assertRaises(SystemExit):
+                package.require_remote_ui(self.bundle)
+        index.write_text('<meta name="muriarc-gateway" content="remote">', encoding="utf-8")
+        package.require_remote_ui(self.bundle)
+        (self.bundle / "MuriArc-Preview.html").write_text("offline", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            package.require_remote_ui(self.bundle)
+
+    def test_schema_check_rejects_a_cached_binary_missing_new_migrations(self):
+        lab = object.__new__(native.WebLab)
+        with patch.object(lab, "sql", return_value="1\n3"):
+            lab.verify_schema({"postgres_migrations": [1, 3]})
+            for versions in ([1, 3, 4], [1, 2, 3], [1], [], None):
+                with self.subTest(versions=versions), self.assertRaises(native.LocalError):
+                    lab.verify_schema({"postgres_migrations": versions})
 
     def test_manifest_checks_every_file_but_does_not_hash_itself(self):
         self.package()

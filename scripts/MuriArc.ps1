@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 5.1
 [CmdletBinding()]
 param(
     [Parameter(Position=0)]
@@ -14,6 +14,25 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 can parse this entry point. Run the actual
+# controller with the installed PowerShell 7, never the Store alias.
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    $runtime = 'C:\Program Files\PowerShell\7\pwsh.exe'
+    if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) {
+        throw 'Install PowerShell 7 or double-click MuriArc-Preview.html for the offline demo.'
+    }
+    $forward = @($Action, '-DataHome', $DataHome)
+    foreach ($name in @('Port', 'DbPort', 'PgBin')) {
+        if ($PSBoundParameters.ContainsKey($name)) {
+            $forward += @("-$name", [string]$PSBoundParameters[$name])
+        }
+    }
+    if ($Demo) { $forward += '-Demo' }
+    if ($DownloadPostgres) { $forward += '-DownloadPostgres' }
+    if ($SecureCookie) { $forward += '-SecureCookie' }
+    & $runtime -NoLogo -NoProfile -File $PSCommandPath @forward
+    exit $LASTEXITCODE
+}
 $program = $null
 if (Get-Command uv.exe -ErrorAction SilentlyContinue) {
     $candidate = & uv.exe python find '>=3.12' --offline 2>$null

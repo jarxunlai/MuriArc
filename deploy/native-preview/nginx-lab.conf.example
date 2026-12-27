@@ -1,0 +1,41 @@
+# Include once inside the nginx http block. Start with loopback only.
+# For a trusted intranet or VPN, replace the listen address, DNS name,
+# certificate paths and allow-list together. Do not proxy PostgreSQL.
+map $uri $muriarc_auth_client {
+    default "";
+    ~^/api/v1/auth/(login|register)$ $binary_remote_addr;
+}
+limit_req_zone $muriarc_auth_client zone=muriarc_auth:10m rate=30r/m;
+
+server {
+    listen 127.0.0.1:8443 ssl;
+    server_name lab.muriarc.test;
+    ssl_certificate /etc/muriarc/tls/lab.fullchain.pem;
+    ssl_certificate_key /etc/muriarc/tls/lab.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    allow 127.0.0.1;
+    deny all;
+    if ($host != lab.muriarc.test) { return 421; }
+    access_log off;
+    client_max_body_size 105m;
+    limit_req zone=muriarc_auth burst=12 nodelay;
+    limit_req_status 429;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Forwarded "";
+        proxy_set_header Connection "";
+        proxy_cache off;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 300s;
+    }
+}

@@ -99,6 +99,10 @@ def main():
             raise SystemExit("Unexpected test installation.")
         native = runpy.run_path(str(bundle / "native_web.py"))
         lab = native["WebLab"](home, config)
+        lab.verify_schema(native["verify_bundle"]())
+        if lab.sql("SELECT to_regclass('public.project_registration_invitations') IS NOT NULL") != "t":
+            raise SystemExit("Registration table missing from the installed PostgreSQL schema.")
+        print("PASS installed migration versions and project invitation table.")
         if not args.standard:
             verify_bootstrap_guard(lab)
             verify_cookie(lab, False)
@@ -106,7 +110,8 @@ def main():
         (home / "native-e2e.json").write_text(json.dumps({
             "id": key, "bundle": str(bundle), "port": args.port,
         }), encoding="utf-8")
-        phases = ("standard",) if args.standard else ("write", "workspace" if args.seed_sandbox else "read")
+        phases = (("standard",) if args.standard else ("write", "workspace")
+                  if args.seed_sandbox else ("write", "read", "members"))
         for phase in phases:
             if phase in ("read", "workspace"):
                 controller("stop")

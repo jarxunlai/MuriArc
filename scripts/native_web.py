@@ -312,6 +312,14 @@ class WebLab:
                          env=env, data=text.encode("utf-8"))
         return result.stdout.decode("utf-8").strip()
 
+    def verify_schema(self, metadata):
+        expected = metadata.get("postgres_migrations")
+        require(isinstance(expected, list) and expected and all(type(v) is int and v > 0 for v in expected),
+                "Package has no valid PostgreSQL migration list.")
+        ledger = self.sql("SELECT version FROM _sqlx_migrations WHERE success ORDER BY version")
+        require(ledger.splitlines() == [str(version) for version in expected],
+                "The installed migration ledger does not match the package. Rebuild from this worktree.")
+
     def database_url(self, owner=False):
         user = PG_OWNER if owner else PG_APP
         key = "owner_password" if owner else "app_password"
@@ -375,6 +383,7 @@ class WebLab:
         else:
             command([self.server], env=self.server_env(bootstrap=True), timeout=300)
         require((self.data / "deployment-generation.json").is_file(), "Missing local generation manifest.")
+        self.verify_schema(metadata)
         # Only a new, private cluster reaches this point. Secrets go to psql on
         # stdin, never argv or console. The runtime cannot migrate or own tables.
         password = self.cfg["app_password"]

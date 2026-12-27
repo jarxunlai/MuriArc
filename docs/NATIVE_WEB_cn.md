@@ -6,9 +6,23 @@
 
 **本包是未签名的本地开发预览，仅用于合成数据。** 不要保存真实科研数据、录入真实密钥或直接暴露到公网。程序目录、独立数据目录和 Git 工作树必须分开。初次安装会新建私有 PostgreSQL 17 集群，不会接管机器上的其他数据库。
 
+## 先看界面
+
+解压程序包后双击 `MuriArc-Preview.html`，电脑浏览器会直接打开笼位、动物档案和实验管理。它只使用内存里的示例数据，刷新就能恢复，不需要 PowerShell、账号或数据库。成员管理和真实的多人登录需要使用下方的服务器。
+
+## 课题组共用一台服务器
+
+只在一台服务器上安装。其他成员使用浏览器访问管理员提供的同一网址，每个人使用自己的账号。首次安装私网实例时使用空库和 `-SecureCookie`（Linux 为 `--secure-cookie`），并按下方“手机与私网”配置 HTTPS。先用合成记录完成以下验收。
+
+1. 管理员登录，先在“实验管理”创建项目。在“成员管理”选择“邀请注册”，填写成员的邮箱、选择一个项目，用管理员密码确认。
+2. 系统只展示一次邀请码，不会自动发邮件。将邀请码私下交给本人。邀请码绑定邮箱，24 小时内可用一次。丢失时从“邀请注册”的待注册列表撤销后重新生成。
+3. 成员在同一网址点击“收到邀请码？受邀注册”，填写受邀邮箱、姓名、邀请码和个人密码。注册成功后登录，只可查看受邀项目中明确分配的动物和记录。
+4. 管理员需要增加权限时，在“成员管理”刷新并调整项目角色。可授予其他项目、撤销权限或停用账号。停用后该账号原有会话失效。已有账号无需再次注册。
+5. 没有邀请的访客不能自行加入。原有“新建成员”仍可由管理员直接开户，首次登录必须修改临时密码。邀请功能只在启用成员管理的 Private Server 提供。
+
 ## Windows x64
 
-准备 PowerShell 7、Python 3.12 或更高版本。启动器也能识别 uv 已安装的 Python。在解压后的程序目录运行以下命令。示例会下载 [EDB 官方二进制包](https://www.enterprisedb.com/download-postgresql-binaries)，核对长度和固定 SHA256 后解压，生成 standard-v1 合成数据并启动网页服务。
+准备 PowerShell 7、Python 3.12 或更高版本。可从 Windows PowerShell 5.1 执行入口，脚本会转交给已安装的 `C:\Program Files\PowerShell\7\pwsh.exe`。启动器也能识别 uv 已安装的 Python。在解压后的程序目录运行以下命令。示例会下载 [EDB 官方二进制包](https://www.enterprisedb.com/download-postgresql-binaries)，核对长度和固定 SHA256 后解压，生成 standard-v1 合成数据并启动网页服务。
 
 ```powershell
 .\MuriArc.ps1 install -DownloadPostgres -Demo
@@ -58,11 +72,17 @@ export MURIARC_NATIVE_HOME="$HOME/.local/share/muriarc-web-preview"
 
 手机上的 `127.0.0.1` 指手机自身。本机预览不会自动向局域网开放。多设备使用时，由管理员在同一主机设置受信任私网 HTTPS 反向代理，将页面和 API 同源转发到回环端口，对登录接口限速，禁止代理数据库端口。首次安装额外指定 `-SecureCookie` 或 `--secure-cookie`，再通过代理的 HTTPS 地址登录。该开关仅要求浏览器使用安全 Cookie，不会生成证书或创建代理。不得将此预览包用于公开托管。
 
+包内 `nginx-lab.conf.example` 是可放入 Nginx `http` 段的独立示例。默认仅在回环地址监听。管理员应一起设置服务器私网监听地址、域名、受信任的证书、允许访问的网段和本机后端端口。示例限制登录和受邀注册请求，关闭代理缓存及流式响应缓冲。正式证书和机构网络策略由部署方管理。先验证授权成员能登录、未授权设备无法访问、数据库端口没有对外开放。
+
 ## 从源码构建和验证
+
+运行 `pnpm --dir ui run build:preview` 单独生成 `ui/preview/MuriArc-Preview.html`。安装三种 Playwright 浏览器后，用 `pnpm --dir ui run test:preview` 检查断网打开、导航和刷新还原。该文件位于服务器静态页面目录之外。
+
+Linux 上可在非 root 账号下运行 `python3 scripts/check_team_proxy.py --bundle <程序目录> --home <全新目录> --pg-bin <PG17工具目录> --nginx <nginx可执行文件>`。该测试需要 OpenSSL，只使用本机回环地址和临时测试证书。它核对 HTTPS、邀请码、两个会话的项目隔离、限流、注销和拒绝写入。不会修改系统证书、DNS 或现有 Nginx 服务。
 
 在实际工作树按环境文档准备 Rust、Node.js、pnpm 11.5.0 与仓库外 Cargo 缓存。每个平台分别运行 `python scripts/package_native_web.py --output <新程序目录>`。包内校验清单可发现文件变化，正式发行仍需签名。
 
-开发者安装 Playwright Chromium 后，可从同一工作树运行 `python scripts/check_native_web.py --bundle <程序目录> --home <新的测试目录> --pg-bin <PG17工具目录>`。测试只接受新目录，使用合成账号及仅监听本机的模拟模型，检查网页登录、登记、导入、实验、审批、重启回读和审计。完成后停止服务并保留测试目录。默认还会运行 Chromium 触屏回读。安装好其它 Playwright 浏览器后可加 `--mobile-browsers chromium webkit firefox`。该检查会验证触屏导航、选中记录、重载和退出登录，以及初始化保护和安全 Cookie 标志。它不会建立真实的 HTTPS 代理。
+开发者安装 Playwright Chromium 后，可从同一工作树运行 `python scripts/check_native_web.py --bundle <程序目录> --home <新的测试目录> --pg-bin <PG17工具目录>`。测试只接受新目录，使用合成账号及仅监听本机的模拟模型，检查网页登录、登记、导入、实验、审批、重启回读、受邀注册、管理员开户、停用和审计。完成后停止服务并保留测试目录。默认还会运行 Chromium 触屏回读。安装好其它 Playwright 浏览器后可加 `--mobile-browsers chromium webkit firefox`。该检查会验证触屏导航、选中记录、重载和退出登录，以及初始化保护和安全 Cookie 标志。它不会建立真实的 HTTPS 代理。
 
 脚本也可在不同的全新目录分别使用以下选项。每个目录必须有独立端口。测试结束后仍按普通安装流程使用同一个程序包及数据目录启动。
 

@@ -6,9 +6,23 @@ The Windows x64 and Linux packages each include Axum, the responsive Vue client,
 
 **Use this unsigned development preview with synthetic data only.** Keep real research records and personal credentials out of it. Keep the application directory, private data directory and Git checkout separate. Installation creates a fresh private PostgreSQL 17 cluster. It never takes over an existing database service.
 
+## See the interface first
+
+Double-click `MuriArc-Preview.html` in the extracted package. Browse cages, animal records and experiments offline with an in-memory sample. Reload to reset edits. This file needs no account, terminal or database. Use the server for shared access and membership management.
+
+## One server for the lab
+
+Install on one host. Give each member the same HTTPS address and an individual account. Start the intranet evaluation with an empty lab and `-SecureCookie` (Linux: `--secure-cookie`). See the private proxy setup below. Use only synthetic records during evaluation.
+
+1. As an administrator, create a project under Experiments. Open Members, choose Invite to register, specify the member’s email and one project, and confirm with your own password.
+2. The code appears once. Share it privately with the intended person. No email is sent automatically. Codes are bound to an address and valid for one use within 24 hours. Revoke a lost code in the pending list before replacing it.
+3. The member selects invitation registration on the sign-in page, enters the invited email, name, code and a personal password, then signs in. The initial grant is viewer access to that project and its explicitly assigned records.
+4. Refresh Members to adjust project roles, add projects, revoke access or suspend an account. Suspension invalidates existing sessions. Existing users do not need to register again.
+5. Visitors cannot join without an invitation. Administrators can still create an account with a temporary password and require a change at first login. Invitation registration is available on Private Server deployments with account governance enabled.
+
 ## Windows x64
 
-Use PowerShell 7 and Python 3.12 or newer. The launcher also recognizes an interpreter installed through uv. From the unpacked program directory, the following commands download the pinned [EDB binary archive](https://www.enterprisedb.com/download-postgresql-binaries), verify its size and SHA256, seed standard-v1 data and start the service.
+Use PowerShell 7 and Python 3.12 or newer. When invoked from Windows PowerShell 5.1, the launcher delegates to the installed `C:\Program Files\PowerShell\7\pwsh.exe`. The launcher also recognizes an interpreter installed through uv. From the unpacked program directory, the following commands download the pinned [EDB binary archive](https://www.enterprisedb.com/download-postgresql-binaries), verify its size and SHA256, seed standard-v1 data and start the service.
 
 ```powershell
 .\MuriArc.ps1 install -DownloadPostgres -Demo
@@ -58,11 +72,17 @@ Keep the original package in place. Ordinary startup disables migration and exte
 
 On a phone, `127.0.0.1` refers to the phone itself. For several devices the administrator must set up a trusted private HTTPS proxy on the server host. Forward the site and API under one origin to the loopback web port, rate-limit sign-in requests and keep the database port private. Install with `-SecureCookie` or `--secure-cookie` and use the proxy's HTTPS address. This flag sets the Secure cookie attribute. It does not create a certificate or a reverse proxy. Keep the preview off the public Internet.
 
+The bundled `nginx-lab.conf.example` can be included inside the Nginx `http` block. It defaults to loopback. Configure the private listen address, DNS name, trusted certificate paths, network allow-list and local backend port together. It rate-limits login and registration and disables proxy caching and response buffering. Use your institution’s certificate and network policies. Verify that approved clients can sign in, other devices are denied, and the database port stays private.
+
 ## Building and verifying
+
+Use `pnpm --dir ui run build:preview` to generate `ui/preview/MuriArc-Preview.html` separately from the server's static assets. With the three Playwright browsers installed, run `pnpm --dir ui run test:preview` for offline navigation and reset checks.
+
+On Linux, use an unprivileged account to run `python3 scripts/check_team_proxy.py --bundle <package> --home <new-directory> --pg-bin <PG17-bin> --nginx <nginx-executable>` with OpenSSL available. It uses only loopback and a temporary test certificate for HTTPS, registration, simultaneous session isolation, request limiting, logout and write denial. It does not change system certificates, DNS or existing Nginx services.
 
 Prepare the Rust and Node toolchains, pnpm 11.5.0 and an external Cargo target as described in the worktree environment guide. Run `python scripts/package_native_web.py --output <new-package-directory>` on each platform. The package inventory detects changed files. Formal distribution requires signing.
 
-With Playwright Chromium installed, run `python scripts/check_native_web.py --bundle <package> --home <new-test-directory> --pg-bin <PostgreSQL-17-bin>` from the same worktree. The suite requires a new directory. It uses generated test accounts and a loopback model mock to verify sign-in, animal registration, import, experiments, draft approval, restart, persistence and audit records. It stops the service and retains the test directory. The default also checks touch navigation on Chromium. With all three Playwright engines installed, add `--mobile-browsers chromium webkit firefox` to exercise record lookup, reload and logout on each engine. The installation checks cover database adoption refusal and cookie attributes. No HTTPS proxy is installed. A busy disk may take several minutes to complete a PostgreSQL checkpoint. The controller waits up to ten minutes before reporting a pending shutdown.
+With Playwright Chromium installed, run `python scripts/check_native_web.py --bundle <package> --home <new-test-directory> --pg-bin <PostgreSQL-17-bin>` from the same worktree. The suite requires a new directory. It uses generated test accounts and a loopback model mock to verify sign-in, animal registration, import, experiments, draft approval, restart, persistence, invitations, admin provisioning, suspension and audit records. It stops the service and retains the test directory. The default also checks touch navigation on Chromium. With all three Playwright engines installed, add `--mobile-browsers chromium webkit firefox` to exercise record lookup, reload and logout on each engine. The installation checks cover database adoption refusal and cookie attributes. No HTTPS proxy is installed. A busy disk may take several minutes to complete a PostgreSQL checkpoint. The controller waits up to ten minutes before reporting a pending shutdown.
 
 Two optional modes require separate fresh directories and distinct port pairs. After verification, start the same package with the corresponding data directory.
 

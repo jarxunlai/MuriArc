@@ -29,7 +29,11 @@ const routes: RouteRecordRaw[] = [
   { path: '/admin/ai', name: 'ai-admin', component: () => import('@/views/AiAdminView.vue'), meta: { title: 'AI 管理', section: '管理与工具' } },
   { path: '/settings', name: 'settings', component: () => import('@/views/SettingsView.vue'), meta: { title: '设置' } },
   { path: '/members', name: 'members', component: () => import('@/views/MembersView.vue'), meta: { title: '成员管理', section: '管理与工具' } },
-  { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue'), meta: { title: '登录', authShell: true } },
+  { path: '/login', name: 'login', meta: { title: '登录', authShell: true },
+    ...(import.meta.env.VITE_MURIARC_PERSONAL === 'true'
+      ? { component: () => import('@/views/PersonalLoginView.vue'),
+          props: (route) => ({ afterLogin: safeRedirect(route.query.redirect) }) }
+      : { component: () => import('@/views/LoginView.vue') }) },
   { path: '/change-password', name: 'change-password', component: () => import('@/views/ChangePasswordView.vue'), meta: { title: '修改密码', authShell: true } },
   { path: '/welcome', name: 'local-welcome', component: () => import('@/views/LocalWelcomeView.vue'), meta: { title: '进入本地空间', authShell: true } },
   { path: '/:pathMatch(.*)*', redirect: '/cages' },

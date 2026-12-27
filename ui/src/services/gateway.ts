@@ -2376,7 +2376,7 @@ interface RemoteRequestOptions {
 
 export class RemoteHttpGateway implements MuriArcGateway {
   readonly mode = 'remote' as const
-  readonly displayName = '共享实验室'
+  readonly displayName = import.meta.env.VITE_MURIARC_PERSONAL === 'true' ? '本机个人空间' : '共享实验室'
   private readonly baseUrl: string
   private readonly fetchRequest: typeof globalThis.fetch
   private readonly onUnauthorized: () => void

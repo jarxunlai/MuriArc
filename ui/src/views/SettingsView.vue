@@ -29,6 +29,7 @@ import {
   ShieldCheck,
 } from '@lucide/vue'
 import { branding } from '@/branding'
+import { personalMode } from '@/services/personalSync'
 import { currentAuthSession, currentRuntimeCapabilities, gateway } from '@/services/gateway'
 import type {
   DesktopUpdateStatus,
@@ -380,18 +381,22 @@ onMounted(() => {
       <div class="settings-content">
         <template v-if="active === 'workspace'">
           <div class="section-heading"><h2>工作空间</h2><p>{{ canManageWorkspace ? '操作者名称用于标记事件和审计记录。' : '这里显示当前工作空间的连接方式。' }}</p></div>
-          <n-alert v-if="!canManageWorkspace" type="info" :bordered="false" class="availability-alert">共享实验室的账号资料在“账号与安全”中管理；实验室名称由管理员维护。</n-alert>
+          <n-alert v-if="personalMode" type="info" :bordered="false" class="availability-alert">桌面窗口和浏览器共用这台电脑的数据。保存后，另一个窗口会自动更新。</n-alert>
+          <n-alert v-else-if="!canManageWorkspace" type="info" :bordered="false" class="availability-alert">共享实验室的账号资料在“账号与安全”中管理；实验室名称由管理员维护。</n-alert>
           <n-form v-if="canManageWorkspace" label-placement="top" class="settings-form" :disabled="loadingWorkspace">
             <n-form-item label="操作者名称"><n-input v-model:value="workspace.operatorName" maxlength="128" /></n-form-item>
             <n-form-item label="实验室显示名称"><n-input v-model:value="workspace.labName" maxlength="128" /></n-form-item>
           </n-form>
-          <div class="mode-info"><span class="status-dot" /><div><strong>{{ gateway.displayName }}</strong><span>{{ gateway.mode === 'local' ? '动物资料保存在本机。' : '当前使用共享实验室服务。' }}</span></div></div>
+          <div class="mode-info"><span class="status-dot" /><div><strong>{{ gateway.displayName }}</strong><span>{{ personalMode || gateway.mode === 'local' ? '动物资料保存在本机。' : '当前使用共享实验室服务。' }}</span></div></div>
           <n-button type="primary" v-if="canManageWorkspace" :loading="savingWorkspace || loadingWorkspace" @click="saveWorkspace"><template #icon><Save :size="16" /></template>保存设置</n-button>
         </template>
 
         <template v-else-if="active === 'account'">
-          <div class="section-heading"><h2>账号与安全</h2><p>管理当前操作者资料与登录凭据。</p></div>
-          <n-alert v-if="gateway.mode === 'local'" type="info" :bordered="false" class="availability-alert">
+          <div class="section-heading"><h2>账号与安全</h2><p>{{ personalMode ? '个人空间使用当前 Windows 用户身份。' : '管理当前操作者资料与登录凭据。' }}</p></div>
+          <n-alert v-if="personalMode" type="info" :bordered="false" class="availability-alert">
+            同一 Windows 用户可以直接打开个人空间。离开电脑时请锁屏。敏感操作如需再次验证，请在桌面窗口点击“敏感操作验证”。
+          </n-alert>
+          <n-alert v-else-if="gateway.mode === 'local'" type="info" :bordered="false" class="availability-alert">
             Desktop 本地空间不建立密码或认证表。进入本地空间只是无密码欢迎步骤，不是安全锁；操作者名称可在“工作空间”中修改。
           </n-alert>
           <n-alert v-else-if="!accountAvailable" type="warning" :bordered="false" class="availability-alert">当前 Server 出口未提供账号安全接口。</n-alert>
@@ -571,7 +576,7 @@ onMounted(() => {
           <n-alert v-if="gateway.mode === 'local'" type="info" :bordered="false" title="本地个人模式">本地版使用操作者资料而非完整账号体系；共享 Server 会额外实施角色与项目权限。</n-alert>
           <n-alert v-else type="info" :bordered="false" title="共享实验室模式">服务器按账号角色和项目权限限制访问；外部访问令牌可以撤销。</n-alert>
           <div class="policy-list"><div><ShieldCheck :size="18" /><span><strong>AI 写入保护</strong>写入前先展示变更内容，科研测量先保存为草稿。</span></div><div><ShieldCheck :size="18" /><span><strong>冲突阻断</strong>标识相同但内容不同的记录不会被自动覆盖。</span></div><div><ShieldCheck :size="18" /><span><strong>来源留痕</strong>人工录入、导入和 AI 生成的数据均保留来源记录。</span></div></div>
-          <div v-if="gateway.logout" class="session-actions"><div><strong>共享 Server 会话</strong><span>退出会结束当前浏览器的登录状态。</span></div><n-button secondary :loading="loggingOut" @click="logout">退出登录</n-button></div>
+          <div v-if="!personalMode && gateway.logout" class="session-actions"><div><strong>共享 Server 会话</strong><span>退出会结束当前浏览器的登录状态。</span></div><n-button secondary :loading="loggingOut" @click="logout">退出登录</n-button></div>
         </template>
 
         <template v-else>

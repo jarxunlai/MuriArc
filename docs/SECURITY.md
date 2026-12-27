@@ -12,6 +12,10 @@ Treat browser input, uploaded files, REST/MCP clients, model output, Provider re
 
 Desktop's passwordless local entry is only operator confirmation within a trusted OS account. Server is the account-security edition and requires authenticated, scoped access.
 
+Windows Personal opts into a separate local Server entry. The launcher requires its fixed loopback address, Private profile and disabled external API. The server checks the exact Host and Origin, same-origin browser headers and the Windows user SID and session number of the direct TCP client. An unverifiable client is denied. Ordinary shared servers do not mount this entry. Invitation registration is unavailable in Personal.
+
+The server creates or resumes a regular session for the configured owner. The deployment password never goes to the page. Authorization, CSRF, audit, signing and sensitive-action verification still apply. An unlocked Windows session is trusted, so lock the computer when away. Live notices contain only a sequence, category and temporary window identifier. Clients reread records through the same authorized endpoints.
+
 ## Server identity and sessions
 
 - Passwords are stored as Argon2id PHC hashes; plaintext passwords and hashes are never returned through administration APIs.

@@ -27,7 +27,7 @@ Use `Ctrl+K` or `Cmd+K` to find a page, register consecutive animals or paste a 
 
 | Entry | Use it when | Start here |
 | --- | --- | --- |
-| **Windows Personal preview** | Start empty and use the same saved records in a desktop window and the browser on one PC | [Start, sign in and back up](docs/PERSONAL_WINDOWS.md). Unsigned, for synthetic data only |
+| **Windows Personal preview** | Open a desktop window and browser under one Windows account with live updates | [Start, sync and back up](docs/PERSONAL_WINDOWS.md). Unsigned, for synthetic data only |
 | **Native web preview** | Evaluate a fresh or synthetic lab in a browser on Windows x64 or Linux | [Install, run and check](docs/NATIVE_WEB.md) |
 | **Windows Desktop Tester** | One researcher wants a local Windows app with synthetic standard-v1 data | [Download Windows Tester](https://github.com/jarxunlai/MuriArc/releases/tag/tester-v1.0.0-standard-v1-fd6f4c3e25df) and read [Configuration](docs/CONFIGURATION.md#3-windows-desktop-first-start) |
 | **Existing Server Docker Tester** | Maintain an existing container evaluation | [Find the latest Server Tester prerelease](https://github.com/jarxunlai/MuriArc/releases) and read [Configuration](docs/CONFIGURATION.md#4-server-docker-prerequisites) |

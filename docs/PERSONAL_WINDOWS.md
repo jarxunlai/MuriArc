@@ -2,7 +2,7 @@
 
 > English | [简体中文](PERSONAL_WINDOWS_cn.md)
 
-Use one set of records and attachments from a desktop window and a browser on the same PC. Save in one window and refresh the other to see changes. Sessions, selected views and unsaved forms stay separate. There is no live synchronization.
+Open the desktop window and local browser directly under the same Windows account. Both use the same database and attachment store. The other window updates automatically after each successful save.
 
 **Unsigned development preview for synthetic data only.** Use a trusted Windows account. Keep real research data and personal keys out of this build. Keep both ports private.
 
@@ -10,9 +10,17 @@ Use one set of records and attachments from a desktop window and a browser on th
 
 1. Use Windows 10 or 11 x64 with .NET Framework 4.8 and the Microsoft Edge WebView2 Runtime. The package includes the database and application programs. No separate Docker, PostgreSQL or Python installation is required. Setup and local record keeping work offline.
 2. Verify the ZIP SHA-256, then extract the entire folder to a permanent location on a local fixed drive. Keep the original program path and files after the first start.
-3. Double-click MuriArc.exe. The first run starts an empty database. On the sign-in screen use the leftmost toolbar button for the generated account. View credentials only in the private console. Press Enter to close it.
-4. The third toolbar button opens the same instance in your default browser. You can also run MuriArc.exe --browser, followed by MuriArc.exe --access to see the login in a private console. Sign in separately with the same account. Keep the exact URL http://127.0.0.23:18723/ in the browser.
-5. Add a synthetic cage, then refresh the other window to check it. If both views edit the same record and a revision conflict occurs, reload before editing again.
+3. Double-click MuriArc.exe to enter your personal workspace without entering credentials. The first run creates an empty database.
+4. Use the third toolbar button or run MuriArc.exe --browser to open the same instance in your default browser. While the service is running, you can visit http://127.0.0.23:18723/ directly. Keep this exact host.
+5. Add a synthetic cage on the desktop and watch it appear in the browser. Repeat in the opposite direction without refreshing.
+
+## Live updates and access
+
+Only saved records are shared. Unsubmitted forms, filters and navigation remain local to each window. Some views defer changes until editing finishes. If both windows edit a record and a revision conflict occurs, review the latest version before resubmitting.
+
+At desktop width the top bar shows connection status. Open pages retry after a disconnect and read fresh data when the service returns. Failed writes are never resubmitted automatically. Start the service from either packaged entry if it is stopped.
+
+Anyone using this unlocked Windows session can enter the workspace. Lock the PC when away. Sensitive actions still require their usual confirmation. For a password check use the leftmost toolbar button or MuriArc.exe --access in a private environment. Never share that console or its contents.
 
 ## Shutdown and backups
 
@@ -44,4 +52,4 @@ Open PowerShell in the program directory. Choose a new dedicated location and pa
 
 Use a Windows x64 worktree with Rust, Node, pnpm 11.5.0, Python 3.12+ and an external CARGO_TARGET_DIR. Run Python with scripts/package_personal_windows.py --output D:\Build\MuriArc-Personal --cache D:\Build\Downloads . The output directory must be new. The builder checks pinned SHA-256 values for distribution dependencies. The first build needs network access or a populated download cache. Integrity checks do not replace release signing.
 
-With Playwright Chromium installed, run Python with scripts/check_personal_windows.py --archive D:\Build\MuriArc-Personal.zip --output D:\Build\NewCheck . Use a trusted build from this worktree and a new directory. The test starts the original launcher, then builds a separate debugging window in the verification copy to exercise independent sessions, two-way writes and restart persistence. Keep the retained test data private and never distribute the test copy.
+With Playwright Chromium installed, run Python with scripts/check_personal_windows.py --archive D:\Build\MuriArc-Personal.zip --output D:\Build\NewCheck . Use a trusted build from this worktree and a new directory. The test starts the original launcher, then builds a separate debugging window in the verification copy to verify automatic entry, rejection of untrusted origins, live two-way updates, unsaved forms, attachments and recovery after restart. Keep the retained test data private and never distribute the test copy.

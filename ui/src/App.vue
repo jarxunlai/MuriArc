@@ -4,6 +4,7 @@ import { dateZhCN, NConfigProvider, NMessageProvider, zhCN } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
 import { branding } from './branding'
 import { themeOverrides } from '@/styles/theme'
+import { personalMode } from '@/services/personalSync'
 
 // Anonymous entry needs only the login form. Navigation, the registry controls
 // and the assistant are loaded after the route guards resolve the session.
@@ -24,7 +25,8 @@ function reconnect() { window.location.reload() }
       <main v-if="!route.matched.length" class="startup" role="status">
         <img :src="branding.logoMarkPath" alt="" width="44" height="44">
         <strong>{{ branding.productName }}</strong>
-        <span>{{ startupFailed ? '暂时无法打开工作台，请检查服务和网络连接。' : '正在连接工作台…' }}</span>
+        <span v-if="startupFailed && personalMode">请用启动个人版的 Windows 账号打开本机地址，并确认服务正在运行。</span>
+        <span v-else>{{ startupFailed ? '暂时无法打开工作台，请检查服务和网络连接。' : '正在连接工作台…' }}</span>
         <button v-if="startupFailed" type="button" @click="reconnect">重新连接</button>
       </main>
       <div v-else-if="route.meta.authShell" class="auth-shell"><router-view /></div>

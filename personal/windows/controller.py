@@ -95,6 +95,7 @@ def control(action: str, home: Path) -> None:
     if action not in ("start", "stop", "check", "show-access"):
         raise Refusal(10)
     native.HOST = HOST
+    native.PERSONAL_WINDOWS = True
     home = validate_home(home)
     if not home.exists():
         if action != "start":
@@ -117,10 +118,8 @@ def control(action: str, home: Path) -> None:
         elif action == "show-access":
             if not sys.stdin.isatty() or not sys.stdout.isatty():
                 raise Refusal(14)
-            print("MuriArc   |   个人版预览   |   请勿分享此窗口或截图\n")
-            print(f"本机地址    {lab.access_location()}")
-            print(f"登录邮箱    {lab.cfg['email']}")
-            print(f"登录密码    {lab.cfg['root_password']}")
+            print("MuriArc   |   仅用于需要再次验证的敏感操作，请勿分享此窗口或截图\n")
+            print(f"验证密码    {lab.cfg['root_password']}")
         else:
             native.verify_bundle()
             if action == "start":
@@ -139,7 +138,7 @@ def main(args: list[str]) -> int:
         if action == "show-access":
             control(action, Path(location))
             # Do not keep the lifetime lock while the user reads the console.
-            input("\n两个入口使用同一账号，分别登录。按回车关闭此窗口。")
+            input("\n日常打开无需密码。按回车关闭此窗口。")
         else:
             with contextlib.redirect_stdout(None):
                 control(action, Path(location))

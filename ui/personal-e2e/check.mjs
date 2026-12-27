@@ -64,23 +64,22 @@ async function launchDesktop() {
   throw new Error('Personal desktop did not open its WebView2 window')
 }
 
-async function login(page) {
+async function expectOpen(page) {
   const cfg = config()
   if (cfg.demo !== false || cfg.port !== 18723 || cfg.db_port !== 55723 ||
       cfg.bundle !== join(runtime, 'web') || new URL(page.url()).origin !== origin) {
-    throw new Error('Refusing unexpected deployment')
+    throw new Error('Unexpected personal deployment')
   }
-  await expect(page.getByRole('heading', { name: '登录个人空间' })).toBeVisible(wait)
-  // Keep synthetic credentials out of reports, screenshot frames and action descriptions.
-  await page.evaluate(([email, pass]) => {
-    for (const [field, value] of [['username', email], ['current-password', pass]]) {
-      const box = document.querySelector('input[autocomplete="' + field + '"]')
-      box.value = value
-      box.dispatchEvent(new Event('input', { bubbles: true }))
-    }
-  }, [cfg.email, cfg.root_password])
-  await button(page, '登录').click()
   await expect(view(page)).toBeVisible(wait)
+  await expect(page.locator('input[autocomplete="current-password"]')).toHaveCount(0)
+  await expect(page.locator('.personal-sync')).toHaveAttribute('data-state', 'live', wait)
+  await page.evaluate(() => { window.sameDocument = true })
+}
+
+async function seen(page, receiver, label, since) {
+  await expect(rows(page).filter({ hasText: label })).toBeVisible({ timeout: 4000 })
+  expect(await page.evaluate(() => window.sameDocument)).toBe(true)
+  console.log('PASS live save to ' + receiver + ' in ' + (Date.now() - since) + ' ms including submit')
 }
 
 async function createCage(page, label) {
@@ -88,8 +87,10 @@ async function createCage(page, label) {
   const modal = page.getByRole('dialog').last()
   const fields = modal.locator('input')
   for (const [i, value] of [label, '合成测试区', 'R1'].entries()) await fields.nth(i).fill(value)
+  const started = Date.now()
   await button(modal, '创建笼位').click()
   await expect(rows(page).filter({ hasText: label })).toBeVisible(wait)
+  return started
 }
 
 const animalCode = 'PERSONAL-003'
@@ -102,7 +103,9 @@ async function openAnimal(page) {
   return drawer
 }
 
-async function addRecord(page) {
+async function addRecord(page, receiver) {
+  await receiver.goto(origin + '/#/animals')
+  await expect(button(receiver, '新增小鼠')).toBeVisible(wait)
   await page.goto(origin + '/#/animals')
   await button(page, '新增小鼠').click()
   const modal = page.locator('.registration-dialog')
@@ -110,16 +113,21 @@ async function addRecord(page) {
   await modal.getByPlaceholder('例如 C57BL/6J').fill('合成品系')
   await button(modal, '登记小鼠').click()
   await expect(modal).toBeHidden(wait)
+  const other = await openAnimal(receiver)
+  await other.locator('.n-tabs-tab').filter({ hasText: '附件' }).click()
   const drawer = await openAnimal(page)
   await drawer.locator('.n-tabs-tab').filter({ hasText: '附件' }).click()
   await expect(button(drawer, '上传附件')).toBeEnabled(wait)
   await page.locator('input.visually-hidden[type=file]').setInputFiles(file)
   await expect(drawer.locator('.attachment-row')).toContainText(file.name, wait)
+  await expect(other.locator('.attachment-row')).toContainText(file.name, { timeout: 4000 })
+  expect(await receiver.evaluate(() => window.sameDocument)).toBe(true)
+  console.log('PASS new animal and attachment pushed into open browser drawer')
 }
 
-async function readRecord(page) {
-  await page.goto(origin + '/#/animals')
-  const drawer = await openAnimal(page)
+async function readRecord(page, alreadyOpen = false) {
+  if (!alreadyOpen) await page.goto(origin + '/#/animals')
+  const drawer = alreadyOpen ? page.locator('.n-drawer') : await openAnimal(page)
   await drawer.locator('.n-tabs-tab').filter({ hasText: '审计' }).click()
   await expect(drawer.locator('.audit-list article').first()).toContainText(/revision \d+/, wait)
   await drawer.locator('.n-tabs-tab').filter({ hasText: '附件' }).click()
@@ -137,6 +145,30 @@ async function capture(page, file) {
   await page.evaluate(() => document.fonts.ready)
   expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
   await page.screenshot({ path: join(dirname(home), file + '.png'), animations: 'disabled' })
+}
+
+async function verifyExperiments(web, desktopPage) {
+  await Promise.all([web, desktopPage].map(p => p.goto(origin + '/#/experiments')))
+  await expect(button(desktopPage, '创建实验')).toBeVisible(wait)
+  const dialog = web.getByRole('dialog').last()
+  const field = name => dialog.locator('.n-form-item')
+    .filter({ has: web.locator('.n-form-item-label').filter({ hasText: name }) }).first().locator('input').first()
+  await button(web, '创建实验').click()
+  await button(dialog, '新建项目').click()
+  await field('项目名称').fill('个人同步测试')
+  await button(dialog, '创建项目').click()
+  await expect(desktopPage.getByTestId('project-switcher')).toBeAttached({ timeout: 5000 })
+  await button(dialog, '新建模板').click()
+  await field('模板名称').fill('合成记录模板')
+  await button(dialog, '创建并发布').click()
+  await field('实验名称').fill('双窗口实验')
+  await button(dialog, '创建实验').click()
+  await expect(web.getByRole('heading', { name: '双窗口实验' })).toBeVisible(wait)
+  await expect(desktopPage.locator('.experiment-card').filter({ hasText: '双窗口实验' })).toBeVisible({ timeout: 5000 })
+  expect(await desktopPage.evaluate(() => window.sameDocument)).toBe(true)
+  await capture(desktopPage, 'desktop-experiment')
+  await web.goto(origin + '/#/cages')
+  console.log('PASS browser project and experiment reached the desktop list without navigating or reloading it')
 }
 
 async function closeDesktop() {
@@ -160,17 +192,15 @@ try {
   const owner = config().user_id
   control('start')
   expect(serverId()).toBe(first)
-  await expect(client.getByRole('heading', { name: '登录个人空间' })).toBeVisible(wait)
-  await capture(client, 'desktop-sign-in')
+  await expectOpen(client)
+  await capture(client, 'desktop-open')
   browser = await chromium.launch()
-  const web = await browser.newPage({ viewport: { width: 375, height: 812 } })
+  const web = await browser.newPage({ viewport: { width: 1280, height: 828 } })
   web.setDefaultTimeout(15000)
   await web.goto(origin)
-  await expect(web.getByRole('heading', { name: '登录个人空间' })).toBeVisible(wait)
-  await capture(web, 'browser-sign-in')
-  await web.setViewportSize({ width: 1280, height: 828 })
-  await login(client)
-  await login(web)
+  await expectOpen(web)
+  await capture(web, 'browser-open')
+  console.log('PASS both windows enter without credentials')
   const desktopCookies = await client.context().cookies(origin)
   const browserCookies = await web.context().cookies(origin)
   const session = desktopCookies.find(c => c.httpOnly && c.sameSite === 'Strict')
@@ -179,21 +209,25 @@ try {
     throw new Error('Sessions are not independent')
   }
   await expect(rows(client)).toHaveCount(0)
-  await createCage(client, 'DESK-001')
-  await web.reload()
-  await expect(rows(web).filter({ hasText: 'DESK-001' })).toBeVisible(wait)
-  await createCage(web, 'WEB-002')
-  await client.reload()
-  await expect(rows(client).filter({ hasText: 'WEB-002' })).toBeVisible(wait)
+  await button(web, '新增笼位').click()
+  const modal = web.getByRole('dialog').last()
+  const unsaved = modal.locator('input').first()
+  await unsaved.fill('UNSAVED')
+  await seen(web, 'browser', 'DESK-001', await createCage(client, 'DESK-001'))
+  await expect(unsaved).toHaveValue('UNSAVED')
+  await button(modal, '取消').click()
+  await expect(modal).toBeHidden(wait)
+  console.log('PASS remote save preserved an unsaved form')
+  await seen(client, 'desktop', 'WEB-002', await createCage(web, 'WEB-002'))
   await capture(client, 'desktop-shared')
   await capture(web, 'browser-shared')
-  console.log('PASS two separate sign-ins, empty initial workspace, desktop to browser and browser to desktop')
-  await addRecord(client)
-  await readRecord(web)
+  console.log('PASS isolated automatic sessions and two-way updates without reload')
+  await addRecord(client, web)
+  await readRecord(web, true)
   console.log('PASS desktop animal record, browser audit and identical attachment bytes')
+  await verifyExperiments(web, client)
   await closeDesktop()
   control('check')
-  await web.reload()
   await expect(rows(web)).toHaveCount(2, wait)
   await expect(web.locator('.unassigned-card')).toContainText(animalCode, wait)
   console.log('PASS closing the desktop leaves the browser working')
@@ -201,12 +235,21 @@ try {
   if (await fetch(origin + '/readyz').catch(() => null)) throw new Error('Server still running')
   control('start')
   if (serverId() === first || config().user_id !== owner) throw new Error('Unexpected restart identity')
-  await web.reload()
+  await expect(web.locator('.personal-sync')).toHaveAttribute('data-state', 'live', wait)
+  expect(await web.evaluate(() => window.sameDocument)).toBe(true)
   await expect(rows(web)).toHaveCount(2, wait)
   await expect(rows(web).filter({ hasText: 'DESK-001' })).toBeVisible()
   await expect(rows(web).filter({ hasText: 'WEB-002' })).toBeVisible()
   await expect(web.locator('.unassigned-card')).toContainText(animalCode, wait)
   await readRecord(web)
+  const nextClient = await browser.newPage({ viewport: { width: 1280, height: 820 } })
+  await nextClient.goto(origin)
+  await expectOpen(nextClient)
+  await seen(web, 'reconnected browser', 'RESTART-004', await createCage(nextClient, 'RESTART-004'))
+  const denied = await web.evaluate(async () =>
+    (await fetch('/api/v1/cages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status)
+  expect(denied).toBe(403)
+  console.log('PASS live sync resumed after restart and a write without CSRF was rejected')
   console.log('PASS full restart and readback from the same personal database')
 } finally {
   await closeDesktop()

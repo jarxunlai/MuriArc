@@ -28,7 +28,8 @@ class PersonalTests(unittest.TestCase):
         self.bundle.mkdir(parents=True)
         self.pg = self.runtime / "pgsql/bin"
         for module, key, value in ((controller, "RUNTIME", self.runtime), (controller, "PG_BIN", self.pg),
-                                   (native, "BUNDLE", self.bundle), (native, "HOST", native.HOST)):
+                                   (native, "BUNDLE", self.bundle), (native, "HOST", native.HOST),
+                                   (native, "PERSONAL_WINDOWS", False)):
             change = patch.object(module, key, value)
             change.start()
             self.addCleanup(change.stop)
@@ -53,6 +54,7 @@ class PersonalTests(unittest.TestCase):
             self.assertEqual(folder, self.home)
             self.assertEqual(args.pg_bin, self.pg)
             self.assertFalse(args.demo or args.secure_cookie or args.download_postgres)
+            self.assertIs(native.PERSONAL_WINDOWS, True)
             self.assertEqual(native.HOST, "127.0.0.23")
             self.assertNotEqual(args.port, args.db_port)
             self.home.mkdir()
@@ -130,3 +132,14 @@ class PersonalTests(unittest.TestCase):
             result.stdout = "合成".encode("utf8")
             self.assertEqual(lab.sql("SELECT 1"), "合成")
             self.assertEqual(run.call_args.kwargs["env"]["PGCLIENTENCODING"], "UTF8")
+
+    def test_only_the_running_personal_controller_enables_direct_entry(self):
+        lab = native.WebLab(self.home, {**self.cfg, "owner_password": "fixture", "app_password": "fixture",
+                                        "lab_id": "lab", "user_id": "owner", "email": "example.invalid",
+                                        "root_password": "fixture"})
+        key = "MURIARC_PERSONAL_WINDOWS"
+        with patch.dict("os.environ", {key: "1"}):
+            self.assertNotIn(key, lab.server_env())
+            with patch.object(native, "PERSONAL_WINDOWS", True):
+                self.assertNotIn(key, lab.server_env(bootstrap=True))
+                self.assertEqual(lab.server_env()[key], "1")

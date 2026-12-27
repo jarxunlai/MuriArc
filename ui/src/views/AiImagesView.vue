@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { isPrivateImageType, privateImageAccept } from '@/domain/aiFiles'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ImagePlus, Images, ScanSearch, ShieldCheck } from '@lucide/vue'
@@ -107,10 +108,12 @@ function statusLabel(status: string) {
   }[status] ?? status
 }
 
-onMounted(async () => {
+async function refreshImages() {
   projects.value = await gateway.listProjects()
   await load()
-})
+}
+usePersonalRefresh(refreshImages, () => busy.value, ['ai', 'projects'])
+onMounted(refreshImages)
 onUnmounted(releaseLocalPreviews)
 </script>
 

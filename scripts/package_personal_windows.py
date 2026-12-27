@@ -127,7 +127,7 @@ def build(destination: Path, cache: Path):
             os.environ["VITE_MURIARC_PERSONAL"] = previous
     runtime_files(output, cache)
     compile_launcher(output)
-    for name, option in (("在浏览器打开", "browser"), ("查看登录信息", "access"), ("停止服务", "stop")):
+    for name, option in (("在浏览器打开", "browser"), ("敏感操作验证", "access"), ("停止服务", "stop")):
         (output / f"{name}.cmd").write_bytes(
             f'@echo off\r\nstart "" "%~dp0MuriArc.exe" --{option}\r\n'.encode("ascii"))
     for name, suffix, heading in (("使用说明", "_cn", "开发构建"), ("Instructions", "", "Developer build")):

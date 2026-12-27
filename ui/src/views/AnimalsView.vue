@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { computed, h, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Download, FileImage, Link2, Plus, Search, Upload } from '@lucide/vue'
 import {
@@ -410,27 +411,32 @@ watch([detail, detailTab, projectId], ([record, tab]) => {
   if (record && tab === 'genotypes' && selected.value) void loadGenetics(selected.value.id)
 }, { flush: 'sync' })
 
-async function hydrateSelected(animal: Animal) {
+async function hydrateSelected(animal: Animal, background = false) {
   const request = ++detailRequest
   selected.value = animal
-  detail.value = null
+  if (!background) detail.value = null
   detailError.value = ''
-  detailLoading.value = true
+  detailLoading.value = !background
   try {
     const context = accessContext.value
     const record = gateway.getAnimalRecord
-      ? gateway.getAnimalRecord(animal.id, cages.value, context)
+      ? gateway.getAnimalRecord(animal.id, directRecord.value ? undefined : cages.value, context)
       : Promise.all([
           gateway.getAnimal(animal.id, context), gateway.getAnimalDetail(animal.id, context),
         ]).then(([summary, detail]) => ({ summary, detail }))
-    const { summary, detail: result } = await record
+    const response = await record
+    const { summary, detail: result } = response
     if (request !== detailRequest || selected.value?.id !== animal.id) return
+    if (directRecord.value && 'cageNames' in response && response.cageNames instanceof Map) {
+      cages.value = new Map(response.cageNames)
+    }
     if (summary) {
       selected.value = summary
       const index = animals.value.findIndex((candidate) => candidate.id === summary.id)
       if (index >= 0) animals.value[index] = summary
     }
     detail.value = result
+    if (background) return
     attachmentProjectId.value = projectId.value
       ?? selectedProjectRefs.value[0]?.id
       ?? null
@@ -542,15 +548,15 @@ async function confirmProjectBatch() {
   }
 }
 
-async function load(afterWrite = false) {
+async function load(afterWrite = false, background = false) {
   const request = ++registryRequest
-  loading.value = true
+  if (!background) loading.value = true
   directFailure.value = ''
   const target = route.query.animal
   try {
     // For a link from a cage, the assistant or quick search, defer the list
     // until the user closes the record. Never show partial registry totals.
-    if (!afterWrite && typeof target === 'string' && target && gateway.getAnimalRecord) {
+    if (!background && !afterWrite && typeof target === 'string' && target && gateway.getAnimalRecord) {
       directRecord.value = true
       detailRequest++
       selected.value = null
@@ -918,6 +924,11 @@ function handleEntryAction(action: unknown) {
   void router.replace({ path: route.path, query })
 }
 watch(() => route.query.action, handleEntryAction)
+usePersonalRefresh(async () => {
+  if (!directRecord.value) await load(false, true)
+  if (selected.value) await hydrateSelected(selected.value, true)
+}, () => busy.value || loading.value || detailLoading.value || attachmentUploading.value
+  || showProjectBatch.value || showSampleCreate.value)
 onMounted(() => { void load(); handleEntryAction(route.query.action) })
 onBeforeUnmount(() => { registryRequest++; registrationVersion++; detailRequest++; resetGenetics() })
 </script>

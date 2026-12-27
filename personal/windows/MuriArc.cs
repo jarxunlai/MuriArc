@@ -76,7 +76,7 @@ internal sealed class PersonalWindow : Form
         status.Text = "仅此电脑   ·   仅限合成数据试用";
         bar.Controls.Add(status);
         bar.Controls.Add(actions);
-        AddAction("查看登录信息", ShowAccess);
+        AddAction("敏感操作验证", ShowAccess);
         refresh = AddAction("刷新", delegate { web.Reload(); });
         refresh.Enabled = false;
         AddAction("在浏览器打开", async delegate
@@ -101,7 +101,7 @@ internal sealed class PersonalWindow : Form
             if (mode == "stop") Stop(null, EventArgs.Empty);
             else if (mode == "access")
             {
-                SetBusy(true, "请在私密终端查看本机登录信息。");
+                SetBusy(true, "请在私密终端查看敏感操作的验证密码。");
                 await Run("show-access");
                 SetBusy(false, "");
                 Close();

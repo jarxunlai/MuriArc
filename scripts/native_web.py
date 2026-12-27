@@ -29,6 +29,7 @@ BUNDLE = Path(__file__).resolve().parent
 WINDOWS = os.name == "nt"
 SUFFIX = ".exe" if WINDOWS else ""
 HOST = "127.0.0.1"
+PERSONAL_WINDOWS = False
 PG_URL = "https://get.enterprisedb.com/postgresql/postgresql-17.12-4-windows-x64-binaries.zip"
 PG_BYTES = 386_261_230
 PG_SHA256 = "a8cc32b7b87f849fe02f53a07a08f5f3fea1941bd607d347f1454e0502806a08"
@@ -346,6 +347,7 @@ class WebLab:
             "MURIARC_ATTACHMENT_ROOT": str(self.data / "attachments"),
             "MURIARC_UI_DIR": str(BUNDLE / "ui"),
             "MURIARC_BIND_ADDR": f"{HOST}:{self.port}",
+            **({"MURIARC_PERSONAL_WINDOWS": "1"} if PERSONAL_WINDOWS and not bootstrap else {}),
             "MURIARC_SESSION_COOKIE_SECURE": str(self.cfg.get("secure_cookie", False)).lower(),
             "MURIARC_DEPLOYMENT_PROFILE": "private",
             "MURIARC_EXTERNAL_API_ENABLED": "false",

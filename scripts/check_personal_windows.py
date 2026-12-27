@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from http.client import HTTPConnection
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +11,32 @@ import time
 import zipfile
 
 import package_personal_windows as package
+
+
+def verify_personal_boundary():
+    """Inspect only status codes. Never display a cookie or a session response."""
+    host = package.controller.HOST
+    port = package.controller.WEB_PORT
+    direct = {"Origin": f"http://{host}:{port}", "Sec-Fetch-Site": "same-origin",
+              "X-MuriArc-Personal": "open"}
+    for method, path, headers, expected in [
+        ("GET", "personal/changes", {}, 401),
+        ("GET", "animals", {}, 401),
+        ("POST", "auth/login", {}, 404),
+        ("POST", "auth/personal", {}, 403),
+        ("POST", "auth/personal", {**direct, "Origin": "https://example.invalid"}, 403),
+        ("POST", "auth/personal", {**direct, "Host": "localhost"}, 403),
+        ("POST", "auth/personal", {**direct, "X-Forwarded-For": host}, 403),
+    ]:
+        connection = HTTPConnection(host, port, timeout=5)
+        try:
+            connection.request(method, "/api/v1/" + path, headers=headers)
+            response = connection.getresponse()
+            if response.status != expected or response.getheader("Set-Cookie"):
+                raise SystemExit(f"Unexpected {method} {path} result ({response.status})")
+        finally:
+            connection.close()
+    print("PASS anonymous, cross-origin, alternate host and forwarded requests rejected", flush=True)
 
 
 def check(archive: Path, location: Path):
@@ -44,6 +71,7 @@ def check(archive: Path, location: Path):
                 raise SystemExit("Shipped window failed to initialize.")
             time.sleep(.5)
         control("check").check_returncode()
+        verify_personal_boundary()
         access = control("show-access")
         if access.returncode != 14 or access.stdout or access.stderr:
             raise SystemExit("Redirected login display was not refused silently.")

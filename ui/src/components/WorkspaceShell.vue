@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { connectPersonalSync, personalMode, syncState, usePersonalRefresh } from '@/services/personalSync'
 import { useMediaQuery } from '@vueuse/core'
 import { useRoute, useRouter } from 'vue-router'
 import {
@@ -28,6 +29,17 @@ import { routeViewKey } from '@/router/navigation'
 const demoPreview = import.meta.env.VITE_MURIARC_GATEWAY === 'demo'
 const route = useRoute()
 const router = useRouter()
+
+let disconnect: (() => void) | undefined
+onMounted(() => {
+  if (personalMode) disconnect = connectPersonalSync(() => gateway.renewPersonalSession!())
+})
+onUnmounted(() => disconnect?.())
+usePersonalRefresh(async () => {
+  const projects = await gateway.listProjects()
+  availableProjects.value = projects
+  if (currentProjectId.value && !projects.some(p => p.id === currentProjectId.value)) setCurrentProject()
+}, undefined, ['projects'])
 
 const labRegistryAvailable = computed(() => gateway.mode === 'local' || hasLabRegistryAccess())
 const animalItems = computed(() => [
@@ -67,7 +79,7 @@ const projectOptions = computed(() => [
   ...availableProjects.value.map((project) => ({ label: project.name, value: project.id })),
 ])
 const selectedProjectValue = computed(() => currentProjectId.value ?? LAB_REGISTRY)
-const operatorName = computed(() => gateway.mode === 'local'
+const operatorName = computed(() => personalMode ? '个人用户' : gateway.mode === 'local'
   ? '本地'
   : (currentAuthSession.value?.user.displayName || '共享用户'))
 const avatarInitial = computed(() => operatorName.value.trim().charAt(0) || '用')
@@ -155,7 +167,11 @@ async function changeProject(value: string) {
             :import-allowed="gateway.mode === 'local' || canImportData()" />
           <span v-if="demoPreview" class="demo-note">演示数据 · 刷新后还原</span>
           <div v-else class="topbar-meta">
-            <span class="connection">{{ gateway.displayName }}</span><template v-if="currentAuthSession"><span class="operator-name desktop-only">{{ operatorName }}</span><span class="avatar" :title="operatorName">{{ avatarInitial }}</span></template>
+            <span v-if="personalMode" class="connection personal-sync" :data-state="syncState" role="status">
+              {{ syncState === 'live' ? '本机实时同步' : syncState === 'connecting' ? '连接本机中' : '同步中断，正在重连' }}
+            </span>
+            <span v-else class="connection">{{ gateway.displayName }}</span>
+            <template v-if="currentAuthSession"><span class="operator-name desktop-only">{{ operatorName }}</span><span class="avatar" :title="operatorName">{{ avatarInitial }}</span></template>
           </div>
         </header>
 
@@ -191,6 +207,8 @@ async function changeProject(value: string) {
 </template>
 
 <style scoped>
+.personal-sync::before { content: ''; display:inline-block; width:7px; height:7px; border-radius:50%; margin-right:6px; background:var(--muri-warning); }
+.personal-sync[data-state="live"]::before { background:var(--muri-success); }
 .app-shell { display: flex; min-height: 100vh; background: var(--muri-bg); }
 .sidebar { position: fixed; z-index: 20; inset: 0 auto 0 0; display: flex; width: var(--muri-sidebar-width); flex-direction: column; border-right: 1px solid var(--muri-border); background: var(--muri-surface); }
 .brand { display: flex; align-items: center; gap: 10px; height: 76px; padding: 14px 17px; }

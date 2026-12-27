@@ -5,6 +5,7 @@ import { useRouter } from 'vue-router'
 import { gateway } from '@/services/gateway'
 import { currentAuthSession, currentProjectId } from '@/services/projectContext'
 import type { Animal } from '@/domain/models'
+import { usePersonalRefresh } from '@/services/personalSync'
 
 interface Destination {
   to: string
@@ -29,7 +30,9 @@ const searching = ref(false)
 const lookupError = ref('')
 const matches = ref<Animal[]>([])
 const term = computed(() => lookingUp.value ? query.value.trimStart().slice(1).trim() : '')
-watch([term, currentProjectId, () => currentAuthSession.value?.user.id], ([text, projectId], _, onCleanup) => {
+const lookupRevision = ref(0)
+usePersonalRefresh(() => { if (term.value && dialog.value?.open) lookupRevision.value++ })
+watch([term, currentProjectId, () => currentAuthSession.value?.user.id, lookupRevision], ([text, projectId], _, onCleanup) => {
   matches.value = []
   lookupError.value = ''
   searching.value = false

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { computed, onMounted, reactive, ref } from 'vue'
 import {
   NAlert,
@@ -29,6 +30,8 @@ const policySaving = ref(false)
 const endpointSaving = ref(false)
 const diagnostics = ref<AiDiagnostics>()
 const settings = ref<AiLabSettings>()
+const savedPolicy = ref('')
+const policyChanged = computed(() => !!settings.value && JSON.stringify(settings.value) !== savedPolicy.value)
 const endpoints = ref<AiProviderEndpoint[]>([])
 const presets = ref<AiProviderPreset[]>([])
 const editingId = ref<string>()
@@ -77,7 +80,10 @@ async function load() {
       gateway.listAiProviderPresets?.(),
     ])
     diagnostics.value = loadedDiagnostics
-    settings.value = loadedSettings
+    if (!policyChanged.value) {
+      settings.value = loadedSettings
+      savedPolicy.value = JSON.stringify(loadedSettings)
+    }
     endpoints.value = loadedEndpoints ?? []
     presets.value = loadedPresets ?? []
   } catch (error) {
@@ -97,6 +103,7 @@ async function savePolicy() {
       customUrlApprovalRequired: settings.value.customUrlApprovalRequired,
       maxAutonomyMode: settings.value.maxAutonomyMode,
     })
+    savedPolicy.value = JSON.stringify(settings.value)
     msg.success('实验室 AI 策略已保存')
   } catch (error) {
     msg.error(`保存策略失败：${errorMessage(error)}`)
@@ -158,6 +165,7 @@ async function disableEndpoint(endpoint: AiProviderEndpoint) {
   }
 }
 
+usePersonalRefresh(load, () => loading.value || policySaving.value || endpointSaving.value || policyChanged.value, ['ai'])
 onMounted(load)
 </script>
 

@@ -1,3 +1,4 @@
+import { personalMode, personalWindowId } from './personalSync'
 import { invoke } from '@tauri-apps/api/core'
 import type { MuriArcGateway } from './gateway'
 import { DemoGateway, LocalTauriGateway, RemoteHttpGateway } from './gateway'
@@ -344,7 +345,7 @@ export class RemoteDataGateway implements MuriArcDataGateway {
   }
 
   private async ensureCsrf(): Promise<string> {
-    if (this.csrfToken) return this.csrfToken
+    if (this.csrfToken && !personalMode) return this.csrfToken
     const response = await this.fetchRequest(`${this.baseUrl}/auth/csrf`, {
       credentials: 'include',
       headers: { Accept: 'application/json' },
@@ -359,6 +360,7 @@ export class RemoteDataGateway implements MuriArcDataGateway {
 
   private async json<T>(path: string, init: RequestInit = {}, csrf = true): Promise<T> {
     const headers = new Headers(init.headers)
+    if (csrf && personalMode) headers.set('X-MuriArc-Window', personalWindowId)
     headers.set('Accept', 'application/json')
     if (init.body && !(init.body instanceof Blob)) headers.set('Content-Type', 'application/json')
     if (csrf) headers.set('X-CSRF-Token', await this.ensureCsrf())

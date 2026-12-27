@@ -303,14 +303,17 @@ class WebLab:
     def pg_running(self):
         return self.pg_ctl("status", check=False).returncode == 0
 
-    def sql(self, text, *, database=DATABASE, app=False):
+    def sql(self, text, *, database=DATABASE, app=False, native_path=False):
         user = PG_APP if app else PG_OWNER
+        # PostgreSQL on Windows returns data_directory in the ANSI code page.
+        # Preserve those bytes for this path probe only. Business SQL stays UTF-8.
+        windows_path = native_path and WINDOWS
         env = {**environment(), "PGPASSWORD": self.cfg["app_password" if app else "owner_password"],
-               "PGCONNECT_TIMEOUT": "5", "PGCLIENTENCODING": "UTF8"}
+               "PGCONNECT_TIMEOUT": "5", "PGCLIENTENCODING": "SQL_ASCII" if windows_path else "UTF8"}
         result = command([self.pg / ("psql" + SUFFIX), "-X", "-qAtw", "-v", "ON_ERROR_STOP=1",
                           "-h", HOST, "-p", self.db_port, "-U", user, "-d", database],
                          env=env, data=text.encode("utf-8"))
-        return result.stdout.decode("utf-8").strip()
+        return result.stdout.decode("mbcs" if windows_path else "utf-8").strip()
 
     def verify_schema(self, metadata):
         expected = metadata.get("postgres_migrations")
@@ -330,7 +333,7 @@ class WebLab:
         if not self.pg_running():
             require(available(self.db_port), "PostgreSQL port is occupied by another instance.")
             self.pg_ctl("-l", self.home / "postgres.log", "start", wait=180)
-        location = self.sql("SHOW data_directory", database="postgres")
+        location = self.sql("SHOW data_directory", database="postgres", native_path=True)
         require(Path(location).resolve() == self.cluster.resolve(), "Unexpected database instance.")
 
     def server_env(self, *, bootstrap=False):

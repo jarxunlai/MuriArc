@@ -12,6 +12,7 @@ The current Windows and Server Tester artifacts are unsigned test deliveries. Th
 
 | Need | Recommended runtime | Storage | Network | Delivery boundary |
 | --- | --- | --- | --- | --- |
+| One Windows PC, desktop window and browser with the same data | [Windows Personal preview](PERSONAL_WINDOWS.md) | Bundled PostgreSQL 17 and one private attachment store | This PC only | Unsigned preview for synthetic data, initially empty |
 | Local browser trial | [Native web preview](NATIVE_WEB.md) | Dedicated PostgreSQL 17, attachment and key directories | Loopback only by default | Unsigned source build for synthetic data |
 | Several devices on a trusted private network | Native web preview behind managed HTTPS | Same isolated instance, loopback database | Private LAN or VPN | Select secure cookies on first install. Keep the preview private |
 | One researcher on one trusted Windows account | Windows Desktop Tester | Local SQLite, attachments, and OS keyring | No Server required | Unsigned Tester; synthetic test data only |

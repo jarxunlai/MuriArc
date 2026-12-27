@@ -12,6 +12,7 @@
 
 | 需求 | 推荐形态 | 存储 | 网络 | 交付边界 |
 | --- | --- | --- | --- | --- |
+| 同一台 Windows 电脑上切换桌面窗口和浏览器 | [Windows 个人版预览](PERSONAL_WINDOWS_cn.md) | 内置 PostgreSQL 17，两个入口共用数据库和附件 | 仅本机 | 首次空库，未签名，仅限合成数据 |
 | 单机浏览器试用 | [原生网页预览包](NATIVE_WEB_cn.md) | 独立 PostgreSQL 17、附件和密钥目录 | 默认仅本机 | 从源码构建，未签名，仅限合成数据 |
 | 可信私网内多设备测试 | 原生网页服务加受管 HTTPS 反向代理 | 同一实例，数据库仅回环访问 | 私网或 VPN | 首次安装启用 Secure Cookie。禁止直接公开预览包 |
 | 单个可信 Windows 账号下由一位研究者使用 | Windows Desktop Tester | 本地 SQLite、附件与 OS keyring | 不需要 Server | 未签名 Tester；仅合成测试数据 |

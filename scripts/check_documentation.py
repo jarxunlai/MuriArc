@@ -19,6 +19,7 @@ PAIR_STEMS = (
     "docs/ENVIRONMENTS",
     "docs/DEPLOYMENT",
     "docs/NATIVE_WEB",
+    "docs/PERSONAL_WINDOWS",
     "docs/DESKTOP_DELIVERY",
     "docs/SERVER_DELIVERY",
     "docs/MIGRATION",

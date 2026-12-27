@@ -27,6 +27,7 @@ MuriArc 由 `jarxunlai` 独立开发和维护，工程实现由 AI 辅助。AI �
 
 | 入口 | 适用场景 | 从这里开始 |
 | --- | --- | --- |
+| **Windows 个人版预览** | 在一台电脑上切换桌面窗口和浏览器，空库起步，保存后两个入口都能查看 | [解压启动、登录和备份](docs/PERSONAL_WINDOWS_cn.md)，未签名，仅限合成数据 |
 | **本机网页预览包** | 在 Windows x64 或 Linux 用浏览器验收，空库或标准合成数据 | [原生安装、启停与检查](docs/NATIVE_WEB_cn.md) |
 | **Windows Desktop Tester** | 一位研究者在 Windows 本机使用，并携带 standard-v1 合成数据 | [下载 Windows Tester](https://github.com/jarxunlai/MuriArc/releases/tag/tester-v1.0.0-standard-v1-fd6f4c3e25df)，然后阅读[配置指南](docs/CONFIGURATION_cn.md#3-windows-desktop-首次使用) |
 | **既有 Server Docker Tester** | 维护已有容器测试环境 | [查找最新 Server Tester prerelease](https://github.com/jarxunlai/MuriArc/releases)，然后阅读[配置指南](docs/CONFIGURATION_cn.md#4-server-docker-前置条件) |

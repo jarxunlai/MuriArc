@@ -12,6 +12,12 @@ Treat browser input, uploaded files, REST/MCP clients, model output, Provider re
 
 Desktop's passwordless local entry is only operator confirmation within a trusted OS account. Server is the account-security edition and requires authenticated, scoped access.
 
+Windows Personal opts into a separate local Server entry. The launcher requires its fixed loopback address, Private profile and disabled external API. The server checks the exact Host and Origin, same-origin browser headers and the Windows user SID and session number of the direct TCP client. An unverifiable client is denied. Ordinary shared servers do not mount this entry. Invitation registration is unavailable in Personal.
+
+During compatible updates the fixed listener gets the client address and port from the browser socket. It passes that tuple over a loopback connection checked against private per-launch values. The worker verifies ownership of the original connection to the fixed address in the Windows TCP table. Forwarding headers are refused. A preflight probe carries no browser identity and cannot sign in. Keep the installation's process control files private.
+
+The server creates or resumes a regular session for the configured owner. The deployment password never goes to the page. Authorization, CSRF, audit, signing and sensitive-action verification still apply. An unlocked Windows session is trusted, so lock the computer when away. Live notices contain only a sequence, category and temporary window identifier. Clients reread records through the same authorized endpoints.
+
 ## Server identity and sessions
 
 - Passwords are stored as Argon2id PHC hashes; plaintext passwords and hashes are never returned through administration APIs.
@@ -80,6 +86,8 @@ Formal business writes keep actor, source, revision, timestamp, Audit, and relev
 Server technical access logs are separate from formal Audit/Provenance. Retention is count/day bounded and only Environment Root may preview policy changes or manually clean them. Formal Audit and Provenance are not subject to technical-log cleanup.
 
 ## Database and upgrade safety
+
+Native development previews use a separate preview trust root. Verify the bootstrap package independently before accepting its pinned public root metadata. GitHub Releases is used for discovery only. The client bounds metadata size, checks Ed25519 signatures, expiration, parent hashes, platform and version through the project's TUF verifier, then verifies the download length, SHA-256, inventory and runtime compatibility. Only M0 workers and web assets with unchanged storage identity can switch. Updates cannot rewrite the installed launcher, verifier, database tools or trust root. Protect the private installation directory and control files. Keep the offline publishing key outside Git and distribution folders. Never upload it. Preview signatures confer no formal release or acceptance status.
 
 Released migration files and checksums are immutable. Server/Desktop ordinary startup performs compatibility checks and does not silently migrate an existing stable database. Schema change, backup, isolated restore, Candidate verification, activation, and Write Lease changes belong to the upgrade control plane.
 

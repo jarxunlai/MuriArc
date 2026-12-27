@@ -20,6 +20,7 @@ import type {
 } from '@/domain/models'
 import { useAiAssistant } from '@/composables/useAiAssistant'
 import AiConversation from './AiConversation.vue'
+import { usePersonalRefresh } from '@/services/personalSync'
 
 withDefaults(defineProps<{ compact?: boolean }>(), { compact: false })
 
@@ -198,6 +199,21 @@ watch(searchQuery, (value) => {
       .catch((error) => toast.error(error instanceof Error ? error.message : '无法搜索会话'))
   }, 220)
 })
+
+// Leave an active composition, upload or approval alone. Resuming the same
+// conversation reads its persisted history without submitting a model request.
+const editing = () => ai.busy.value || ai.loadingConversations.value || ai.autonomyBusy.value
+  || ai.sourceUploading.value || !!renameTarget.value || ai.loadingEarlier.value
+usePersonalRefresh(async () => {
+  const current = ai.currentConversation.value
+  await Promise.all([ai.loadProjects(true), ai.refreshConversations(), ai.refreshDrafts()])
+  if (!current || current.id !== ai.conversationId.value || editing() || ai.composerDraft.value
+    || ai.stagedImages.value.length || ai.sources.value.length) return
+  const latest = ai.currentConversation.value
+  if (latest && (latest.revision !== current.revision || latest.updatedAt !== current.updatedAt)) {
+    await ai.openConversation(current.id)
+  }
+}, editing, ['ai', 'projects'])
 
 onMounted(async () => {
   try {

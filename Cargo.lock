@@ -2867,6 +2867,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -2939,6 +2940,7 @@ dependencies = [
  "libc",
  "muriarc-core",
  "muriarc-store-postgres",
+ "muriarc-store-sqlite",
  "ring",
  "serde",
  "serde_json",

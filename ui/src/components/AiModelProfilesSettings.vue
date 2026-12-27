@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import {
   NAlert,
@@ -302,6 +303,8 @@ async function load() {
     loading.value = false
   }
 }
+
+usePersonalRefresh(load, () => loading.value || saving.value || !!savingDefault.value || mode.value !== 'list', ['ai'])
 
 async function openProfile(profile: AiModelProfileView) {
   if (!gateway.getAiModelProfile) return

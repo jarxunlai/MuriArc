@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
   NAlert,
@@ -237,6 +238,8 @@ async function createCage() {
   finally { busy.value = false }
 }
 
+usePersonalRefresh(() => load(), () => busy.value || loading.value || showMove.value,
+  ['registry', 'projects', 'records', 'ai'])
 onMounted(() => load())
 watch(() => route.query.action, (action) => {
   if (action !== 'create' || !canManageCages.value) return

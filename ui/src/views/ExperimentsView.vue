@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { MAX_PORTABLE_AI_IMAGE_BYTES, isPrivateImageType, privateImageAccept } from '@/domain/aiFiles'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
@@ -1391,6 +1392,11 @@ onUnmounted(() => {
   dataEntryGeneration += 1
   clearDataEntryImages()
 })
+usePersonalRefresh(loadRoute, () => busy.value || loading.value || attachmentUploading.value
+  || showCreate.value || showProject.value || showTemplate.value || showCohort.value
+  || showEnroll.value || showProcedure.value || showExperimentEvent.value
+  || showObservationDefinition.value || showObservation.value || showObservationRevision.value
+  || showObservationHistory.value || dataEntryAiBusy.value)
 onMounted(loadRoute)
 </script>
 

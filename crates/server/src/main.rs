@@ -28,7 +28,10 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod local_entry;
 mod runtime_compatibility;
+#[cfg(windows)]
+mod windows_owner;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -39,10 +42,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .init();
 
-    let database_url = required_env("MURIARC_DATABASE_URL")?;
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-identity")) {
+        println!(
+            "{}",
+            serde_json::to_string(&PostgresStore::compiled_release_identity())?
+        );
+        return Ok(());
+    }
     let bind_address = env::var("MURIARC_BIND_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8787".to_owned())
         .parse::<SocketAddr>()?;
+    if let Some(value) = env::var_os("MURIARC_LOCAL_ENTRY_ID") {
+        let id = value.to_str().ok_or("invalid local entry")?.parse()?;
+        local_entry::serve(bind_address, id).await?;
+        return Ok(());
+    }
+    let database_url = required_env("MURIARC_DATABASE_URL")?;
     let server_lab_id = required_env("MURIARC_LAB_ID")?.parse::<Uuid>()?;
     let deployment_security = deployment_security_policy()?;
     let session_cookie = session_cookie_config()?;
@@ -59,6 +74,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .map(|id| id.parse::<Uuid>())
         .transpose()?;
     let initialize_only = optional_bool_env("MURIARC_LOCAL_INIT_ONLY", false)?;
+    let permit = optional_secret_env("MURIARC_LOCAL_PERMIT")?
+        .map(|value| value.parse::<Uuid>())
+        .transpose()?;
+    let staged = optional_bool_env("MURIARC_LOCAL_STAGED", false)?;
+    if (staged && permit.is_none())
+        || (permit.is_some() && local_instance.is_none())
+        || permit.is_some_and(|value| value.is_nil() || Some(value) == local_instance)
+    {
+        return Err("invalid native worker settings".into());
+    }
     if local_instance.is_some() || initialize_only {
         validate_local_controls(
             bind_address,
@@ -67,6 +92,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
             initialize_only,
             optional_bool_env("MURIARC_PREVIEW_BOOTSTRAP", false)?,
         )?;
+    }
+    let personal = optional_bool_env("MURIARC_PERSONAL_WINDOWS", false)?;
+    if personal
+        && (!cfg!(windows)
+            || local_instance.is_none()
+            || initialize_only
+            || bind_address != muriarc_server::WindowsPersonal::ADDRESS
+            || deployment_security.external_api().enabled()
+            || session_cookie.secure)
+    {
+        return Err(
+            "personal mode requires the Windows launcher and its private local address".into(),
+        );
     }
     let data_root = PathBuf::from(required_env("MURIARC_DATA_ROOT")?);
     let stop_request = local_instance.map(|id| data_root.join(format!(".stop-{id}")));
@@ -88,7 +126,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let root_config =
         environment_root_config(server_lab_id, deployment_security.credential_policy())?;
-    if runtime.access_mode == RuntimeAccessMode::ReadWrite {
+    // A compatible replacement reuses the existing root, lease and master key.
+    // Before the switch it only answers private readiness and static probes.
+    if runtime.access_mode == RuntimeAccessMode::ReadWrite && !staged {
         let root_outcome = sync_postgres_environment_root(store.as_ref(), &root_config).await?;
         if root_outcome.changed() {
             tracing::warn!(
@@ -107,13 +147,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
             tracing::info!("environment root configuration is already synchronized");
         }
     } else {
-        tracing::info!(
-            "read-only activation skips Environment Root reconciliation and all startup writes"
-        );
+        tracing::info!("activation skips Environment Root reconciliation and all startup writes");
     }
     let bootstrap_authenticator = bootstrap_authenticator(&root_config)?;
     let environment_root_user_id = root_config.user_id;
-    drop(root_config);
+    #[cfg(windows)]
+    let personal_runtime = personal.then(|| {
+        Arc::new(muriarc_server::WindowsPersonal::new(
+            root_config,
+            windows_owner::same_user,
+        ))
+    });
+    #[cfg(not(windows))]
+    let personal_runtime: Option<Arc<muriarc_server::WindowsPersonal>> = {
+        drop(root_config);
+        None
+    };
     let persistent_auth = Arc::new(PostgresAuthBackend::new_with_policy(
         store.as_ref().clone(),
         store.clone(),
@@ -143,6 +192,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         environment_root_user_id,
         deployment_security.credential_policy(),
     ));
+    state.personal = personal_runtime.clone();
     if runtime.access_mode == RuntimeAccessMode::ReadWrite {
         state = state.with_technical_logs(Arc::new(PostgresTechnicalLogService::new(
             store.as_ref().clone(),
@@ -153,30 +203,77 @@ async fn main() -> Result<(), Box<dyn Error>> {
         store.clone(),
         &data_root,
         &runtime.recovery_inventory,
-        runtime.access_mode == RuntimeAccessMode::ReadWrite,
+        runtime.access_mode == RuntimeAccessMode::ReadWrite && !staged,
     )
     .await?;
     let state = state.with_data_storage(DataFiles::new(data_root), attachment_root.clone());
     let cleanup_store: Arc<dyn MuriArcStore> = store.clone();
-    let ai_source_cleanup = (runtime.access_mode == RuntimeAccessMode::ReadWrite)
-        .then(|| spawn_ai_source_cleanup(cleanup_store, server_lab_id, attachment_root));
+    let worker = permit.zip(local_instance);
+    let ai_source_cleanup = (runtime.access_mode == RuntimeAccessMode::ReadWrite).then(|| {
+        spawn_ai_source_cleanup(
+            cleanup_store,
+            server_lab_id,
+            attachment_root,
+            worker.map(|(_, id)| id),
+        )
+    });
     let ui_dir = env::var_os("MURIARC_UI_DIR").map(PathBuf::from);
     if ui_dir.is_none() {
         tracing::warn!("MURIARC_UI_DIR is not set; shared Web UI will not be served");
     }
     let state = state.with_runtime_compatibility(ui_dir.clone(), runtime.access_mode);
-    let listener = tokio::net::TcpListener::bind(bind_address).await?;
+    let listen_on = if worker.is_some() {
+        SocketAddr::new(bind_address.ip(), 0)
+    } else {
+        bind_address
+    };
+    let listener = tokio::net::TcpListener::bind(listen_on).await?;
+    let router = application_router(state, ui_dir);
+    if let Some((permit, id)) = worker {
+        use axum::serve::ListenerExt;
 
-    tracing::info!(address = %bind_address, "MuriArc server listening");
-    axum::serve(listener, application_router(state, ui_dir))
-        .with_graceful_shutdown(shutdown_signal(stop_request))
-        .await?;
+        local_entry::announce(id, listener.local_addr()?)?;
+        let listener = local_entry::Worker::new(listener, permit, id, personal);
+        // Axum's TapIo adapter passes Listener::Addr into ConnectInfo even
+        // for custom listeners. In personal mode this is the original peer.
+        let listener = listener.tap_io(|_| {});
+        let service = router.into_make_service_with_connect_info::<SocketAddr>();
+        axum::serve(listener, service)
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _ = shutdown_signal(stop_request) => {},
+                    _ = local_entry::retired(id) => {},
+                }
+                if let Some(personal) = personal_runtime {
+                    personal.shutdown();
+                }
+            })
+            .await?;
+    } else if let Some(personal) = personal_runtime {
+        tracing::info!(address = %bind_address, "MuriArc personal service listening");
+        let service = router.into_make_service_with_connect_info::<SocketAddr>();
+        axum::serve(listener, service)
+            .with_graceful_shutdown(async move {
+                shutdown_signal(stop_request).await;
+                personal.shutdown();
+            })
+            .await?;
+    } else {
+        tracing::info!(address = %bind_address, "MuriArc server listening");
+        axum::serve(listener, router)
+            .with_graceful_shutdown(shutdown_signal(stop_request))
+            .await?;
+    }
     if let Some(ai_source_cleanup) = ai_source_cleanup {
-        ai_source_cleanup.abort();
-        let _ = ai_source_cleanup.await;
+        stop_cleanup(ai_source_cleanup).await;
     }
     tracing::info!("MuriArc server shutdown completed");
     Ok(())
+}
+
+async fn stop_cleanup(task: tokio::task::JoinHandle<()>) {
+    task.abort();
+    let _ = task.await;
 }
 
 fn validate_local_controls(
@@ -246,8 +343,17 @@ fn spawn_ai_source_cleanup(
     store: Arc<dyn MuriArcStore>,
     lab_id: Uuid,
     attachment_root: PathBuf,
+    worker: Option<Uuid>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        if let Some(id) = worker {
+            // Never run a sweep in an unpublished worker. The first tick on
+            // a replacement is delayed to avoid overlapping a draining sweep.
+            while !local_entry::selected(id).await {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
         let files = AttachmentFiles::new(attachment_root);
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

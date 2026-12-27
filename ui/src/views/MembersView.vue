@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   NAlert,
@@ -434,6 +435,8 @@ async function resetPassword() {
   }
 }
 
+usePersonalRefresh(load, () => loading.value || !!pending.value || createOpen.value || profileSaving.value || resetSaving.value,
+  ['projects'])
 onMounted(() => void load())
 watch(currentProjectId, () => {
   if (projectAdminMode.value) void load()

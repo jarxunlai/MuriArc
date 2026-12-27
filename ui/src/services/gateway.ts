@@ -1,4 +1,5 @@
 import { loadCurrentValues } from './observationSheet'
+import { personalMode, personalWindowId } from './personalSync'
 import { invoke } from '@tauri-apps/api/core'
 import { shallowRef } from 'vue'
 import type {
@@ -1015,6 +1016,7 @@ export interface MuriArcGateway {
   getAiDraft(draftId: string): Promise<AiWriteDraft>
   decideAiDraft(draftId: string, input: AiDraftDecisionInput): Promise<AiDraftDecisionResponse>
   restoreSession?(): Promise<AuthSession>
+  renewPersonalSession?(): Promise<AuthSession>
   login?(input: LoginInput): Promise<AuthSession>
   registerInvited?(input: InvitedRegistrationInput): Promise<void>
   listInvitations?(): Promise<ProjectInvitation[]>
@@ -2369,6 +2371,7 @@ export interface RemoteHttpGatewayOptions {
 }
 
 interface RemoteRequestOptions {
+  recovered?: boolean
   csrf?: boolean
   accept?: string
   contentType?: string | null
@@ -2376,7 +2379,7 @@ interface RemoteRequestOptions {
 
 export class RemoteHttpGateway implements MuriArcGateway {
   readonly mode = 'remote' as const
-  readonly displayName = '共享实验室'
+  readonly displayName = personalMode ? '本机个人空间' : '共享实验室'
   private readonly baseUrl: string
   private readonly fetchRequest: typeof globalThis.fetch
   private readonly onUnauthorized: () => void
@@ -2440,6 +2443,10 @@ export class RemoteHttpGateway implements MuriArcGateway {
     const method = (init.method ?? 'GET').toUpperCase()
     const requiresCsrf = options.csrf ?? !['GET', 'HEAD', 'OPTIONS'].includes(method)
     if (requiresCsrf) {
+      if (personalMode && this.session?.expiresAt && Date.parse(this.session.expiresAt) <= Date.now() + 1000) {
+        await this.renewPersonalSession()
+      }
+      if (personalMode) headers.set('X-MuriArc-Window', personalWindowId)
       if (!this.csrfToken) {
         throw new HttpGatewayError(
           403,
@@ -2463,7 +2470,13 @@ export class RemoteHttpGateway implements MuriArcGateway {
 
     if (!response.ok) {
       const payload = await response.json().catch(() => undefined) as { error?: { code?: string; message?: string } } | undefined
-      if (response.status === 401) {
+      if (personalMode && !options.recovered && path !== '/auth/personal'
+        && (response.status === 401 || payload?.error?.code === 'csrf_failed')) {
+        // Restore the local session without jumping away from an in-progress form.
+        // A rejected write is never automatically resubmitted.
+        await this.renewPersonalSession()
+        if (method === 'GET') return this.send(path, init, { ...options, recovered: true })
+      } else if (response.status === 401 && !personalMode) {
         this.clearSession()
         this.onUnauthorized()
       } else if (payload?.error?.code === 'password_change_required') {
@@ -2507,8 +2520,9 @@ export class RemoteHttpGateway implements MuriArcGateway {
   }
 
   async restoreSession(): Promise<AuthSession> {
-    if (this.session) return this.session
+    if (this.session && (!personalMode || Date.parse(this.session.expiresAt ?? '') > Date.now())) return this.session
     if (this.restoringSession) return this.restoringSession
+    if (personalMode) return this.renewPersonalSession()
     this.restoringSession = this.request<ApiItem<RawAuthUser>>('/auth/session')
       .then(async (response) => {
         const csrf = await this.request<ApiItem<RawCsrfResponse>>('/auth/csrf')
@@ -2524,6 +2538,24 @@ export class RemoteHttpGateway implements MuriArcGateway {
       .finally(() => {
         this.restoringSession = undefined
       })
+    return this.restoringSession
+  }
+
+  async renewPersonalSession(): Promise<AuthSession> {
+    if (!personalMode) throw new Error('个人空间仅在本机个人版中可用')
+    if (this.restoringSession) return this.restoringSession
+    const open = async () => {
+      const response = await this.request<ApiItem<RawLoginResponse>>(
+        '/auth/personal',
+        { method: 'POST', headers: { 'X-MuriArc-Personal': 'open' } },
+        { csrf: false },
+      )
+      return this.acceptSession(response.data)
+    }
+    // Tabs in one browser share a cookie. Serialize the very first session creation.
+    this.restoringSession = (navigator.locks
+      ? navigator.locks.request('muriarc-personal-session', open) : open())
+      .finally(() => { this.restoringSession = undefined })
     return this.restoringSession
   }
 
@@ -2554,11 +2586,15 @@ export class RemoteHttpGateway implements MuriArcGateway {
       method: 'POST',
       body: JSON.stringify({ email: input.email, password: input.password }),
     }, { csrf: false })
-    this.csrfToken = response.data.csrf_token
+    return this.acceptSession(response.data)
+  }
+
+  private acceptSession(data: RawLoginResponse): AuthSession {
+    this.csrfToken = data.csrf_token
     this.session = {
-      user: mapAuthUser(response.data.user),
+      user: mapAuthUser(data.user),
       csrfAvailable: true,
-      expiresAt: response.data.expires_at,
+      expiresAt: data.expires_at,
     }
     currentAuthSession.value = this.session
     return this.session

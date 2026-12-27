@@ -679,11 +679,31 @@ pub(crate) async fn authenticate_request(
         }
     };
 
+    #[cfg(feature = "postgres")]
+    let personal_change = if let Some(runtime) = &state.personal {
+        if !runtime.is_owner(&principal) {
+            return Err(ApiError::forbidden().with_request_id(request_id));
+        }
+        is_mutation(request.method()).then(|| {
+            (
+                runtime.clone(),
+                crate::personal::window_id(request.headers()),
+            )
+        })
+    } else {
+        None
+    };
     request.extensions_mut().insert(principal.clone());
     request.extensions_mut().insert(method);
     request.extensions_mut().insert(metadata);
 
     let response = next.run(request).await;
+    #[cfg(feature = "postgres")]
+    if response.status().is_success() {
+        if let Some((runtime, source)) = personal_change {
+            runtime.saved(&path, source);
+        }
+    }
     let status_code = response.status().as_u16();
     let technical_logs = state.technical_logs.clone();
     let event = crate::TechnicalLogEvent {

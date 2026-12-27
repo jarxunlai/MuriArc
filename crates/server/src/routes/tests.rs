@@ -1473,12 +1473,14 @@ async fn spa_fallback_never_replaces_api_json_errors() {
         .oneshot(
             Request::builder()
                 .uri("/animals/deep-link")
+                .header(header::IF_MODIFIED_SINCE, "Wed, 21 Oct 2099 07:28:00 GMT")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&bytes).contains("MuriArc SPA"));
 

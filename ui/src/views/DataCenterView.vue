@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   NAlert,
@@ -482,6 +483,7 @@ async function loadResources() {
     message.warning('部分导入或导出选项暂时无法读取，请刷新后重试。')
   }
 }
+usePersonalRefresh(loadResources, () => busy.value || loading.value)
 onMounted(() => {
   if (animalDataMode.value) importKind.value = 'animal'
   handleEntryAction(route.query?.action)

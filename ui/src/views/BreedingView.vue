@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   Baby,
@@ -1093,6 +1094,10 @@ watch(() => route.query.pair, (value) => {
 watch(() => route.query.project_id, () => void load())
 watch(() => relationForm.parentType, () => { relationForm.parentId = null })
 watch(genotypingAnimalId, (value) => void loadRecords(value))
+usePersonalRefresh(async () => {
+  await load()
+  if (selectedId.value) await loadDetail(selectedId.value)
+}, () => busy.value || loading.value || showRegisterDraft.value || showCorrectRecord.value || showVoidRecord.value)
 onMounted(load)
 </script>
 

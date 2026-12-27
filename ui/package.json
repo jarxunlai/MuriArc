@@ -8,11 +8,13 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "vue-tsc --noEmit && vite build",
+    "build:preview": "node scripts/build-preview.mjs",
     "preview": "vite preview --host 127.0.0.1",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "vue-tsc --noEmit && tsc -p tsconfig.playwright.json",
     "test:e2e": "playwright test",
+    "test:preview": "pnpm run build:preview && playwright test --config playwright.preview.config.ts",
     "test:e2e:report": "playwright show-report"
   },
   "dependencies": {

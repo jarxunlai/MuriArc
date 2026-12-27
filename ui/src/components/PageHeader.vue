@@ -63,6 +63,8 @@ p { margin: 5px 0 0; color: var(--muri-text-secondary); line-height: 1.5; }
 @media(max-width:680px) {
   .page-header { flex-wrap:wrap; gap:12px; }
   .heading { width:100%; }
+  .page-header:has(.ask-ai:only-child) { flex-wrap:nowrap; }
+  .page-header:has(.ask-ai:only-child) .heading { width:auto; flex:1; }
   .actions { max-width:100%; flex-wrap:wrap; gap:7px; }
   .breadcrumb { display:none; }
   .ask-ai { order:10; }

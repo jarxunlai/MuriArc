@@ -76,9 +76,10 @@ import {
 } from '@/services/projectContext'
 import PageHeader from '@/components/PageHeader.vue'
 import { animalCellIndex, nextOpenCell } from '@/services/observationSheet'
-import { router } from '@/router'
+import { useRouter } from 'vue-router'
 
 const message = useMessage()
+const router = useRouter()
 const currentRoute = router.currentRoute
 const detailMode = computed(() => typeof currentRoute.value.params.experimentId === 'string')
 const detailSection = computed(() => {

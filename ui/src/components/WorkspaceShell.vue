@@ -12,6 +12,7 @@ import { Bot, BookOpen, Boxes, Dna, FlaskConical, Images, Menu, Rat, ScrollText,
 import { branding } from '@/branding'
 import { currentAuthSession, gateway } from '@/services/gateway'
 import {
+  activeProjectRole,
   availableProjects,
   canAdministerAi,
   canImportData,
@@ -24,6 +25,7 @@ import AiDrawer from '@/components/AiDrawer.vue'
 import QuickLauncher from '@/components/QuickLauncher.vue'
 import { routeViewKey } from '@/router/navigation'
 
+const demoPreview = import.meta.env.VITE_MURIARC_GATEWAY === 'demo'
 const route = useRoute()
 const router = useRouter()
 
@@ -34,6 +36,8 @@ const animalItems = computed(() => [
   ...(labRegistryAvailable.value ? [{ to: '/animal-data', label: '动物数据', icon: TableProperties }] : []),
   ...(labRegistryAvailable.value ? [{ to: '/breeding', label: '繁育管理', icon: Dna }] : []),
 ])
+const viewerOnly = computed(() => gateway.mode === 'remote' && !labRegistryAvailable.value
+  && activeProjectRole() === 'viewer')
 const canManageLabAi = computed(() => gateway.mode === 'remote' && canAdministerAi())
 const canManageMembers = computed(() => gateway.mode === 'remote' && sessionCanManageMembers())
 const experimentItems = [
@@ -145,10 +149,12 @@ async function changeProject(value: string) {
             />
             <span v-else-if="gateway.mode === 'remote' && projectOptions.length === 1"
               class="scope-label" data-testid="project-scope" :title="projectOptions[0].label">{{ projectOptions[0].label }}</span>
+            <span v-if="viewerOnly" class="scope-role" title="当前项目的记录仅供查看">只读</span>
           </div>
           <QuickLauncher :destinations="destinations" :manage-registry="labRegistryAvailable"
             :import-allowed="gateway.mode === 'local' || canImportData()" />
-          <div class="topbar-meta">
+          <span v-if="demoPreview" class="demo-note">演示数据 · 刷新后还原</span>
+          <div v-else class="topbar-meta">
             <span class="connection">{{ gateway.displayName }}</span><template v-if="currentAuthSession"><span class="operator-name desktop-only">{{ operatorName }}</span><span class="avatar" :title="operatorName">{{ avatarInitial }}</span></template>
           </div>
         </header>
@@ -223,8 +229,16 @@ nav { padding: 13px 10px; }
 .topbar > div { display: flex; align-items: center; gap: 9px; }
 .topbar-meta { gap: 12px !important; margin-left:auto; }
 .topbar { gap:18px; }
+.topbar-context { min-width:0; }
 .topbar-context:empty { display:none; }
+.scope-role { flex:none; padding:2px 7px; color:#31567b; background:#e9f2fb; border-radius:6px; font-size:12px; font-weight:500; }
+.topbar-context .project-switcher { min-width:0; }
 .connection { font-variant-numeric:tabular-nums; }
+.demo-note { margin-left:auto; border-radius:7px; padding:5px 9px; font-size:12px; font-weight:500; background:#e4f5f1; color:#126051; }
+@media (max-width:900px) {
+  .demo-note { margin-inline:auto; padding:4px 6px; font-size:11px; }
+  .topbar:has(.demo-note) > button { order:1; }
+}
 .topbar .avatar { background:var(--muri-primary-soft); color:var(--muri-primary-pressed); font-weight:600; }
 .project-switcher { width: min(260px, 30vw); }
 .connection { display: flex; align-items: center; gap: 7px; color: var(--muri-text-secondary); font-size: 12px; }

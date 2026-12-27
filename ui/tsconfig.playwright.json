@@ -8,6 +8,7 @@
     "playwright*.config.ts",
     "e2e/**/*.ts",
     "e2e-server/**/*.ts",
+    "preview-e2e/**/*.ts",
     "native-e2e/**/*.ts"
   ]
 }

@@ -90,6 +90,7 @@ describe('project-scoped navigation shell', () => {
 
       expect(wrapper.find('[data-testid="project-switcher"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="project-scope"]').text()).toBe('Project one')
+      expect(wrapper.find('.scope-role').exists()).toBe(role === 'viewer')
       availableProjects.value = [...availableProjects.value, { id: 'project-2', name: 'Project two' }]
       await wrapper.vm.$nextTick()
       expect(wrapper.find('[data-testid="project-switcher"]').exists()).toBe(true)

@@ -10,7 +10,10 @@ const routerMock = vi.hoisted(() => ({
   replace: vi.fn(),
 }))
 
-vi.mock('@/router', () => ({ router: routerMock }))
+vi.mock('vue-router', async (importOriginal) => ({
+  ...await importOriginal<typeof import('vue-router')>(),
+  useRouter: () => routerMock,
+}))
 
 const gatewayMock = vi.hoisted(() => ({
   mode: 'remote' as const,

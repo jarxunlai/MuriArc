@@ -11,7 +11,15 @@ export default defineConfig(({ mode }) => {
   const demoGatewayAvailable = mode !== 'production' || env.VITE_MURIARC_GATEWAY === 'demo'
 
   return {
-    plugins: [vue()],
+    plugins: [vue(), {
+      name: 'muriarc-gateway-build-mode',
+      transformIndexHtml() {
+        // The native packager must be able to reject a leftover demo build.
+        const mode = env.VITE_MURIARC_GATEWAY
+        const gateway = mode === 'remote' || mode === 'demo' || mode === 'local' ? mode : 'auto'
+        return [{ tag: 'meta', attrs: { name: 'muriarc-gateway', content: gateway }, injectTo: 'head' }]
+      },
+    }],
     define: {
       __MURIARC_DEMO_GATEWAY__: JSON.stringify(demoGatewayAvailable),
     },

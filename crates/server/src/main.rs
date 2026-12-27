@@ -61,6 +61,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .map(|id| id.parse::<Uuid>())
         .transpose()?;
     let initialize_only = optional_bool_env("MURIARC_LOCAL_INIT_ONLY", false)?;
+    if local_instance.is_some() || initialize_only {
+        validate_local_controls(
+            bind_address,
+            deployment_security.profile(),
+            local_instance,
+            initialize_only,
+            optional_bool_env("MURIARC_PREVIEW_BOOTSTRAP", false)?,
+        )?;
+    }
     let personal = optional_bool_env("MURIARC_PERSONAL_WINDOWS", false)?;
     if personal
         && (!cfg!(windows)
@@ -73,15 +82,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err(
             "personal mode requires the Windows launcher and its private local address".into(),
         );
-    }
-    if local_instance.is_some() || initialize_only {
-        validate_local_controls(
-            bind_address,
-            deployment_security.profile(),
-            local_instance,
-            initialize_only,
-            optional_bool_env("MURIARC_PREVIEW_BOOTSTRAP", false)?,
-        )?;
     }
     let data_root = PathBuf::from(required_env("MURIARC_DATA_ROOT")?);
     let stop_request = local_instance.map(|id| data_root.join(format!(".stop-{id}")));
@@ -194,24 +194,38 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let state = state.with_runtime_compatibility(ui_dir.clone(), runtime.access_mode);
     let listener = tokio::net::TcpListener::bind(bind_address).await?;
 
-    tracing::info!(address = %bind_address, "MuriArc server listening");
-    axum::serve(
-        listener,
-        application_router(state, ui_dir).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown_signal(stop_request).await;
-        if let Some(runtime) = personal_runtime {
-            runtime.shutdown();
+    // Only the direct personal listener can prove the identity of the browser
+    // process. Other deployments must keep their own transport and lifecycle.
+    if let Some(personal) = personal_runtime {
+        tracing::info!(address = %bind_address, "MuriArc personal service listening");
+        let service =
+            application_router(state, ui_dir).into_make_service_with_connect_info::<SocketAddr>();
+        let result = axum::serve(listener, service)
+            .with_graceful_shutdown(async move {
+                shutdown_signal(stop_request).await;
+                personal.shutdown();
+            })
+            .await;
+        if let Some(task) = ai_source_cleanup {
+            stop_cleanup(task).await;
         }
-    })
-    .await?;
+        return Ok(result?);
+    }
+
+    tracing::info!(address = %bind_address, "MuriArc server listening");
+    axum::serve(listener, application_router(state, ui_dir))
+        .with_graceful_shutdown(shutdown_signal(stop_request))
+        .await?;
     if let Some(ai_source_cleanup) = ai_source_cleanup {
-        ai_source_cleanup.abort();
-        let _ = ai_source_cleanup.await;
+        stop_cleanup(ai_source_cleanup).await;
     }
     tracing::info!("MuriArc server shutdown completed");
     Ok(())
+}
+
+async fn stop_cleanup(task: tokio::task::JoinHandle<()>) {
+    task.abort();
+    let _ = task.await;
 }
 
 fn validate_local_controls(

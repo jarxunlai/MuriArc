@@ -22,6 +22,15 @@ Desktop's passwordless local entry is only operator confirmation within a truste
 
 `EnvironmentRoot` is declared by deployment configuration and reconciled transactionally. Its password is changed through deployment-secret rotation and restart, not a UI that can expose the existing credential. Root authority does not bypass project/lab data authorization.
 
+## Private project invitations
+
+The Private Server exposes invitation registration when PostgreSQL user governance is configured. The sign-in page checks the runtime capability. Uninvited visitors cannot create accounts. Cloudflare Public, Desktop and offline previews do not expose these endpoints. Limit both `POST /api/v1/auth/login` and `POST /api/v1/auth/register` at the private ingress. Exclude authentication and membership request and response bodies from logs.
+
+- Issuing and revoking an invitation require a lab administrator's current browser session, CSRF and password. Project administrators, external tokens and AI have no invitation authority.
+- Each code is bound to the lab, an email and one project. Plaintext is returned once. The database stores the digest. Codes expire in 24 hours. A lab may have up to 500 pending unexpired invitations. Revoke an outstanding invitation for the same email before replacing it.
+- Redemption locks and rechecks the invitation, lab, project and issuer account, membership and credential revisions. Revoke and reissue after issuer changes. A single transaction creates a project viewer account, credential, membership and audit entries and consumes the code. Registration does not issue a session.
+- Verify the recipient and deliver the code privately. The service sends no email and does not verify mailbox ownership. Expired, consumed, revoked and mismatched invitations return the same anonymous error.
+
 ## Authorization
 
 Permissions are evaluated using actor identity, lab role, project role, resource relation, operation, and revision. External tokens can only narrow the human's effective permissions. Disabled external API mode unmounts or rejects bearer access before tool execution.

@@ -776,6 +776,20 @@ mod tests {
         let capabilities = json_body(capabilities).await;
         assert_eq!(capabilities["data"]["external_api_enabled"], false);
         assert_eq!(capabilities["data"]["mcp_enabled"], false);
+        assert_eq!(capabilities["data"]["invitation_registration"], false);
+        let registration = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/register")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(registration.status(), StatusCode::NOT_FOUND);
 
         let mcp = app
             .clone()

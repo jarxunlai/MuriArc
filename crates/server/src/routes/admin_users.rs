@@ -1,3 +1,4 @@
+use crate::user_governance::{InvitationSummary, IssuedInvitation, RegisterWithInvitation};
 use axum::{
     Json, Router,
     extract::State,
@@ -16,8 +17,28 @@ use crate::{
 
 use super::{ApiJson, ApiPath, ApiQuery, CollectionResponse, ItemResponse, collection, item};
 
-pub(super) fn router() -> Router<AppState> {
-    Router::new()
+pub(super) fn registration_available(state: &AppState) -> bool {
+    state.user_governance.is_some()
+        && state.deployment_security.profile() == crate::DeploymentProfile::Private
+}
+
+pub(super) fn registration_router() -> Router<AppState> {
+    Router::new().route("/auth/register", post(register_invited))
+}
+
+pub(super) fn router(registration: bool) -> Router<AppState> {
+    let router = Router::new();
+    let router = if registration {
+        router
+            .route(
+                "/admin/invitations",
+                get(pending_invitations).post(issue_invitation),
+            )
+            .route("/admin/invitations/{id}/revoke", post(revoke_invitation))
+    } else {
+        router
+    };
+    router
         .route("/admin/users", get(list_users).post(create_user))
         .route("/admin/users/{user_id}/status", patch(set_user_status))
         .route("/admin/users/{user_id}/profile", patch(update_user_profile))
@@ -135,6 +156,114 @@ struct RevokeMembershipInput {
 #[serde(deny_unknown_fields)]
 struct UserListQuery {
     project_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IssueInvitationInput {
+    email: String,
+    project_id: Uuid,
+    current_password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RevokeInvitationInput {
+    expected_revision: i64,
+    current_password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegisterInput {
+    email: String,
+    display_name: String,
+    code: String,
+    password: String,
+}
+
+async fn pending_invitations(
+    State(state): State<AppState>,
+    principal: AuthPrincipal,
+    authentication: AuthenticationMethod,
+    metadata: RequestMetadata,
+) -> Result<Json<CollectionResponse<InvitationSummary>>, ApiError> {
+    let items = governance(&state, &metadata)?
+        .pending_invitations(&principal, authentication)
+        .await
+        .map_err(|error| governance_error(error, &metadata))?;
+    Ok(collection(items, &metadata))
+}
+
+async fn issue_invitation(
+    State(state): State<AppState>,
+    principal: AuthPrincipal,
+    authentication: AuthenticationMethod,
+    metadata: RequestMetadata,
+    ApiJson(input): ApiJson<IssueInvitationInput>,
+) -> Result<(StatusCode, Json<ItemResponse<IssuedInvitation>>), ApiError> {
+    let password = SensitivePassword::new(input.current_password);
+    let context = mutation_context(&principal, authentication, &metadata, &password);
+    let result = governance(&state, &metadata)?
+        .issue_invitation(&context, &input.email, input.project_id)
+        .await
+        .map_err(|error| governance_error(error, &metadata))?;
+    Ok((StatusCode::CREATED, item(result, &metadata)))
+}
+
+async fn revoke_invitation(
+    State(state): State<AppState>,
+    principal: AuthPrincipal,
+    authentication: AuthenticationMethod,
+    metadata: RequestMetadata,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(input): ApiJson<RevokeInvitationInput>,
+) -> Result<StatusCode, ApiError> {
+    let password = SensitivePassword::new(input.current_password);
+    let context = mutation_context(&principal, authentication, &metadata, &password);
+    governance(&state, &metadata)?
+        .revoke_invitation(&context, id, input.expected_revision)
+        .await
+        .map_err(|error| governance_error(error, &metadata))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn register_invited(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    ApiJson(input): ApiJson<RegisterInput>,
+) -> Result<StatusCode, ApiError> {
+    // No existing session or external token can substitute for the invitation.
+    // Never persist client-provided audit text on an anonymous endpoint.
+    let metadata = RequestMetadata {
+        request_id: Uuid::new_v4().to_string(),
+        reason: Some("personal registration by project invitation".into()),
+    };
+    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return Err(ApiError::forbidden());
+    }
+    let request = RegisterWithInvitation {
+        email: input.email,
+        display_name: input.display_name,
+        code: SensitivePassword::new(input.code),
+        password: SensitivePassword::new(input.password),
+    };
+    governance(&state, &metadata)?
+        .register_invited(request, &metadata)
+        .await
+        .map_err(|error| {
+            match error {
+                UserGovernanceError::Unavailable => ApiError::internal(),
+                _ => ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_invitation",
+                    "registration failed; check the invitation and account details",
+                ),
+            }
+            .with_request_id(metadata.request_id.clone())
+        })?;
+    // Registration deliberately returns neither account details nor a session.
+    Ok(StatusCode::CREATED)
 }
 
 async fn list_users(
@@ -426,6 +555,23 @@ mod tests {
             "stepUpVerified": true
         }));
         assert!(input.is_err());
+    }
+
+    #[test]
+    fn invited_registration_has_no_grant_selector() {
+        for key in [
+            "projectId",
+            "projectRole",
+            "labRole",
+            "mustChangePassword",
+            "userId",
+        ] {
+            let input = serde_json::json!({
+                "email": "member@example.org", "displayName": "test", "code": "dummy",
+                "password": "dummy", (key): "unexpected"
+            });
+            assert!(serde_json::from_value::<RegisterInput>(input).is_err());
+        }
     }
 
     #[test]

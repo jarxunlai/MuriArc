@@ -622,6 +622,26 @@ export interface LoginInput {
   password: string
 }
 
+export interface ProjectInvitation {
+  id: string
+  email: string
+  projectId: string
+  projectName: string
+  expiresAt: string
+  revision: number
+}
+
+export interface IssueInvitationInput {
+  email: string
+  projectId: string
+  currentPassword: string
+}
+
+export interface InvitedRegistrationInput extends LoginInput {
+  displayName: string
+  code: string
+}
+
 export interface AuthSession {
   user: AuthUser
   /** Present after login or CSRF recovery; held in memory only. */

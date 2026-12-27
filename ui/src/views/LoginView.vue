@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { NAlert, NButton, NForm, NFormItem, NInput, type InputInst } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
 import { LockKeyhole, Mail } from '@lucide/vue'
 import { branding } from '@/branding'
-import { gateway } from '@/services/gateway'
+import { currentRuntimeCapabilities, gateway } from '@/services/gateway'
+import InvitationRegistration from '@/components/InvitationRegistration.vue'
 import { hasLabRegistryAccess } from '@/services/projectContext'
 
 const route = useRoute()
@@ -15,6 +16,25 @@ const emailInput = ref<InputInst>()
 const passwordInput = ref<InputInst>()
 const loading = ref(false)
 const error = ref('')
+const registering = ref(false)
+const registered = ref(false)
+const canRegister = computed(() => currentRuntimeCapabilities.value.invitationRegistration && gateway.registerInvited)
+
+function showRegistration() {
+  if (loading.value || !canRegister.value) return
+  error.value = ''
+  password.value = ''
+  registered.value = false
+  registering.value = true
+}
+
+async function finishRegistration(address: string) {
+  registering.value = false
+  email.value = address
+  registered.value = true
+  await nextTick()
+  passwordInput.value?.focus()
+}
 
 const redirect = computed(() => {
   const value = route.query.redirect
@@ -28,6 +48,7 @@ const redirect = computed(() => {
 
 async function submit() {
   if (!gateway.login || loading.value) return
+  registered.value = false
   const normalizedEmail = email.value.trim()
   if (!normalizedEmail || !password.value) {
     error.value = normalizedEmail ? '请输入密码' : '请输入实验室账号的邮箱'
@@ -100,10 +121,13 @@ async function submit() {
           <p>按时间查看每只动物的登记、繁育和实验记录。</p>
         </div>
       </div>
-      <div class="login-form">
+      <InvitationRegistration v-if="registering && canRegister" class="login-form registering"
+        :initial-email="email" @cancel="registering = false" @registered="finishRegistration" />
+      <div v-else class="login-form">
         <div class="heading">
           <h1 id="login-title">登录实验室</h1>
-          <p>请使用实验室分配的账号。</p>
+          <p v-if="registered" role="status" class="registered">注册成功。请用刚设置的密码登录。</p>
+          <p v-else>使用个人账号查看你有权限访问的项目。</p>
         </div>
       <n-form label-placement="top" size="large" :disabled="loading" @submit.prevent="submit">
           <n-form-item label="邮箱">
@@ -119,7 +143,8 @@ async function submit() {
         <n-alert v-if="error" type="error" :bordered="false" class="login-error" role="alert">{{ error }}</n-alert>
         <n-button type="primary" size="large" attr-type="submit" block :loading="loading">登录</n-button>
       </n-form>
-        <p class="security-note">没有账号或忘记密码？请联系实验室管理员。</p>
+        <button v-if="canRegister" type="button" class="register-link" :disabled="loading" @click="showRegistration">收到邀请码？受邀注册</button>
+        <p class="security-note">{{ canRegister ? '需要邀请或忘记密码？' : '没有账号或忘记密码？' }}请联系实验室管理员。</p>
       </div>
     </section>
   </main>
@@ -160,7 +185,12 @@ async function submit() {
 .login-form :deep(.n-input),.login-form :deep(.n-button) { --n-border-radius:9px !important; }
 .login-form :deep(.n-button) { margin-top:5px; height:44px; font-weight:600; }
 .login-error { margin:-2px 0 15px; }
-.security-note { margin-top:22px; font-size:12px; }
+.security-note { margin-top:18px; font-size:12px; }
+.heading .registered { color:#16654c; }
+.login-form.registering { padding-block:30px; }
+.register-link { display:block; margin:12px auto 0; padding:9px 12px; color:var(--muri-primary); background:none; border:0; }
+.register-link:hover { text-decoration:underline; text-underline-offset:4px; }
+.register-link + .security-note { text-align:center; margin-top:8px; }
 @media (prefers-reduced-motion:no-preference) {
   .login-card { animation:card-in 240ms cubic-bezier(.2,.8,.25,1) both; }
   .tail { stroke-dasharray:1; animation:trace 640ms 120ms ease-out both; }

@@ -29,6 +29,8 @@ SQLite `0031` 与 PostgreSQL `0033` 增加 generation set、upgrade operation、
 
 PostgreSQL `0034` 追加 credential policy revision 与 HMAC-keyed 登录退避，并重新安装 fence。它不保存被探测邮箱或 Cloudflare secret。
 
+PostgreSQL `0035` 增加私网项目邀请、邀请码摘要和签发者版本，并给新表安装相同的写入保护。原有用户不自动获得权限。原生预览在新库初始化时核对实际迁移版本清单。
+
 Data root 保存 `deployment-generation.json`。Server/Desktop 在打开 Application 前比较其中 generation、Epoch、Backend digest 与数据库。普通启动不会重建缺失/不匹配 manifest。
 
 ## 启动与 preview 采用

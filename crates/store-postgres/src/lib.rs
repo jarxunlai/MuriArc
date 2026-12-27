@@ -8679,18 +8679,27 @@ mod tests {
         let expected_migration_count = i64::try_from(MIGRATOR.iter().count()).unwrap();
         let latest_migration_version = MIGRATOR.iter().map(|migration| migration.version).max();
         assert_eq!(
-            expected_migration_count, 34,
-            "the merged PostgreSQL migration set must contain versions 0001 through 0034"
+            expected_migration_count, 35,
+            "the merged PostgreSQL migration set must contain versions 0001 through 0035"
         );
         assert_eq!(
             latest_migration_version,
-            Some(34),
-            "the merged PostgreSQL migration set must end at 0034"
+            Some(35),
+            "the merged PostgreSQL migration set must end at 0035"
         );
         assert_eq!(
             fresh_versions,
             (expected_migration_count, latest_migration_version)
         );
+        let invitation_fenced: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid =
+             'public.project_registration_invitations'::regclass AND tgname = 'muriarc_write_fence'
+             AND tgenabled = 'O')",
+        )
+        .fetch_one(&fresh_pool)
+        .await
+        .expect("registration invitation write fence must be inspectable");
+        assert!(invitation_fenced);
         let fresh_store = PostgresStore::from_pool(fresh_pool.clone());
         let generation_id = Uuid::new_v4();
         let deployment = fresh_store
@@ -9077,8 +9086,8 @@ mod tests {
                 .expect("direct merged migration ledger must be readable");
         assert_eq!(
             direct_upgrade_ledger,
-            (34, Some(34)),
-            "the direct current-main to merged PostgreSQL upgrade must end at 0034"
+            (35, Some(35)),
+            "the direct current-main to merged PostgreSQL upgrade must end at 0035"
         );
 
         let profile_count: i64 = sqlx::query_scalar("SELECT count(*) FROM ai_model_profiles")
@@ -9536,8 +9545,8 @@ mod tests {
                 .expect("merged PostgreSQL migration ledger must be readable");
         assert_eq!(
             merged_stack_ledger,
-            (34, Some(34)),
-            "the merged PostgreSQL migration set must end at 0034"
+            (35, Some(35)),
+            "the merged PostgreSQL migration set must end at 0035"
         );
         type MergedStackConversationRow = (
             String,

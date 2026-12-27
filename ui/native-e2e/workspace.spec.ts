@@ -2,12 +2,13 @@ import { expect, test, type Locator, type Page } from '@playwright/test'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { testAssistant } from './assistant'
+import { testMembers } from './members'
 
 // Run via scripts/check_native_web.py only. It always creates a new private
 // cluster and marks the disposable home before a test process may log in.
 const home = process.env.MURIARC_NATIVE_E2E_HOME
 const phase = process.env.MURIARC_NATIVE_E2E_PHASE
-if (!home || !phase || !['write', 'read', 'workspace', 'assistant', 'mobile', 'standard'].includes(phase)) {
+if (!home || !phase || !['write', 'read', 'workspace', 'assistant', 'mobile', 'standard', 'members'].includes(phase)) {
   throw new Error('Use scripts/check_native_web.py')
 }
 const standard = phase === 'standard'
@@ -464,7 +465,11 @@ test('native web, real session and PostgreSQL ' + phase, async ({ page }) => {
       await test.step('paste measurements and preserve unsigned status', () => pasteMeasurements(page))
     }
     if (standard) await test.step('read standard fixture identities and totals', () => standardReadback(page))
-    else await test.step('verify records and their associations over HTTP', () => readback(page))
+    else if (phase === 'members') {
+      const privateConfig = JSON.parse(readFileSync(join(testRoot, 'config.json'), 'utf8'))
+      await test.step('verify independent project registration and access', () =>
+        testMembers(page, origin, privateConfig.root_password, project, pair, bulk[0], capture))
+    } else await test.step('verify records and their associations over HTTP', () => readback(page))
     if (phase === 'read' || phase === 'workspace') {
       await test.step('look up one scoped record without loading the whole registry', () => lookup(page))
       await test.step('inspect responsive pages', () => layouts(page))

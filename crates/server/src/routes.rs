@@ -112,6 +112,12 @@ pub fn application_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
 
 fn base_router(state: AppState) -> Router {
     let public = auth_api::public_router().layer(DefaultBodyLimit::max(MAX_API_JSON_BYTES));
+    #[cfg(feature = "postgres")]
+    let public = if admin_users::registration_available(&state) {
+        public.merge(admin_users::registration_router().layer(DefaultBodyLimit::max(8192)))
+    } else {
+        public
+    };
     let ready_json = Router::new()
         .merge(ai_api::router())
         .merge(ai_images::router())
@@ -135,7 +141,9 @@ fn base_router(state: AppState) -> Router {
         .merge(library::router());
     #[cfg(feature = "postgres")]
     let ready_json = ready_json
-        .merge(admin_users::router())
+        .merge(admin_users::router(admin_users::registration_available(
+            &state,
+        )))
         .merge(technical_logs::router());
     let ready = Router::new()
         .merge(ready_json.layer(DefaultBodyLimit::max(MAX_API_JSON_BYTES)))
@@ -184,7 +192,13 @@ async fn runtime_capabilities(
     headers: HeaderMap,
 ) -> Json<ItemResponse<crate::RuntimeCapabilities>> {
     let metadata = crate::auth::request_metadata(&headers);
-    item(state.deployment_security.capabilities(), &metadata)
+    let capabilities = state.deployment_security.capabilities();
+    #[cfg(feature = "postgres")]
+    let capabilities = crate::RuntimeCapabilities {
+        invitation_registration: admin_users::registration_available(&state),
+        ..capabilities
+    };
+    item(capabilities, &metadata)
 }
 
 async fn disable_shared_cache(request: Request, next: Next) -> axum::response::Response {

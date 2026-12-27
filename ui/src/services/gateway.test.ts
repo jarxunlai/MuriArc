@@ -1024,6 +1024,24 @@ describe('MuriArc gateway selection', () => {
     expect(typeof remote.clearAiApiKey).toBe('function')
   })
 
+  it('keeps invited registration separate from privileged invitation actions', async () => {
+    const routes: Array<[string, string, boolean]> = []
+    const remote = new RemoteHttpGateway({
+      fetch: async (url, init) => {
+        routes.push([String(url), init?.method ?? 'GET', new Headers(init?.headers).has('X-CSRF-Token')])
+        return new Response(null, { status: 201 })
+      },
+    })
+    const input = { email: 'member@example.org', displayName: '甲', password: 'example-only', code: 'placeholder' }
+    await remote.registerInvited(input)
+    expect(remote.currentSession).toBeUndefined()
+    await expect(remote.issueInvitation({ projectId: 'p1', email: input.email, currentPassword: 'example-only' }))
+      .rejects.toMatchObject({ code: 'csrf_unavailable' })
+    await expect(remote.revokeInvitation('i1', { expectedRevision: 1, currentPassword: 'example-only' }))
+      .rejects.toMatchObject({ code: 'csrf_unavailable' })
+    expect(routes).toEqual([['/api/v1/auth/register', 'POST', false]])
+  })
+
   it('uses an HttpOnly cookie session and attaches the in-memory CSRF token to mutations', async () => {
     const requests: Array<{ url: string; init?: RequestInit }> = []
     const fetchRequest = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {

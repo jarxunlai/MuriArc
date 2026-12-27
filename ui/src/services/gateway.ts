@@ -56,6 +56,9 @@ import type {
   Litter,
   LocusPrediction,
   LoginInput,
+  ProjectInvitation,
+  IssueInvitationInput,
+  InvitedRegistrationInput,
   LabRole,
   ManagedUser,
   ManagedUserStatus,
@@ -834,6 +837,7 @@ export interface RuntimeCapabilities {
   externalApiEnabled: boolean
   mcpEnabled: boolean
   chunkedAttachmentUpload: boolean
+  invitationRegistration?: boolean
 }
 
 export const currentRuntimeCapabilities = shallowRef<RuntimeCapabilities>({
@@ -1012,6 +1016,10 @@ export interface MuriArcGateway {
   decideAiDraft(draftId: string, input: AiDraftDecisionInput): Promise<AiDraftDecisionResponse>
   restoreSession?(): Promise<AuthSession>
   login?(input: LoginInput): Promise<AuthSession>
+  registerInvited?(input: InvitedRegistrationInput): Promise<void>
+  listInvitations?(): Promise<ProjectInvitation[]>
+  issueInvitation?(input: IssueInvitationInput): Promise<{ invitation: ProjectInvitation; code: string }>
+  revokeInvitation?(id: string, input: { expectedRevision: number; currentPassword: string }): Promise<void>
   logout?(): Promise<void>
   changePassword?(input: ChangePasswordInput): Promise<AuthSession>
   updateProfile?(input: UpdateProfileInput): Promise<AuthSession>
@@ -2194,6 +2202,7 @@ interface RawRuntimeCapabilities {
   external_api_enabled: boolean
   mcp_enabled: boolean
   chunked_attachment_upload: boolean
+  invitation_registration?: boolean
 }
 
 interface RawAiCitation {
@@ -2405,6 +2414,7 @@ export class RemoteHttpGateway implements MuriArcGateway {
       externalApiEnabled: raw.external_api_enabled,
       mcpEnabled: raw.mcp_enabled,
       chunkedAttachmentUpload: raw.chunked_attachment_upload,
+      invitationRegistration: raw.invitation_registration === true,
     }
     if (!Number.isSafeInteger(capabilities.passwordMinChars)
       || capabilities.passwordMinChars < 8
@@ -2515,6 +2525,27 @@ export class RemoteHttpGateway implements MuriArcGateway {
         this.restoringSession = undefined
       })
     return this.restoringSession
+  }
+
+  async registerInvited(input: InvitedRegistrationInput): Promise<void> {
+    await this.send('/auth/register', { method: 'POST', body: JSON.stringify(input) }, { csrf: false })
+  }
+
+  async listInvitations(): Promise<ProjectInvitation[]> {
+    return (await this.request<ApiCollection<ProjectInvitation>>('/admin/invitations')).data
+  }
+
+  async issueInvitation(input: IssueInvitationInput): Promise<{ invitation: ProjectInvitation; code: string }> {
+    const result = await this.request<ApiItem<{ invitation: ProjectInvitation; code: string }>>(
+      '/admin/invitations', { method: 'POST', body: JSON.stringify(input) },
+    )
+    return result.data
+  }
+
+  async revokeInvitation(id: string, input: { expectedRevision: number; currentPassword: string }): Promise<void> {
+    await this.send(`/admin/invitations/${encodeURIComponent(id)}/revoke`, {
+      method: 'POST', body: JSON.stringify(input),
+    })
   }
 
   async login(input: LoginInput): Promise<AuthSession> {

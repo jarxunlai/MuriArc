@@ -55,6 +55,8 @@ login backoff state for the Cloudflare Public Profile, then re-installs the
 generation write fences so the new auth table is part of the same recovery and
 Write Lease boundary. It stores no probed email address or Cloudflare secret.
 
+PostgreSQL migration `0035` adds private project invitations, code digests and issuer revisions with the same Write Lease fences. Existing users get no additional grants. Native preview initialization checks the installed migration versions against the package.
+
 The data root contains `deployment-generation.json`. Server and Desktop compare
 its generation, Epoch, and Backend digest with the database before opening the
 application. Missing or mismatched manifests are never reconstructed during an

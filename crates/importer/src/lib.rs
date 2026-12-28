@@ -96,20 +96,35 @@ pub struct FieldMapping {
     pub columns: BTreeMap<String, String>,
 }
 
+/// Human display identifiers in animal, measurement and genotyping tables.
+/// Internal animal_uuid remains a separate, explicit column.
+const DISPLAY_ID_HEADERS: &[&str] = &[
+    "display_id",
+    "animal_id",
+    "mouse_id",
+    "id",
+    "小鼠id",
+    "小鼠编号",
+    "动物编号",
+    "动物显示编号",
+    "显示编号",
+    "编号",
+];
+
 impl FieldMapping {
     pub fn infer(headers: &[String]) -> Self {
         let aliases: BTreeMap<&str, &[&str]> = BTreeMap::from([
-            (
-                "display_id",
-                &["display_id", "id", "mouse_id", "小鼠id", "小鼠编号", "编号"] as &[_],
-            ),
+            ("display_id", DISPLAY_ID_HEADERS),
             ("sex", &["sex", "gender", "性别"] as &[_]),
             (
                 "birth_date",
                 &["birth_date", "birthday", "dob", "出生日期"] as &[_],
             ),
             ("strain", &["strain", "品系"] as &[_]),
-            ("cage", &["cage", "cage_id", "笼位", "笼位id"] as &[_]),
+            (
+                "cage",
+                &["cage", "cage_id", "笼位", "笼位id", "笼位编号", "初始笼位"] as &[_],
+            ),
             ("genotype", &["genotype", "基因型"] as &[_]),
             ("father", &["father", "sire", "父本"] as &[_]),
             ("mother", &["mother", "dam", "母本"] as &[_]),
@@ -552,9 +567,9 @@ fn strip_bom(value: &str) -> &str {
 }
 fn normalize_sex(value: &str) -> Option<&'static str> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "m" | "male" | "雄" | "雄性" => Some("male"),
-        "f" | "female" | "雌" | "雌性" => Some("female"),
-        "unknown" => Some("unknown"),
+        "m" | "male" | "雄" | "雄性" | "公" | "♂" => Some("male"),
+        "f" | "female" | "雌" | "雌性" | "母" | "♀" => Some("female"),
+        "unknown" | "未知" => Some("unknown"),
         _ => None,
     }
 }
@@ -647,6 +662,31 @@ pub(crate) fn validate_mapping_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chinese_template_labels_round_trip_and_identifiers_keep_leading_zeroes() {
+        let schema = animal_import_schema();
+        let labels = schema
+            .fields
+            .iter()
+            .map(|f| f.label.clone())
+            .collect::<Vec<_>>();
+        let mapping = FieldMapping::infer(&labels);
+        for field in schema.fields {
+            assert_eq!(mapping.columns.get(&field.key), Some(&field.label));
+        }
+        for label in ["动物显示编号", "动物编号", "显示编号"] {
+            let text = format!("{label},性别,初始笼位\n001,♀,R1\n002,公,R1\n003,未知,R1\n");
+            let table = read_csv(text.as_bytes()).unwrap();
+            let preview = preview_animals(&table, &FieldMapping::infer(&table.headers));
+            assert!(preview.issues.is_empty(), "{:?}", preview.issues);
+            assert_eq!(preview.accepted_rows[0].display_id, "001");
+            assert_eq!(preview.accepted_rows[0].cage.as_deref(), Some("R1"));
+            assert_eq!(preview.accepted_rows[0].sex.as_deref(), Some("female"));
+            assert_eq!(preview.accepted_rows[1].sex.as_deref(), Some("male"));
+            assert_eq!(preview.accepted_rows[2].sex.as_deref(), Some("unknown"));
+        }
+    }
 
     #[test]
     fn csv_numeric_ids_remain_valid_strings() {

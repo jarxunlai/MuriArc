@@ -139,6 +139,9 @@ jobs:
       - name: Install Playwright browser
         working-directory: ui
         run: pnpm exec playwright install --with-deps chromium
+      - name: Offline preview from a local file
+        working-directory: ui
+        run: pnpm run test:preview --project=chromium
       - name: Responsive end-to-end tests
         working-directory: ui
         run: pnpm run test:e2e

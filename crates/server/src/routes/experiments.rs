@@ -2,7 +2,9 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use muriarc_application::{
     CreateExperimentCommand, TransitionExperimentCommand, create_experiment, transition_experiment,
 };
-use muriarc_core::{Experiment, ExperimentFilter, ExperimentStatus, Permission};
+use muriarc_core::{
+    Experiment, ExperimentFilter, ExperimentOverview, ExperimentStatus, Permission,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -33,7 +35,7 @@ async fn list(
     principal: AuthPrincipal,
     metadata: RequestMetadata,
     ApiQuery(query): ApiQuery<ListQuery>,
-) -> Result<Json<CollectionResponse<Experiment>>, ApiError> {
+) -> Result<Json<CollectionResponse<ExperimentOverview>>, ApiError> {
     scope::project_with_permission(
         &state,
         &principal,
@@ -42,11 +44,15 @@ async fn list(
         Permission::ReadExperiment,
     )
     .await?;
-    let experiments = store(
-        state.store.list_experiments(&ExperimentFilter {
-            project_id: query.project_id,
-            status: query.status,
-        }),
+    let experiments = application(
+        muriarc_application::experiment_overviews(
+            state.store.as_ref(),
+            principal.lab_id,
+            &ExperimentFilter {
+                project_id: query.project_id,
+                status: query.status,
+            },
+        ),
         &metadata,
     )
     .await?;
@@ -77,6 +83,7 @@ struct CreateRequest {
     name: String,
     description: Option<String>,
     template_version_id: Option<Uuid>,
+    starts_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 async fn create(
@@ -101,7 +108,7 @@ async fn create(
                 template_version_id: payload.template_version_id,
                 name: payload.name,
                 description: payload.description,
-                starts_at: None,
+                starts_at: payload.starts_at,
                 now: chrono::Utc::now(),
             },
             &audit,

@@ -1214,6 +1214,7 @@ pub async fn collect_animal_export_records_scoped(
         .collect::<BTreeMap<_, _>>();
     let mut animals = store
         .list_animals(&AnimalFilter {
+            animal_id: None,
             lab_id,
             project_id,
             cage_id: None,

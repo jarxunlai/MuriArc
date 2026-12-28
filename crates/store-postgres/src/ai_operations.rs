@@ -7,10 +7,11 @@ use muriarc_core::ai_store_validation::{
 };
 use muriarc_core::{
     AiAutonomyGrant, AiConversation, AiConversationArchiveFilter, AiConversationFilter,
-    AiConversationMessage, AiConversationUpdate, AiExperimentGroupingApplication, AiOperationStore,
-    AnimalEvent, AnimalEventKind, Approval, ApprovalDecision, AuditAction, AuditContext,
-    EntityType, ExperimentStatus, Measurement, Participation, ProjectStatus, Provenance,
-    ProvenanceSource, RecordStatus, StoreError, StoreResult, ToolRun, ToolRunStatus,
+    AiConversationMessage, AiConversationUpdate, AiExperimentGroupingApplication,
+    AiManagementAction, AiManagementApplication, AiOperationStore, AnimalEvent, AnimalEventKind,
+    AnimalStatus, Approval, ApprovalDecision, AuditAction, AuditContext, EntityType,
+    ExperimentStatus, Measurement, Participation, ProjectAnimalAssignment, ProjectStatus,
+    Provenance, ProvenanceSource, RecordStatus, StoreError, StoreResult, ToolRun, ToolRunStatus,
     ai_source_ref_safe_audit_snapshot,
 };
 use sqlx::{Postgres, QueryBuilder, Row, postgres::PgRow};
@@ -690,6 +691,12 @@ impl AiOperationStore for PostgresStore {
         if let Some(project_id) = filter.project_id {
             query.push(" AND project_id = ").push_bind(project_id);
         }
+        if let Some(ids) = &filter.visible_project_ids {
+            query
+                .push(" AND (project_id IS NULL OR project_id = ANY(")
+                .push_bind(ids.as_slice())
+                .push("))");
+        }
         if let Some(title_query) = title_query {
             query
                 .push(" AND strpos(lower(title), lower(")
@@ -898,26 +905,69 @@ impl AiOperationStore for PostgresStore {
         .await
     }
 
-    async fn list_ai_conversation_messages(
+    async fn list_ai_messages_before(
         &self,
         conversation_id: Uuid,
+        before_sequence: Option<i64>,
         limit: u32,
     ) -> StoreResult<Vec<AiConversationMessage>> {
-        if limit == 0 || limit > 200 {
+        if limit == 0 || limit > 200 || before_sequence.is_some_and(|seq| seq < 1) {
             return Err(StoreError::Validation(
-                "AI conversation message limit must be between 1 and 200".to_owned(),
+                "invalid AI message cursor or page size".to_owned(),
             ));
         }
         let mut rows = sqlx::query(&format!(
-            "SELECT {MESSAGE_COLUMNS} FROM ai_conversation_messages WHERE conversation_id = $1 AND deleted_at IS NULL ORDER BY sequence DESC LIMIT $2"
+            "SELECT {MESSAGE_COLUMNS} FROM ai_conversation_messages WHERE conversation_id = $1 AND deleted_at IS NULL AND sequence < $2 ORDER BY sequence DESC LIMIT $3"
         ))
         .bind(conversation_id)
+        .bind(before_sequence.unwrap_or(i64::MAX))
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
         rows.reverse();
         rows.iter().map(message_from_row).collect()
+    }
+
+    async fn ai_prompt_history(
+        &self,
+        conversation: &AiConversation,
+        turns: u32,
+    ) -> StoreResult<Vec<muriarc_core::AiHistoryEntry>> {
+        if turns > 100 {
+            return Err(StoreError::Validation(
+                "history limit exceeds 100 turns".to_owned(),
+            ));
+        }
+        let text = if turns == 0 {
+            "'' AS content"
+        } else {
+            "content"
+        };
+        let rows = sqlx::query(&format!(
+            "SELECT sequence, role, {text} FROM ai_conversation_messages
+             WHERE conversation_id = $1 AND lab_id = $2 AND user_id = $3
+               AND project_id IS NOT DISTINCT FROM $4 AND deleted_at IS NULL
+             ORDER BY sequence DESC LIMIT $5"
+        ))
+        .bind(conversation.id)
+        .bind(conversation.lab_id)
+        .bind(conversation.user_id)
+        .bind(conversation.project_id)
+        .bind(i64::from(turns.max(1)) * 2)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        rows.iter()
+            .rev()
+            .map(|row| {
+                Ok(muriarc_core::AiHistoryEntry {
+                    sequence: row.try_get("sequence").map_err(map_sqlx)?,
+                    role: super::decode(row.try_get("role").map_err(map_sqlx)?)?,
+                    content: row.try_get("content").map_err(map_sqlx)?,
+                })
+            })
+            .collect()
     }
 
     async fn get_ai_autonomy_grant(
@@ -1066,22 +1116,64 @@ impl AiOperationStore for PostgresStore {
         approval_from_row(&row)
     }
 
-    async fn list_approvals(
+    async fn list_approval_records(
         &self,
         filter: &muriarc_core::AiApprovalFilter,
-    ) -> StoreResult<Vec<Approval>> {
-        let decision = filter.decision.map(|value| encode(&value)).transpose()?;
-        let rows = sqlx::query(
-            "SELECT a.id, a.tool_run_id, a.requested_diff_json, a.decision, a.decided_by, a.decided_at, a.reason, a.created_at, a.updated_at, a.deleted_at, a.revision FROM ai_approvals a JOIN ai_tool_runs t ON t.id = a.tool_run_id WHERE t.lab_id = $1 AND t.user_id = $2 AND ($3::uuid IS NULL OR t.project_id = $3) AND ($4::text IS NULL OR a.decision = $4) AND a.deleted_at IS NULL AND t.deleted_at IS NULL ORDER BY a.created_at DESC, a.id",
-        )
-        .bind(filter.lab_id)
-        .bind(filter.user_id)
-        .bind(filter.project_id)
-        .bind(decision)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
-        rows.iter().map(approval_from_row).collect()
+        page: Option<(Uuid, &[Uuid])>,
+    ) -> StoreResult<Vec<(Approval, muriarc_core::AiApprovalOrigin)>> {
+        if let Some((_, ids)) = page {
+            if ids.len() > muriarc_core::MAX_AI_APPROVAL_READ_BATCH {
+                return Err(StoreError::Validation("approval page too large".into()));
+            }
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+        let mut query = sqlx::QueryBuilder::<Postgres>::new(
+            "SELECT a.id, a.tool_run_id, a.requested_diff_json, a.decision, a.decided_by,
+                    a.decided_at, a.reason, a.created_at, a.updated_at, a.deleted_at, a.revision,
+                    t.lab_id, t.project_id, t.user_id, t.conversation_id, t.tool_name
+             FROM ai_approvals a JOIN ai_tool_runs t ON t.id = a.tool_run_id WHERE t.lab_id = ",
+        );
+        query
+            .push_bind(filter.lab_id)
+            .push(" AND t.user_id = ")
+            .push_bind(filter.user_id)
+            .push(" AND a.deleted_at IS NULL AND t.deleted_at IS NULL");
+        if let Some(project_id) = filter.project_id {
+            query.push(" AND t.project_id = ").push_bind(project_id);
+        }
+        if let Some(decision) = filter.decision {
+            query
+                .push(" AND a.decision = ")
+                .push_bind(encode(&decision)?);
+        }
+        if let Some((conversation_id, ids)) = page {
+            query
+                .push(" AND t.conversation_id = ")
+                .push_bind(conversation_id);
+            query.push(" AND a.id = ANY(").push_bind(ids).push(")");
+        }
+        query.push(" ORDER BY a.created_at DESC, a.id");
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        rows.iter()
+            .map(|row| {
+                let approval = approval_from_row(row)?;
+                let origin = muriarc_core::AiApprovalOrigin {
+                    id: approval.tool_run_id,
+                    lab_id: row.try_get("lab_id").map_err(map_sqlx)?,
+                    user_id: row.try_get("user_id").map_err(map_sqlx)?,
+                    project_id: row.try_get("project_id").map_err(map_sqlx)?,
+                    conversation_id: row.try_get("conversation_id").map_err(map_sqlx)?,
+                    tool_name: row.try_get("tool_name").map_err(map_sqlx)?,
+                };
+                Ok((approval, origin))
+            })
+            .collect()
     }
 
     async fn finalize_ai_draft(
@@ -1113,6 +1205,181 @@ impl AiOperationStore for PostgresStore {
             audit,
         )
         .await?;
+        tx.commit().await.map_err(map_sqlx)
+    }
+
+    async fn apply_ai_management_draft(
+        &self,
+        application: &AiManagementApplication,
+        tool: &ToolRun,
+        expected_tool_revision: i64,
+        approval: &Approval,
+        expected_approval_revision: i64,
+        audit: &AuditContext,
+    ) -> StoreResult<()> {
+        application.validate_for_apply(tool, approval, audit)?;
+        let now = approval
+            .decided_at
+            .ok_or_else(|| StoreError::Validation("missing human decision time".to_owned()))?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx)?;
+        let before_approval = approval_in_tx(&mut tx, approval.id).await?;
+        if before_approval.requested_diff.pointer("/draft/payload")
+            != approval.requested_diff.pointer("/draft/payload")
+            || before_approval.requested_diff.pointer("/draft/changes")
+                != approval.requested_diff.pointer("/draft/changes")
+        {
+            return Err(StoreError::Conflict(
+                "reviewed AI proposal changed".to_owned(),
+            ));
+        }
+        // Resolve first inside the same transaction. A replay loses the revision
+        // check here, and any domain conflict rolls this decision back as well.
+        update_resolution_tx(
+            &mut tx,
+            tool,
+            expected_tool_revision,
+            approval,
+            expected_approval_revision,
+            audit,
+        )
+        .await?;
+        let project: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM projects WHERE id = $1 AND lab_id = $2 AND status = $3 AND name = $4 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(application.project_id).bind(application.lab_id)
+        .bind(encode(&ProjectStatus::Active)?).bind(&application.project_name)
+        .fetch_optional(&mut *tx).await.map_err(map_sqlx)?;
+        if project != Some(application.expected_project_revision) {
+            return Err(StoreError::Conflict(
+                "project changed after review".to_owned(),
+            ));
+        }
+        let mut references = application.referenced_animals().iter().collect::<Vec<_>>();
+        references.sort_by_key(|animal| animal.id);
+        for expected in references {
+            if matches!(
+                application.action,
+                AiManagementAction::CreateBreedingPair { .. }
+            ) {
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind(expected.id.to_string())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+            }
+            let row = sqlx::query(
+                "SELECT a.revision, a.current_status FROM animals a JOIN project_animal_assignments p ON p.animal_id = a.id AND p.lab_id = a.lab_id WHERE a.id = $1 AND a.lab_id = $2 AND p.project_id = $3 AND a.display_id = $4 AND a.deleted_at IS NULL AND p.deleted_at IS NULL FOR UPDATE OF a, p",
+            )
+            .bind(expected.id).bind(application.lab_id)
+            .bind(application.project_id).bind(&expected.display_id)
+            .fetch_optional(&mut *tx).await.map_err(map_sqlx)?
+            .ok_or_else(|| StoreError::Conflict("animal is no longer assigned to this project".to_owned()))?;
+            let revision: i64 = row.try_get("revision").map_err(map_sqlx)?;
+            let status: AnimalStatus =
+                super::decode(row.try_get("current_status").map_err(map_sqlx)?)?;
+            if revision != expected.revision
+                || (matches!(
+                    application.action,
+                    AiManagementAction::CreateBreedingPair { .. }
+                ) && status != AnimalStatus::Alive)
+            {
+                return Err(StoreError::Conflict(
+                    "animal changed after review".to_owned(),
+                ));
+            }
+        }
+        let origin = Some(tool);
+        match &application.action {
+            AiManagementAction::RegisterAnimal { animal } => {
+                super::registry_writes::register(&mut tx, animal, &[], audit, origin).await?;
+                let assignment = ProjectAnimalAssignment::new(
+                    application.lab_id,
+                    application.project_id,
+                    animal.id,
+                    audit.actor.user_id,
+                    None,
+                    now,
+                );
+                super::registry_writes::assign(&mut tx, &[assignment], audit, origin).await?;
+            }
+            AiManagementAction::AnimalNote {
+                event_id,
+                animal,
+                body,
+            } => {
+                let mut event = AnimalEvent::new(
+                    application.lab_id,
+                    animal.id,
+                    AnimalEventKind::Note { body: body.clone() },
+                    now,
+                    now,
+                );
+                event.id = *event_id;
+                event.project_id = Some(application.project_id);
+                event.recorded_by = audit.actor.user_id;
+                append_derived_animal_event(&mut tx, &event, audit).await?;
+            }
+            AiManagementAction::CreateExperiment {
+                experiment,
+                template,
+            } => {
+                if let Some(version) = template {
+                    let revision: Option<i64> = sqlx::query_scalar(
+                        "SELECT revision FROM experiment_template_versions
+                         WHERE id = $1 AND lab_id = $2 AND name = $3 AND version = $4
+                           AND status = 'published' AND deleted_at IS NULL FOR SHARE",
+                    )
+                    .bind(version.id)
+                    .bind(application.lab_id)
+                    .bind(&version.name)
+                    .bind(version.version)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(map_sqlx)?;
+                    if revision != Some(version.revision) {
+                        return Err(StoreError::Conflict(
+                            "published template changed after review".to_owned(),
+                        ));
+                    }
+                }
+                super::registry_writes::experiment(&mut tx, experiment, audit).await?;
+            }
+            AiManagementAction::CreateBreedingPair {
+                pair,
+                colony_name,
+                colony_revision,
+                ..
+            } => {
+                let revision: Option<i64> = sqlx::query_scalar(
+                    "SELECT revision FROM colonies WHERE id = $1 AND lab_id = $2 AND name = $3 AND deleted_at IS NULL FOR UPDATE",
+                )
+                .bind(pair.colony_id).bind(application.lab_id).bind(colony_name)
+                .fetch_optional(&mut *tx).await.map_err(map_sqlx)?;
+                if revision != Some(*colony_revision) {
+                    return Err(StoreError::Conflict(
+                        "colony changed after review".to_owned(),
+                    ));
+                }
+                super::registry_writes::pair(&mut tx, pair, audit, origin).await?;
+            }
+        }
+        // Registration and breeding already record provenance for each row.
+        if matches!(
+            application.action,
+            AiManagementAction::CreateExperiment { .. } | AiManagementAction::AnimalNote { .. }
+        ) {
+            let (kind, id) = application.entity();
+            let origin = Provenance::from_audit(
+                application.lab_id,
+                Some(application.project_id),
+                kind,
+                id,
+                audit,
+                now,
+            )
+            .with_ai_origin(origin);
+            insert_provenance(&mut tx, &origin).await?;
+        }
         tx.commit().await.map_err(map_sqlx)
     }
 

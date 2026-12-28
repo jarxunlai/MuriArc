@@ -678,10 +678,12 @@ describe('MuriArc gateway selection', () => {
 
     await remote.listAiConversations('project-1', 30)
     await remote.getAiConversation('conversation-1', 60)
+    await remote.getAiConversation('conversation-1', 60, 17)
 
     expect(requests.map((request) => request.url)).toEqual([
       'https://lab.example/api/v1/ai/conversations?limit=30&project_id=project-1',
       'https://lab.example/api/v1/ai/conversations/conversation-1?limit=60',
+      'https://lab.example/api/v1/ai/conversations/conversation-1?limit=60&before_sequence=17',
     ])
     expect(requests.every((request) => new Headers(request.init?.headers).get('X-CSRF-Token') === null)).toBe(true)
   })
@@ -1020,6 +1022,24 @@ describe('MuriArc gateway selection', () => {
     expect(typeof remote.getAiSettings).toBe('function')
     expect(typeof remote.saveAiSettings).toBe('function')
     expect(typeof remote.clearAiApiKey).toBe('function')
+  })
+
+  it('keeps invited registration separate from privileged invitation actions', async () => {
+    const routes: Array<[string, string, boolean]> = []
+    const remote = new RemoteHttpGateway({
+      fetch: async (url, init) => {
+        routes.push([String(url), init?.method ?? 'GET', new Headers(init?.headers).has('X-CSRF-Token')])
+        return new Response(null, { status: 201 })
+      },
+    })
+    const input = { email: 'member@example.org', displayName: '甲', password: 'example-only', code: 'placeholder' }
+    await remote.registerInvited(input)
+    expect(remote.currentSession).toBeUndefined()
+    await expect(remote.issueInvitation({ projectId: 'p1', email: input.email, currentPassword: 'example-only' }))
+      .rejects.toMatchObject({ code: 'csrf_unavailable' })
+    await expect(remote.revokeInvitation('i1', { expectedRevision: 1, currentPassword: 'example-only' }))
+      .rejects.toMatchObject({ code: 'csrf_unavailable' })
+    expect(routes).toEqual([['/api/v1/auth/register', 'POST', false]])
   })
 
   it('uses an HttpOnly cookie session and attaches the in-memory CSRF token to mutations', async () => {
@@ -1947,6 +1967,51 @@ describe('MuriArc gateway selection', () => {
     expect(urls.some((url) => url.includes('project_id='))).toBe(false)
   })
 
+  it('limits animal lookups to eight scoped matches and cancels obsolete requests', async () => {
+    const row = {
+      animal: { id: 'a', display_id: '001', sex: 'female', current_status: 'alive' },
+      projects: [{ id: 'p', name: 'Lab' }], genotype: 'WT', latest_weight: null,
+    }
+    const fetchRequest = vi.fn(async (_url: RequestInfo | URL, _init?: RequestInit) => new Response(
+      JSON.stringify({ data: Array(9).fill(row) }), { headers: { 'Content-Type': 'application/json' } },
+    ))
+    const remote = new RemoteHttpGateway({ baseUrl: 'https://lab.example/api/v1', fetch: fetchRequest })
+    const controller = new AbortController()
+    expect(await remote.searchAnimalSummaries(' 001 ', { projectId: 'p' }, controller.signal)).toHaveLength(8)
+    const [request, init] = fetchRequest.mock.calls[0]
+    const url = new URL(String(request))
+    expect(Object.fromEntries(url.searchParams)).toEqual({ q: '001', limit: '8', offset: '0', project_id: 'p' })
+    expect(init?.signal).toBe(controller.signal)
+    expect(await remote.searchAnimalSummaries(' ')).toEqual([])
+    expect(await remote.searchAnimalSummaries('甲'.repeat(86))).toEqual([])
+    expect(fetchRequest).toHaveBeenCalledOnce()
+    await expect(remote.searchAnimalSummaries('001', { projectId: 'other' })).rejects.toThrow('当前项目')
+  })
+
+  it('opens a scoped animal with one record read, reuses known cage names and rejects mixed scopes', async () => {
+    const raw = {
+      overview: {
+        animal: { id: 'a', display_id: 'M-01', sex: 'male', current_status: 'alive', current_cage_id: 'c' },
+        projects: [{ id: 'p', name: 'Lab' }], genotype: 'WT',
+        latest_weight: { value: 1000.125, unit: 'mg', status: 'draft', measured_at: '2026-09-11T00:00:00Z' },
+      },
+      events: [{ id: 'evt', kind: { type: 'transferred', to_cage_id: 'c' }, occurred_at: '2026-09-12T00:00:00Z' }],
+      experiments: [], measurements: [], samples: [], attachments: [], pedigree: [], audits: [], audit_visible: false, provenance: [],
+    }
+    const fetchRequest = vi.fn(async () => new Response(JSON.stringify({ data: raw, request_id: 'req-id' }), {
+      headers: { 'Content-Type': 'application/json' },
+    }))
+    const remote = new RemoteHttpGateway({ baseUrl: 'https://lab.example/api/v1', fetch: fetchRequest })
+    const record = await remote.getAnimalRecord('a', new Map([['c', 'C-10']]), { projectId: 'p' })
+    expect(fetchRequest).toHaveBeenCalledOnce()
+    expect(record.summary.code).toBe('M-01')
+    expect(record.summary).toMatchObject({ weight: 1000.125, weightUnit: 'mg', weightStatus: 'draft' })
+    expect(record.summary.timeline[0].detail).toContain('C-10')
+    expect(record.detail.timeline).toBe(record.summary.timeline)
+    await expect(remote.getAnimalRecord('a', new Map(), { projectId: 'other' })).rejects.toThrow('当前项目')
+    await expect(remote.getAnimalRecord('other', new Map(), { projectId: 'p' })).rejects.toThrow('当前项目')
+  })
+
   it('preserves failed and cancelled Job terminal states', async () => {
     const fetchRequest = vi.fn(async () => new Response(JSON.stringify({
       data: [
@@ -1978,6 +2043,66 @@ describe('MuriArc gateway selection', () => {
     expect(jobs.map((job) => job.status)).toEqual(['failed', 'cancelled'])
     expect(jobs[0].detail).toContain('失败')
     expect(jobs[1].detail).toContain('取消')
+  })
+
+  it('keeps identifier scope, initial cage and explicit project assignment independent', async () => {
+    const writes: Record<string, unknown>[] = []
+    const calls: string[] = []
+    const rawExperiment = {
+      id: 'exp-1', project_id: 'p1', name: 'Study', status: 'active', starts_at: '2026-09-17T00:00:00Z',
+      meta: { revision: 2 }, animal_count: 4, completed_steps: 1, planned_steps: 2, total_steps: 3,
+      groups: [{ name: 'Control', count: 2 }, { name: 'Empty', count: 0 }],
+    }
+    const request = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input).replace('https://lab.example/api/v1', '')
+      calls.push(path)
+      const response = (data: unknown) => new Response(JSON.stringify({ data, request_id: 'req-1' }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      })
+      if (path === '/auth/login') return response({
+        user: { id: 'u1', lab_id: 'l1', display_name: 'Test', lab_roles: ['lab_admin'], project_roles: [], authentication: 'session' },
+        csrf_token: 'synthetic', expires_at: '2099-01-01T00:00:00Z',
+      })
+      if (init?.method === 'POST') writes.push(JSON.parse(String(init.body)))
+      if (path === '/animals') return response({ id: 'a1', display_id: 'M001', current_cage_id: 'c1', current_status: 'alive' })
+      if (path === '/projects/p1') return response({ id: 'p1', name: 'Project' })
+      if (path === '/projects') return response([{ id: 'p1', name: 'Project' }])
+      if (path === '/experiments') return response(rawExperiment)
+      if (path === '/experiments?project_id=p1') return response([rawExperiment])
+      if (path === '/observations/current?experiment_id=exp-1&offset=0&limit=500') return response([{
+        observation: {
+          id: 'obs', project_id: 'p1', experiment_id: 'exp-1', experiment_event_id: 'event', definition_id: 'weight',
+          subject_type: 'animal', subject_id: 'a1', context: {}, current_value_version: 3, meta: { revision: 3 },
+        }, value: {
+          id: 'v3', observation_id: 'obs', version: 3, value: { type: 'number', value: 0 },
+          recorded_at: '2026-01-01T00:00:00Z', meta: { revision: 1 },
+        },
+      }])
+      throw new Error('unexpected route ' + path)
+    })
+    const gateway = new RemoteHttpGateway({ baseUrl: 'https://lab.example/api/v1', fetch: request })
+    await gateway.login({ email: 'u@example.test', password: 'synthetic' })
+    const created = await gateway.createAnimal({
+      displayId: 'M001', identifierScope: 'lab', cageId: 'c1', assignmentProjectId: 'p1', sex: 'unknown', strain: 'A',
+    })
+    await gateway.createAnimal({
+      displayId: 'M002', identifierScope: 'project', projectId: 'p1', sex: 'unknown', strain: 'A',
+    })
+    expect(created.cageId).toBe('c1')
+    expect(writes[0]).toMatchObject({ initial_cage_id: 'c1', assignment_project_id: 'p1', project_id: null })
+    expect(writes[1].project_id).toBe('p1')
+    expect(writes[1]).not.toHaveProperty('assignment_project_id')
+    await gateway.createExperiment({
+      projectId: 'p1', name: 'Study', templateVersionId: 't1', description: '', startDate: '2026-09-17',
+    })
+    expect(writes[2].starts_at).toBe('2026-09-17T00:00:00Z')
+    expect((await gateway.listExperiments())[0]).toMatchObject({
+      animalCount: 4, completedSteps: 1, plannedSteps: 2, totalSteps: 3, startDate: '2026-09-17',
+      groups: [{ name: 'Control', count: 2 }, { name: 'Empty', count: 0 }],
+    })
+    const rows = await gateway.currentObservations('exp-1')
+    expect(rows[0].value).toMatchObject({ version: 3, value: { type: 'number', value: 0 } })
+    expect(calls.filter((path) => path.startsWith('/observations'))).toHaveLength(1)
   })
 
   it('automatically scopes Project Viewer animal, experiment, and template lists', async () => {

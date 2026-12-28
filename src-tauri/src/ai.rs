@@ -361,14 +361,16 @@ impl DesktopAiState {
         project_id: Option<Uuid>,
         title_query: Option<String>,
         archive: AiConversationArchiveFilter,
+        offset: u32,
         limit: u32,
     ) -> Result<Vec<AssistantConversationSummary>, DesktopAiError> {
         self.workflow
-            .list_conversations(
+            .conversation_page(
                 &self.context().await?,
                 project_id,
                 title_query,
                 archive,
+                offset,
                 limit,
             )
             .await
@@ -398,9 +400,15 @@ impl DesktopAiState {
         &self,
         conversation_id: Uuid,
         limit: u32,
+        before_sequence: Option<i64>,
     ) -> Result<AssistantConversationDetail, DesktopAiError> {
         self.workflow
-            .get_conversation(&self.context().await?, conversation_id, limit)
+            .get_conversation_before(
+                &self.context().await?,
+                conversation_id,
+                before_sequence,
+                limit,
+            )
             .await
             .map_err(Into::into)
     }
@@ -515,6 +523,17 @@ impl DesktopAiState {
                 ToolScope::Export,
             ])),
         )
+        .with_management_access(project_ids.iter().copied().map(|id| {
+            (
+                id,
+                muriarc_ai::ManagementAccess {
+                    register_animals: true,
+                    annotate_animals: true,
+                    design_experiments: true,
+                    manage_breeding: true,
+                },
+            )
+        }))
         .with_data_access(
             project_ids.iter().copied(),
             project_ids.iter().copied(),

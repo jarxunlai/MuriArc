@@ -101,6 +101,17 @@ impl Provenance {
         }
     }
 
+    /// Preserve the deciding human while attributing an approved draft to
+    /// its tool run. Ordinary manual writes keep their original provenance.
+    pub fn with_ai_origin(mut self, tool: Option<&crate::ToolRun>) -> Self {
+        if let Some(tool) = tool {
+            self.source = ProvenanceSource::Ai;
+            self.tool_run_id = Some(tool.id);
+            self.project_id = tool.project_id;
+        }
+        self
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.id.is_nil()
             || self.lab_id.is_nil()

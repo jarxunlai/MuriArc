@@ -187,6 +187,9 @@ function assistantFixture(mode: 'local' | 'remote' = 'local') {
       jobId: 'job-1',
     }),
     draftBusy: vi.fn(() => false),
+    firstSequence: ref(1),
+    loadingEarlier: ref(false),
+    loadEarlierMessages: vi.fn(),
   }
 }
 
@@ -356,6 +359,60 @@ describe('AiConversation reinforced approval', () => {
     expect(wrapper.get('[aria-label="AI 部分结果提示"]').text()).toContain(
       '已保留本轮成功查询的部分结果',
     )
+  })
+
+  it('shows the reviewed fields and ignores a stale approval queue after a decision', async () => {
+    const management: AiWriteDraft = {
+      ...draft(), kind: 'ordinary_write', requirement: 'preview_confirmation',
+      tool: 'animal_registration_draft', status: 'applied', revision: 3, appliedEntityId: 'a-registered',
+      importPreview: undefined, changes: [
+        { path: '/display_id', before: null, after: 'M-009' },
+        { path: '/sex', before: null, after: 'female' },
+        { path: '/strain', before: null, after: '<img src=x>' },
+        { path: '/assign_to_project', before: null, after: true },
+      ],
+    }
+    mocks.assistant.pendingDrafts.value = [{ ...management, revision: 1, status: 'pending_approval' }]
+    mocks.assistant.conversationDrafts.value = [management]
+    const wrapper = mount(AiConversation, { attachTo: document.body, global: { plugins: [naive], stubs: { RouterLink: true } } })
+    const preview = wrapper.get('[aria-label="待核对的业务内容"]')
+    expect(preview.find('dl').exists()).toBe(false)
+    expect(preview.get('.disclosure').attributes('aria-expanded')).toBe('false')
+    await preview.get('.disclosure').trigger('click')
+    expect(preview.get('.disclosure').attributes('aria-expanded')).toBe('true')
+    expect(preview.get('dl').isVisible()).toBe(true)
+    for (const value of ['动物编号', 'M-009', '雌', '加入项目', 'a-registered', '<img src=x>']) {
+      expect(preview.text()).toContain(value)
+    }
+    expect(preview.find('img').exists()).toBe(false)
+    expect(wrapper.text()).toContain('已写入')
+    expect(wrapper.find('[data-testid^="approve-draft-"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('displays the estimated budget and cycles through matching loaded messages without submitting', async () => {
+    const first: AiMessage = { id: '1', role: 'user', content: '查找 M-001', createdAt: '2026-07-23T10:00:00Z' }
+    mocks.assistant.messages.value = [
+      first, { ...first, id: '2', role: 'assistant', content: '返回 m-001', trace: {
+        providerId: 'test', model: 'test',
+        usage: { providerCalls: 1, toolCalls: 0, inputTokens: 17, outputTokens: 2, totalTokens: 19 },
+        context: { contextTrimmed: true, estimatedInputTokens: 600, maxInputTokens: 1000,
+          unpackedInputTokens: 900, packedInputTokens: 600, retainedHistoryTurns: 2,
+          inputTokenCountIsEstimate: true, trimmedHistoryTurns: 2, trimReasons: ['history_summarized'] },
+      } }, { ...first, id: '3', content: '另一只' },
+    ]
+    const wrapper = mount(AiConversation, { global: { plugins: [naive], stubs: { RouterLink: true } } })
+    expect(wrapper.get('meter').attributes('value')).toBe('60')
+    expect(wrapper.get('details.budget').text()).toContain('精简约 300 tokens')
+    const search = wrapper.get('[aria-label="查找已加载的消息"]')
+    await search.setValue('M-001')
+    expect(wrapper.get('.search-match').attributes('data-message-id')).toBe('1')
+    await wrapper.get('[aria-label="下一条匹配"]').trigger('click')
+    expect(wrapper.get('.search-match').attributes('data-message-id')).toBe('2')
+    await search.setValue('zzz')
+    expect(wrapper.find('.search-match').exists()).toBe(false)
+    expect(mocks.assistant.send).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('labels history-summary metering distinctly from the final model stage', () => {

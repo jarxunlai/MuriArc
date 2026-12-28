@@ -41,6 +41,7 @@ pub(super) fn router() -> Router<AppState> {
             "/observations",
             get(list_observations).post(create_observation),
         )
+        .route("/observations/current", get(current_observations))
         .route("/observations/{id}", get(get_observation))
         .route("/observations/{id}/values", get(list_observation_values))
         .route(
@@ -281,6 +282,44 @@ async fn list_observations(
     .await?;
     truncate(&mut observations, collection_limit(query.limit, &metadata)?);
     Ok(collection(observations, &metadata))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorksheetQuery {
+    experiment_id: Uuid,
+    #[serde(default)]
+    offset: u32,
+    limit: Option<usize>,
+}
+
+async fn current_observations(
+    State(state): State<AppState>,
+    principal: AuthPrincipal,
+    metadata: RequestMetadata,
+    ApiQuery(query): ApiQuery<WorksheetQuery>,
+) -> Result<Json<CollectionResponse<muriarc_core::CurrentObservation>>, ApiError> {
+    let experiment = scope::experiment_with_permission(
+        &state,
+        &principal,
+        &metadata,
+        query.experiment_id,
+        Permission::ReadExperiment,
+    )
+    .await?;
+    let limit = collection_limit(query.limit, &metadata)?;
+    let rows = application(
+        muriarc_application::current_observations(
+            state.store.as_ref(),
+            principal.lab_id,
+            &experiment,
+            query.offset,
+            limit as u32,
+        ),
+        &metadata,
+    )
+    .await?;
+    Ok(collection(rows, &metadata))
 }
 
 async fn get_observation(

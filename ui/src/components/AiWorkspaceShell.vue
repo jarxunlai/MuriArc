@@ -20,6 +20,7 @@ import type {
 } from '@/domain/models'
 import { useAiAssistant } from '@/composables/useAiAssistant'
 import AiConversation from './AiConversation.vue'
+import { usePersonalRefresh } from '@/services/personalSync'
 
 withDefaults(defineProps<{ compact?: boolean }>(), { compact: false })
 
@@ -76,6 +77,14 @@ async function changeProject(value: string | null) {
     await ai.selectProject(value || undefined)
   } catch (error) {
     toast.error(error instanceof Error ? error.message : '无法切换科研项目')
+  }
+}
+
+async function loadMoreConversations() {
+  try {
+    await ai.loadMoreConversations()
+  } catch (error) {
+    toast.error(error instanceof Error ? error.message : '无法读取更多会话，请重试')
   }
 }
 
@@ -190,6 +199,21 @@ watch(searchQuery, (value) => {
       .catch((error) => toast.error(error instanceof Error ? error.message : '无法搜索会话'))
   }, 220)
 })
+
+// Leave an active composition, upload or approval alone. Resuming the same
+// conversation reads its persisted history without submitting a model request.
+const editing = () => ai.busy.value || ai.loadingConversations.value || ai.autonomyBusy.value
+  || ai.sourceUploading.value || !!renameTarget.value || ai.loadingEarlier.value
+usePersonalRefresh(async () => {
+  const current = ai.currentConversation.value
+  await Promise.all([ai.loadProjects(true), ai.refreshConversations(), ai.refreshDrafts()])
+  if (!current || current.id !== ai.conversationId.value || editing() || ai.composerDraft.value
+    || ai.stagedImages.value.length || ai.sources.value.length) return
+  const latest = ai.currentConversation.value
+  if (latest && (latest.revision !== current.revision || latest.updatedAt !== current.updatedAt)) {
+    await ai.openConversation(current.id)
+  }
+}, editing, ['ai', 'projects'])
 
 onMounted(async () => {
   try {
@@ -323,6 +347,8 @@ onBeforeUnmount(() => {
             ><MoreHorizontal :size="16" /></button>
           </n-dropdown>
         </article>
+        <n-button v-if="ai.hasMoreConversations.value" secondary block size="small"
+          :loading="ai.loadingMoreConversations.value" @click="loadMoreConversations">加载更多会话</n-button>
         <div
           v-if="!ai.loadingConversations.value && !ai.conversations.value.length"
           class="conversation-state empty"
@@ -463,6 +489,8 @@ onBeforeUnmount(() => {
               ><MoreHorizontal :size="16" /></button>
             </n-dropdown>
           </article>
+          <n-button v-if="ai.hasMoreConversations.value" secondary block size="small"
+            :loading="ai.loadingMoreConversations.value" @click="loadMoreConversations">加载更多会话</n-button>
           <div v-if="!ai.conversations.value.length" class="conversation-state">
             {{ searchQuery ? '没有匹配的会话' : archiveFilter === 'archived' ? '还没有归档会话' : '从一个科研问题开始' }}
           </div>
@@ -523,6 +551,8 @@ onBeforeUnmount(() => {
   .ai-shell { grid-template-columns: 1fr; }
   .conversation-sidebar { display: none; }
   .conversation-panel { grid-template-rows: auto auto minmax(0, 1fr); }
+  .conversation-panel > .ai-conversation { grid-row:3; }
+  .mobile-scope :deep(.n-base-selection-label) { min-height:42px; }
   .mobile-scope { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 7px; padding: 8px 10px; border-bottom: 1px solid var(--muri-border); background: var(--muri-surface-muted); }
   .mobile-scope :deep(.n-base-selection) { min-height: 44px; }
   .mobile-manager-toggle { display: flex; min-width: 0; min-height: 44px; align-items: center; gap: 7px; padding: 6px 9px; border: 1px solid var(--muri-border-strong); border-radius: var(--muri-radius-sm); color: var(--muri-text-secondary); background: white; cursor: pointer; }.mobile-manager-toggle span { min-width: 0; flex: 1; overflow: hidden; color: var(--muri-text); font-size: 12px; text-align: left; text-overflow: ellipsis; white-space: nowrap; }.mobile-manager-toggle small { min-width: 20px; padding: 1px 5px; border-radius: 999px; color: var(--muri-primary); background: var(--muri-primary-soft); text-align: center; }
@@ -531,7 +561,7 @@ onBeforeUnmount(() => {
   .mobile-archive-tabs { margin: 0; }.mobile-archive-tabs button { min-height: 44px; }
 }
 @media (max-width: 430px) {
-  .mobile-scope { grid-template-columns: 1fr; }
+  .mobile-scope { grid-template-columns:minmax(0,1fr) minmax(110px, 36%); }
 }
 @media (prefers-reduced-motion: reduce) {
   .conversation-row { transition: none; }

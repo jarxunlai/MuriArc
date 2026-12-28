@@ -303,6 +303,17 @@ pub struct ObservationValueRecord {
     pub meta: RecordMeta,
 }
 
+/// Current value and its parent, read at one database snapshot. Version
+/// history remains a separate, explicit read for a single observation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CurrentObservation {
+    pub observation: Observation,
+    pub value: ObservationValueRecord,
+}
+
+pub const MAX_OBSERVATION_PAGE: u32 = 500;
+pub const MAX_OBSERVATION_OFFSET: u32 = 100_000;
+
 impl ObservationValueRecord {
     pub fn new(
         observation_id: Uuid,

@@ -1444,6 +1444,35 @@ async fn write_and_import_tools_are_never_executed() {
 }
 
 #[tokio::test]
+async fn measurement_draft_access_alone_never_grants_experiment_grouping() {
+    let fixture = fixture().await;
+    let executor = StoreDomainToolExecutor::new(
+        fixture.store.clone(),
+        StoreToolAccessContext::new(fixture.lab_id, [fixture.allowed_project_id])
+            .with_writable_projects([fixture.allowed_project_id]),
+    );
+    let tools = executor.supported_tools();
+    assert!(tools.contains(&ToolName::MutationDraft));
+    for name in [
+        ToolName::ExperimentGroupingDraft,
+        ToolName::ExperimentDraft,
+        ToolName::AnimalRegistrationDraft,
+        ToolName::AnimalNoteDraft,
+        ToolName::BreedingPairDraft,
+        ToolName::BreedingCatalog,
+        ToolName::ExperimentTemplateCatalog,
+    ] {
+        assert!(!tools.contains(&name));
+    }
+    assert_rejected(
+        executor
+            .execute(request(ToolName::ExperimentGroupingDraft, json!({})))
+            .await,
+        "unsupported_tool",
+    );
+}
+
+#[tokio::test]
 async fn mutation_tool_rejects_breeding_and_animal_record_operations() {
     let fixture = fixture().await;
     let animal = fixture.store.get_animal(fixture.animal_id).await.unwrap();

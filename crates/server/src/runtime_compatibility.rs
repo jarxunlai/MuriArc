@@ -22,6 +22,38 @@ pub(crate) struct ServerRuntimeCompatibility {
     pub access_mode: RuntimeAccessMode,
 }
 
+/// The dedicated installer is only for an empty PostgreSQL database and a new
+/// data tree. Refuse before migration or generation adoption on any other input.
+pub(crate) async fn require_new_local_generation(
+    store: &PostgresStore,
+    data_root: &Path,
+    attachment_root: &Path,
+) -> Result<(), Box<dyn Error>> {
+    if !data_root.is_absolute()
+        || attachment_root != data_root.join("attachments")
+        || !matches!(fs::symlink_metadata(data_root), Err(error) if error.kind() == ErrorKind::NotFound)
+    {
+        return Err("native initialization requires a new, separate data directory".into());
+    }
+    let empty_local: bool = sqlx::query_scalar(
+        "SELECT COALESCE(inet_server_addr() <<= inet '127.0.0.0/8'
+                          OR inet_server_addr() = inet '::1', FALSE)
+           AND current_database() NOT IN ('postgres', 'template0', 'template1')
+           AND NOT EXISTS (
+             SELECT 1 FROM pg_catalog.pg_class c
+             JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND left(n.nspname, 3) <> 'pg_'
+           )",
+    )
+    .fetch_one(store.pool())
+    .await?;
+    if !empty_local {
+        return Err("native initialization requires an empty, local database".into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn prepare_server_runtime(
     store: &PostgresStore,
     data_root: &Path,

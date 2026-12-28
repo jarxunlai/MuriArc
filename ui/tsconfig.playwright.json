@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "noEmit": true
+  },
+  "include": [
+    "playwright*.config.ts",
+    "e2e/**/*.ts",
+    "e2e-server/**/*.ts",
+    "preview-e2e/**/*.ts",
+    "native-e2e/**/*.ts"
+  ]
+}

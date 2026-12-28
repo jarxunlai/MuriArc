@@ -1,4 +1,4 @@
-use muriarc_core::{Animal, AnimalFilter, Experiment, Permission, Project};
+use muriarc_core::{Animal, Experiment, Permission, Project};
 use uuid::Uuid;
 
 use crate::{ApiError, AppState, AuthPrincipal, RequestMetadata};
@@ -62,30 +62,11 @@ pub(super) async fn animal_with_permission(
     permission: Permission,
 ) -> Result<Animal, ApiError> {
     optional_project_permission(state, principal, metadata, project_id, permission).await?;
-    let animal = store(state.store.get_animal(animal_id), metadata).await?;
-    ensure_lab(animal.lab_id, principal, metadata)?;
-
-    if let Some(project_id) = project_id {
-        let visible = store(
-            state.store.list_animals(&AnimalFilter {
-                lab_id: principal.lab_id,
-                project_id: Some(project_id),
-                cage_id: None,
-                status: None,
-                query: None,
-            }),
-            metadata,
-        )
-        .await?
-        .into_iter()
-        .any(|candidate| candidate.id == animal_id);
-        if !visible {
-            return Err(
-                ApiError::not_found(format!("animal {animal_id} was not found"))
-                    .with_request_id(metadata.request_id.clone()),
-            );
-        }
-    }
-
-    Ok(animal)
+    store(
+        state
+            .store
+            .get_scoped_animal(principal.lab_id, project_id, animal_id),
+        metadata,
+    )
+    .await
 }

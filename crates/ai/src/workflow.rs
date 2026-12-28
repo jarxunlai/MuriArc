@@ -1,13 +1,16 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use chrono::{Duration, Utc};
 use muriarc_application::{ExperimentGroupingPlan, RESEARCH_GROUPING_SCHEMA_VERSION};
 use muriarc_core::{
-    Actor, ActorType, AiActionCategory, AiApprovalFilter, AiAutonomyGrant, AiAutonomyMode,
-    AiConversation, AiConversationArchiveFilter, AiConversationChange, AiConversationFilter,
-    AiConversationMessage, AiConversationMessageRole, AiConversationSourceRef,
-    AiConversationUpdate, AiExperimentGroupingApplication, AiImportResolution,
-    AiModelProfileBinding, AiModelProfileStore, AiOperationStore, Approval,
+    Actor, ActorType, AiActionCategory, AiApprovalFilter, AiApprovalOrigin, AiAutonomyGrant,
+    AiAutonomyMode, AiConversation, AiConversationArchiveFilter, AiConversationChange,
+    AiConversationFilter, AiConversationMessage, AiConversationMessageRole,
+    AiConversationSourceRef, AiConversationUpdate, AiExperimentGroupingApplication,
+    AiImportResolution, AiModelProfileBinding, AiModelProfileStore, AiOperationStore, Approval,
     ApprovalDecision as StoredApprovalDecision, AuditContext, Measurement, MuriArcStore,
     RecordMeta, StoreError, ToolRun, ToolRunStatus, WriteSource, portable_storage_timestamp,
 };
@@ -150,6 +153,7 @@ pub struct AiExecutionContext {
     pub request_id: String,
     allowed_project_ids: BTreeSet<Uuid>,
     writable_project_ids: BTreeSet<Uuid>,
+    management: BTreeMap<Uuid, crate::ManagementAccess>,
     importable_project_ids: BTreeSet<Uuid>,
     exportable_project_ids: BTreeSet<Uuid>,
     lab_registry_read: bool,
@@ -184,6 +188,7 @@ impl AiExecutionContext {
             request_id: request_id.into(),
             allowed_project_ids,
             writable_project_ids,
+            management: BTreeMap::new(),
             importable_project_ids: BTreeSet::new(),
             exportable_project_ids: BTreeSet::new(),
             lab_registry_read,
@@ -193,6 +198,25 @@ impl AiExecutionContext {
             session_id: None,
             max_autonomy_mode: AiAutonomyMode::Full,
         }
+    }
+
+    /// Derived from the current human's distinct operating permissions.
+    /// Lab-wide conversations deliberately receive no mutation capabilities.
+    pub fn with_management_access(
+        mut self,
+        access: impl IntoIterator<Item = (Uuid, crate::ManagementAccess)>,
+    ) -> Self {
+        self.management = access
+            .into_iter()
+            .filter(|(id, _)| self.allows_project(*id))
+            .collect();
+        self
+    }
+
+    fn management_for(&self, project: Option<Uuid>) -> crate::ManagementAccess {
+        project
+            .and_then(|id| self.management.get(&id).copied())
+            .unwrap_or_default()
     }
 
     pub const fn with_autonomy_context(
@@ -464,7 +488,7 @@ impl AiWorkflowService {
             .await?;
         self.resolve_sources(
             context,
-            resolved.conversation_id,
+            resolved.id,
             resolved.project_id,
             &request.source_refs,
         )
@@ -623,8 +647,18 @@ impl AiWorkflowService {
         let resolved = self
             .resolve_conversation(context, model_profile, &request)
             .await?;
-        let conversation_id = resolved.conversation_id;
+        let conversation_id = resolved.id;
         let project_id = resolved.project_id;
+        let turns = if runtime.history_token_budget == 0 {
+            0
+        } else {
+            runtime.history_turns
+        };
+        let rows = self.operations.ai_prompt_history(&resolved, turns).await?;
+        let expected_last_sequence = rows.last().map_or(0, |entry| entry.sequence);
+        let history = provider_history(rows, turns)?;
+        let total_turns = u32::try_from(expected_last_sequence / 2).unwrap_or(u32::MAX);
+        let available_turns = total_turns.min(PROVIDER_HISTORY_LIMIT / 2);
         let source_refs = source_bundle.source_refs().to_vec();
         let ai_audit = ai_audit(context, "assistant_turn");
         let (mut stored_autonomy, mut autonomy) =
@@ -649,7 +683,8 @@ impl AiWorkflowService {
             .with_activity_read(context.read_activity)
             .with_audit_read(context.read_audit)
             .with_current_user(context.user_id)
-            .with_writable_projects(writable_projects);
+            .with_writable_projects(writable_projects)
+            .with_management(context.management_for(project_id));
         let mut executor = StoreDomainToolExecutor::new(self.store.clone(), tool_access)
             .with_autonomy_mode(autonomy.effective_mode);
         if let Some(data_tools) = &self.data_tools {
@@ -664,7 +699,7 @@ impl AiWorkflowService {
         };
         let assistant = AssistantService::new(provider, executor).with_runtime_config(runtime)?;
         let mut assistant_request = AssistantRequest::new(context.user_id, request.message.clone())
-            .with_history(resolved.history)
+            .with_history(history)
             .with_sources(source_bundle);
         if !media.provider_images.is_empty() {
             assistant_request = assistant_request.with_images(media.provider_images.clone());
@@ -676,11 +711,20 @@ impl AiWorkflowService {
         let mut response = assistant
             .run(assistant_request, &context.access_grant, credentials)
             .await?;
-        if resolved.stored_window_omitted_turns > 0 {
+        if available_turns > turns {
             response.context.record_trim(
-                "stored_history_window",
-                resolved.stored_window_omitted_turns,
+                if runtime.history_token_budget == 0 {
+                    "history_token_budget"
+                } else {
+                    "history_turn_limit"
+                },
+                available_turns - turns,
             );
+        }
+        if total_turns > available_turns {
+            response
+                .context
+                .record_trim("stored_history_window", total_turns - available_turns);
         }
 
         let purpose = if media.provider_images.is_empty() {
@@ -718,7 +762,7 @@ impl AiWorkflowService {
         self.persist_turn_records(
             context,
             project_id,
-            resolved.expected_last_sequence,
+            expected_last_sequence,
             &request.message,
             &source_refs,
             &turn_response,
@@ -950,7 +994,20 @@ impl AiWorkflowService {
         archive: AiConversationArchiveFilter,
         limit: u32,
     ) -> Result<Vec<AssistantConversationSummary>, AiWorkflowError> {
-        if limit == 0 || limit > CONVERSATION_LIST_LIMIT {
+        self.conversation_page(context, project_id, title_query, archive, 0, limit)
+            .await
+    }
+
+    pub async fn conversation_page(
+        &self,
+        context: &AiExecutionContext,
+        project_id: Option<Uuid>,
+        title_query: Option<String>,
+        archive: AiConversationArchiveFilter,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<AssistantConversationSummary>, AiWorkflowError> {
+        if limit == 0 || limit > CONVERSATION_LIST_LIMIT || offset > 100_000 {
             return Err(AiWorkflowError::InvalidConversationRequest);
         }
         if project_id.is_some_and(|id| !context.allows_project(id)) {
@@ -964,12 +1021,17 @@ impl AiWorkflowService {
                     lab_id: context.lab_id,
                     user_id: context.user_id,
                     project_id,
+                    // An explicit project was authorized above. Apply the complete
+                    // visibility set before paging a mixed-project list, even if empty.
+                    visible_project_ids: project_id
+                        .is_none()
+                        .then(|| context.allowed_project_ids.iter().copied().collect()),
                     title_query,
                     archive,
                     ..AiConversationFilter::default()
                 },
-                0,
-                CONVERSATION_LIST_LIMIT,
+                offset,
+                limit,
             )
             .await?;
         conversations.retain(|conversation| {
@@ -979,8 +1041,32 @@ impl AiWorkflowService {
                     .is_some_and(|id| context.allows_project(id))
         });
         conversations.truncate(limit as usize);
+        // A request may contain many threads on the same immutable binding.
+        // Reuse only its resolved presentation, never credentials or visibility.
+        // A later request observes archival/revocation immediately.
+        let mut bindings = BTreeMap::new();
         let mut summaries = Vec::with_capacity(conversations.len());
         for conversation in conversations {
+            authorize_conversation(context, &conversation)?;
+            let key = conversation
+                .model_profile
+                .filter(|_| !conversation.legacy_read_only)
+                .map(|b| (b.profile_id, b.profile_version));
+            if let Some(key) = key {
+                if let Some(&index) = bindings.get(&key) {
+                    let bound: &AssistantConversationSummary = &summaries[index];
+                    let mut current = AssistantConversationSummary::from(conversation);
+                    current.model_id.clone_from(&bound.model_id);
+                    current
+                        .model_profile_name
+                        .clone_from(&bound.model_profile_name);
+                    current.read_only = bound.read_only;
+                    current.read_only_reason = bound.read_only_reason;
+                    summaries.push(current);
+                    continue;
+                }
+                bindings.insert(key, summaries.len());
+            }
             summaries.push(self.conversation_summary(conversation).await?);
         }
         Ok(summaries)
@@ -1034,17 +1120,38 @@ impl AiWorkflowService {
         conversation_id: Uuid,
         limit: u32,
     ) -> Result<AssistantConversationDetail, AiWorkflowError> {
-        if limit == 0 || limit > CONVERSATION_DETAIL_LIMIT {
+        self.get_conversation_before(context, conversation_id, None, limit)
+            .await
+    }
+
+    pub async fn get_conversation_before(
+        &self,
+        context: &AiExecutionContext,
+        conversation_id: Uuid,
+        before_sequence: Option<i64>,
+        limit: u32,
+    ) -> Result<AssistantConversationDetail, AiWorkflowError> {
+        if limit == 0
+            || limit > CONVERSATION_DETAIL_LIMIT
+            || before_sequence.is_some_and(|seq| seq < 1)
+        {
             return Err(AiWorkflowError::InvalidConversationRequest);
         }
         let conversation = self.operations.get_ai_conversation(conversation_id).await?;
         authorize_conversation(context, &conversation)?;
         let stored_messages = self
             .operations
-            .list_ai_conversation_messages(conversation.id, limit)
+            .list_ai_messages_before(conversation.id, before_sequence, limit)
             .await?;
         let mut messages = Vec::with_capacity(stored_messages.len());
         for stored in stored_messages {
+            if stored.conversation_id != conversation.id
+                || stored.lab_id != context.lab_id
+                || stored.user_id != context.user_id
+                || stored.project_id != conversation.project_id
+            {
+                return Err(AiWorkflowError::InvalidStoredConversation);
+            }
             let response = match stored.role {
                 AiConversationMessageRole::User => {
                     if stored.response.is_some() {
@@ -1053,10 +1160,9 @@ impl AiWorkflowService {
                     None
                 }
                 AiConversationMessageRole::Assistant => {
-                    let mut response: AssistantTurnResponse = serde_json::from_value(
+                    let response: AssistantTurnResponse = serde_json::from_value(
                         stored
                             .response
-                            .clone()
                             .ok_or(AiWorkflowError::InvalidStoredConversation)?,
                     )
                     .map_err(|_| AiWorkflowError::InvalidStoredConversation)?;
@@ -1064,9 +1170,6 @@ impl AiWorkflowService {
                         || response.content != stored.content
                     {
                         return Err(AiWorkflowError::InvalidStoredConversation);
-                    }
-                    for draft in &mut response.drafts {
-                        *draft = self.get_draft(context, draft.id).await?;
                     }
                     Some(response)
                 }
@@ -1080,6 +1183,48 @@ impl AiWorkflowService {
                 response,
                 created_at: stored.meta.created_at,
             });
+        }
+        // Resolve current approval status in bounded joins. A stored message
+        // must never introduce a draft belonging to a different conversation.
+        let ids: Vec<_> = messages
+            .iter()
+            .filter_map(|message| message.response.as_ref())
+            .flat_map(|turn| turn.drafts.iter().map(|draft| draft.id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let filter = AiApprovalFilter {
+            lab_id: context.lab_id,
+            user_id: context.user_id,
+            project_id: conversation.project_id,
+            decision: None,
+        };
+        let mut current = BTreeMap::new();
+        for batch in ids.chunks(muriarc_core::MAX_AI_APPROVAL_READ_BATCH) {
+            for (approval, origin) in self
+                .operations
+                .list_approval_records(&filter, Some((conversation.id, batch)))
+                .await?
+            {
+                if origin.conversation_id != Some(conversation.id)
+                    || origin.project_id != conversation.project_id
+                {
+                    return Err(AiWorkflowError::InvalidStoredDraft);
+                }
+                let draft = self.authorized_stored_draft(context, &approval, &origin)?;
+                current.insert(draft.id(), WriteDraftSummary::from(&draft));
+            }
+        }
+        for turn in messages
+            .iter_mut()
+            .filter_map(|message| message.response.as_mut())
+        {
+            for draft in &mut turn.drafts {
+                *draft = current
+                    .get(&draft.id)
+                    .ok_or(AiWorkflowError::InvalidStoredDraft)?
+                    .clone();
+            }
         }
         Ok(AssistantConversationDetail {
             conversation: self.conversation_summary(conversation).await?,
@@ -1126,17 +1271,19 @@ impl AiWorkflowService {
         });
         let approvals = self
             .operations
-            .list_approvals(&AiApprovalFilter {
-                lab_id: context.lab_id,
-                user_id: context.user_id,
-                project_id,
-                decision: stored_decision,
-            })
+            .list_approval_records(
+                &AiApprovalFilter {
+                    lab_id: context.lab_id,
+                    user_id: context.user_id,
+                    project_id,
+                    decision: stored_decision,
+                },
+                None,
+            )
             .await?;
         let mut drafts = Vec::with_capacity(approvals.len());
-        for approval in approvals {
-            let tool_run = self.operations.get_tool_run(approval.tool_run_id).await?;
-            let draft = self.authorized_stored_draft(context, &approval, &tool_run)?;
+        for (approval, origin) in approvals {
+            let draft = self.authorized_stored_draft(context, &approval, &origin)?;
             if status.is_none_or(|status| status == draft.status()) {
                 drafts.push(WriteDraftSummary::from(&draft));
             }
@@ -1151,8 +1298,52 @@ impl AiWorkflowService {
     ) -> Result<WriteDraftSummary, AiWorkflowError> {
         let approval = self.operations.get_approval(draft_id).await?;
         let tool_run = self.operations.get_tool_run(approval.tool_run_id).await?;
-        let draft = self.authorized_stored_draft(context, &approval, &tool_run)?;
+        let draft =
+            self.authorized_stored_draft(context, &approval, &AiApprovalOrigin::from(&tool_run))?;
         Ok(WriteDraftSummary::from(&draft))
+    }
+
+    async fn verify_grouping_preview(
+        &self,
+        draft: &WriteDraft,
+        app: &AiExperimentGroupingApplication,
+        plan: &ExperimentGroupingPlan,
+    ) -> Result<(), AiWorkflowError> {
+        let expected = match draft.payload().get("review_version") {
+            None => crate::store_executor::legacy_grouping_preview(app),
+            Some(version) if version.as_u64() == Some(2) => {
+                let ids: Vec<_> = app
+                    .expected_animal_revisions
+                    .iter()
+                    .map(|row| row.animal_id)
+                    .collect();
+                let (project, experiment, animals) = tokio::try_join!(
+                    self.store.get_project(app.project_id),
+                    self.store.get_experiment(app.experiment_id),
+                    self.store
+                        .list_animals_by_ids(app.lab_id, Some(app.project_id), &ids),
+                )?;
+                if project.lab_id != app.lab_id
+                    || experiment.lab_id != app.lab_id
+                    || experiment.project_id != project.id
+                {
+                    return Err(AiWorkflowError::Forbidden);
+                }
+                crate::store_executor::grouping_preview(
+                    app,
+                    plan,
+                    &project.name,
+                    &experiment.name,
+                    &animals,
+                )
+                .ok_or(AiWorkflowError::InvalidStoredDraft)?
+            }
+            _ => return Err(AiWorkflowError::InvalidStoredDraft),
+        };
+        if expected != draft.changes() {
+            return Err(AiWorkflowError::InvalidStoredDraft);
+        }
+        Ok(())
     }
 
     pub async fn decide_draft(
@@ -1169,7 +1360,8 @@ impl AiWorkflowService {
         }
         let mut approval = self.operations.get_approval(draft_id).await?;
         let mut tool_run = self.operations.get_tool_run(approval.tool_run_id).await?;
-        let mut draft = self.authorized_stored_draft(context, &approval, &tool_run)?;
+        let mut draft =
+            self.authorized_stored_draft(context, &approval, &AiApprovalOrigin::from(&tool_run))?;
         let conversation_id = tool_run
             .conversation_id
             .ok_or(AiWorkflowError::InvalidStoredDraft)?;
@@ -1239,6 +1431,59 @@ impl AiWorkflowService {
                 })
             }
             ApprovalDecision::Approve => match (draft.kind(), draft.tool()) {
+                (
+                    _,
+                    tool @ (ToolName::AnimalRegistrationDraft
+                    | ToolName::AnimalNoteDraft
+                    | ToolName::ExperimentDraft
+                    | ToolName::BreedingPairDraft),
+                ) => {
+                    if !context.management_for(conversation.project_id).allows(tool)
+                        || context.access_grant.authorize(tool).is_err()
+                    {
+                        return Err(AiWorkflowError::Forbidden);
+                    }
+                    let app: muriarc_core::AiManagementApplication =
+                        serde_json::from_value(draft.payload().clone())
+                            .map_err(|_| AiWorkflowError::InvalidStoredDraft)?;
+                    let (kind, preview) = crate::store_executor::management_preview(&app);
+                    if app.lab_id != context.lab_id
+                        || Some(app.project_id) != conversation.project_id
+                        || app.tool_name() != tool.as_str()
+                        || tool_run.tool_name != app.tool_name()
+                        || draft.kind() != kind
+                        || draft.changes() != preview
+                    {
+                        return Err(AiWorkflowError::InvalidStoredDraft);
+                    }
+                    draft.mark_applied(draft.revision())?;
+                    tool_run.status = ToolRunStatus::Completed;
+                    approval.requested_diff = json!({"draft": draft});
+                    let (entity_type, entity_id) = app.entity();
+                    tool_run.output = Some(updated_tool_output(
+                        tool_run.output.as_ref(),
+                        [
+                            ("draft", json!(&draft)),
+                            ("entity_type", json!(entity_type)),
+                            ("entity_id", json!(entity_id)),
+                        ],
+                    )?);
+                    self.operations
+                        .apply_ai_management_draft(
+                            &app,
+                            &tool_run,
+                            expected_tool_revision,
+                            &approval,
+                            expected_approval_revision,
+                            human_audit,
+                        )
+                        .await?;
+                    Ok(DraftDecisionResponse {
+                        draft: WriteDraftSummary::from(&draft),
+                        measurement_id: None,
+                        job_id: None,
+                    })
+                }
                 (DraftKind::MeasurementResult, ToolName::MutationDraft) => {
                     let project_id = draft
                         .project_id()
@@ -1281,10 +1526,18 @@ impl AiWorkflowService {
                     let (plan, application) = grouping_application_from_draft(&draft)?;
                     if application.lab_id != context.lab_id
                         || draft.project_id() != Some(application.project_id)
-                        || !context.can_write_project(application.project_id)
+                        || !context
+                            .management_for(conversation.project_id)
+                            .design_experiments
+                        || context
+                            .access_grant
+                            .authorize(ToolName::ExperimentGroupingDraft)
+                            .is_err()
                     {
                         return Err(AiWorkflowError::Forbidden);
                     }
+                    self.verify_grouping_preview(&draft, &application, &plan)
+                        .await?;
                     draft.mark_applied(draft.revision())?;
                     tool_run.status = ToolRunStatus::Completed;
                     let cohort_ids = application
@@ -1404,7 +1657,7 @@ impl AiWorkflowService {
         context: &AiExecutionContext,
         model_profile: AiModelProfileBinding,
         request: &AssistantTurnRequest,
-    ) -> Result<ResolvedConversation, AiWorkflowError> {
+    ) -> Result<AiConversation, AiWorkflowError> {
         if request
             .project_id
             .is_some_and(|project_id| !context.allows_project(project_id))
@@ -1425,36 +1678,7 @@ impl AiWorkflowService {
         {
             return Err(AiWorkflowError::Forbidden);
         }
-        let messages = self
-            .operations
-            .list_ai_conversation_messages(conversation.id, PROVIDER_HISTORY_LIMIT)
-            .await?;
-        let expected_last_sequence = messages.last().map_or(0, |message| message.sequence);
-        let history = provider_history(&messages)?;
-        // Atomic appends number each user/assistant pair 1,2; 3,4; ... .
-        // Both stores return the newest bounded window in ascending sequence.
-        // A full window starting at 1 is not evidence of any omitted history.
-        let stored_window_omitted_turns = if messages.len() == PROVIDER_HISTORY_LIMIT as usize {
-            let first = messages[0].sequence;
-            if first < 1
-                || first % 2 == 0
-                || messages
-                    .windows(2)
-                    .any(|pair| pair[0].sequence.checked_add(1) != Some(pair[1].sequence))
-            {
-                return Err(AiWorkflowError::InvalidStoredConversation);
-            }
-            u32::try_from((first - 1) / 2).unwrap_or(u32::MAX)
-        } else {
-            0
-        };
-        Ok(ResolvedConversation {
-            conversation_id: conversation.id,
-            project_id: conversation.project_id,
-            history,
-            expected_last_sequence,
-            stored_window_omitted_turns,
-        })
+        Ok(conversation)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1592,7 +1816,7 @@ impl AiWorkflowService {
         &self,
         context: &AiExecutionContext,
         approval: &Approval,
-        tool_run: &ToolRun,
+        tool_run: &AiApprovalOrigin,
     ) -> Result<WriteDraft, AiWorkflowError> {
         if tool_run.lab_id != context.lab_id
             || tool_run.user_id != context.user_id
@@ -1614,6 +1838,7 @@ impl AiWorkflowService {
             .validate_integrity()
             .map_err(|_| AiWorkflowError::InvalidStoredDraft)?;
         if draft.id() != approval.id
+            || draft.tool().as_str() != tool_run.tool_name
             || draft.project_id() != tool_run.project_id
             || !matches!(
                 draft.proposed_by(),
@@ -1874,14 +2099,6 @@ fn assistant_usage(usage: Option<TokenUsage>) -> AssistantUsage {
     }
 }
 
-struct ResolvedConversation {
-    conversation_id: Uuid,
-    project_id: Option<Uuid>,
-    history: Vec<ChatMessage>,
-    expected_last_sequence: i64,
-    stored_window_omitted_turns: u32,
-}
-
 fn authorize_conversation(
     context: &AiExecutionContext,
     conversation: &AiConversation,
@@ -1955,31 +2172,31 @@ fn autonomy_view(
 }
 
 fn provider_history(
-    messages: &[AiConversationMessage],
+    messages: Vec<muriarc_core::AiHistoryEntry>,
+    turns: u32,
 ) -> Result<Vec<ChatMessage>, AiWorkflowError> {
-    if !messages.len().is_multiple_of(2) {
+    let end = messages.last().map_or(0, |row| row.sequence);
+    if end < 0 || end % 2 != 0 || messages.len() as i64 != end.min(i64::from(turns.max(1)) * 2) {
         return Err(AiWorkflowError::InvalidStoredConversation);
     }
-    messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| {
-            let expected = if index.is_multiple_of(2) {
-                AiConversationMessageRole::User
+    let offset = end - messages.len() as i64;
+    let mut history = Vec::with_capacity(messages.len());
+    for (index, row) in messages.into_iter().enumerate() {
+        let user = index.is_multiple_of(2);
+        if row.sequence != offset + index as i64 + 1
+            || user != (row.role == AiConversationMessageRole::User)
+        {
+            return Err(AiWorkflowError::InvalidStoredConversation);
+        }
+        if turns != 0 {
+            history.push(if user {
+                ChatMessage::user(row.content)
             } else {
-                AiConversationMessageRole::Assistant
-            };
-            if message.role != expected {
-                return Err(AiWorkflowError::InvalidStoredConversation);
-            }
-            Ok(match message.role {
-                AiConversationMessageRole::User => ChatMessage::user(message.content.clone()),
-                AiConversationMessageRole::Assistant => {
-                    ChatMessage::assistant(message.content.clone())
-                }
-            })
-        })
-        .collect()
+                ChatMessage::assistant(row.content)
+            });
+        }
+    }
+    Ok(history)
 }
 
 fn scoped_project_access(
@@ -2137,9 +2354,6 @@ fn grouping_application_from_draft(
         if revisions.get(&exclusion.animal_id) != Some(&exclusion.expected_revision) {
             return Err(AiWorkflowError::InvalidStoredDraft);
         }
-    }
-    if draft.changes().len() != application.cohorts.len() + application.participations.len() {
-        return Err(AiWorkflowError::InvalidStoredDraft);
     }
     Ok((plan, application))
 }
@@ -2624,14 +2838,23 @@ mod tests {
                 .await
         }
 
-        async fn list_ai_conversation_messages(
+        async fn list_ai_messages_before(
             &self,
             conversation_id: Uuid,
+            before_sequence: Option<i64>,
             limit: u32,
         ) -> muriarc_core::StoreResult<Vec<AiConversationMessage>> {
             self.inner
-                .list_ai_conversation_messages(conversation_id, limit)
+                .list_ai_messages_before(conversation_id, before_sequence, limit)
                 .await
+        }
+
+        async fn ai_prompt_history(
+            &self,
+            conversation: &AiConversation,
+            turns: u32,
+        ) -> muriarc_core::StoreResult<Vec<muriarc_core::AiHistoryEntry>> {
+            self.inner.ai_prompt_history(conversation, turns).await
         }
 
         async fn get_ai_autonomy_grant(
@@ -2676,11 +2899,12 @@ mod tests {
             self.inner.get_approval(id).await
         }
 
-        async fn list_approvals(
+        async fn list_approval_records(
             &self,
             filter: &AiApprovalFilter,
-        ) -> muriarc_core::StoreResult<Vec<Approval>> {
-            self.inner.list_approvals(filter).await
+            page: Option<(Uuid, &[Uuid])>,
+        ) -> muriarc_core::StoreResult<Vec<(Approval, muriarc_core::AiApprovalOrigin)>> {
+            self.inner.list_approval_records(filter, page).await
         }
 
         async fn finalize_ai_draft(
@@ -2695,6 +2919,27 @@ mod tests {
                 .finalize_ai_draft(
                     tool_run,
                     expected_tool_run_revision,
+                    approval,
+                    expected_approval_revision,
+                    audit,
+                )
+                .await
+        }
+
+        async fn apply_ai_management_draft(
+            &self,
+            application: &muriarc_core::AiManagementApplication,
+            tool: &ToolRun,
+            expected_tool_revision: i64,
+            approval: &Approval,
+            expected_approval_revision: i64,
+            audit: &AuditContext,
+        ) -> muriarc_core::StoreResult<()> {
+            self.inner
+                .apply_ai_management_draft(
+                    application,
+                    tool,
+                    expected_tool_revision,
                     approval,
                     expected_approval_revision,
                     audit,
@@ -4302,6 +4547,33 @@ mod tests {
             .unwrap();
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].revision, 3);
+        assert!(
+            workflow
+                .conversation_page(
+                    &context,
+                    Some(project.id),
+                    None,
+                    AiConversationArchiveFilter::Active,
+                    1,
+                    1,
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            workflow
+                .conversation_page(
+                    &context,
+                    None,
+                    None,
+                    AiConversationArchiveFilter::Active,
+                    100_001,
+                    1,
+                )
+                .await,
+            Err(AiWorkflowError::InvalidConversationRequest)
+        ));
         let human_audit = AuditContext {
             actor: Actor::human(context.user_id, context.user_display_name.clone()),
             source: WriteSource::Desktop,

@@ -4,16 +4,20 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Animal, AnimalDetail } from '@/domain/models'
 import AnimalsView from './AnimalsView.vue'
+import { currentAuthSession } from '@/services/projectContext'
 
 const gatewayMock = vi.hoisted(() => ({
   mode: 'remote' as const,
   displayName: '共享实验室',
   listAnimals: vi.fn(),
   listCages: vi.fn(),
+  cageAvailability: vi.fn(),
+  createAnimal: vi.fn(),
   listProjects: vi.fn(),
   getAnimal: vi.fn(),
   getAnimalDetail: vi.fn(),
   listGeneLoci: vi.fn(),
+  listAlleles: vi.fn(),
   listGenotypes: vi.fn(),
   listGenotypeDefinitions: vi.fn(),
   listGenotypingRecords: vi.fn(),
@@ -26,7 +30,7 @@ vi.mock('naive-ui', async (importOriginal) => {
   const actual = await importOriginal<typeof import('naive-ui')>()
   return {
     ...actual,
-    useMessage: () => ({ error: vi.fn() }),
+    useMessage: () => ({ error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn() }),
   }
 })
 
@@ -72,11 +76,66 @@ describe('AnimalsView remote access context', () => {
     gatewayMock.getAnimal.mockReset().mockResolvedValue(animal)
     gatewayMock.getAnimalDetail.mockReset().mockResolvedValue(detail)
     gatewayMock.listGeneLoci.mockReset().mockResolvedValue([])
+    gatewayMock.listAlleles.mockReset().mockResolvedValue([])
     gatewayMock.listGenotypes.mockReset().mockResolvedValue([])
     gatewayMock.listGenotypeDefinitions.mockReset().mockResolvedValue([])
     gatewayMock.listGenotypingRecords.mockReset().mockResolvedValue([])
     gatewayMock.getGenotypingBatchForRecord.mockReset().mockResolvedValue(undefined)
     gatewayMock.listAttachments.mockReset().mockResolvedValue([])
+  })
+
+  it('registers consecutive individuals without reloading the entire registry until close', async () => {
+    currentAuthSession.value = {
+      csrfAvailable: true, user: {
+        id: 'manager', labId: 'lab', displayName: 'Manager', labRoles: ['animal_manager'],
+        projectRoles: [], authentication: 'session', mustChangePassword: false, isEnvironmentRoot: false,
+      },
+    }
+    gatewayMock.listProjects.mockResolvedValue([{ id: 'p1', name: 'Project' }])
+    gatewayMock.cageAvailability.mockResolvedValue([{ id: 'c1', section: 'A', code: 'C1', capacity: 2, occupied: 0 }])
+    gatewayMock.listAnimals.mockResolvedValue([{ ...animal, code: 'M-002' }])
+    gatewayMock.createAnimal.mockImplementation(async (entry: { displayId: string; cageId: string }) =>
+      ({ ...animal, id: entry.displayId, code: entry.displayId, cageId: entry.cageId }))
+    const router = testRouter('/animals?project_id=p1')
+    await router.isReady()
+    const wrapper = mount(AnimalsView, { global: {
+      plugins: [router], stubs: { PageHeader: true, DataTable: true, Drawer: true, Modal: true },
+    } })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as {
+        openCreate(): Promise<void>; createAnimal(): Promise<void>; newAnimal: {
+          displayId: string; cageId: string | null; sex: string; strain: string; birthDate: number | null
+          initialGenotypingRecords: unknown[]
+        }
+        continuousEntry: boolean; assignOnCreate: boolean; showCreate: boolean; registrationCount: number
+      }
+      await vm.openCreate()
+      vm.continuousEntry = true
+      vm.assignOnCreate = true
+      Object.assign(vm.newAnimal, {
+        displayId: 'M-001', sex: 'female', strain: 'A', birthDate: Date.now(), cageId: 'c1',
+        initialGenotypingRecords: [{ genotypeDefinitionId: 'g', state: 'expected', method: '', notes: '' }],
+      })
+      await vm.createAnimal()
+      expect(gatewayMock.createAnimal).toHaveBeenCalledWith(expect.objectContaining({
+        displayId: 'M-001', cageId: 'c1', assignmentProjectId: 'p1', sex: 'female',
+      }))
+      expect(vm.newAnimal).toMatchObject({
+        displayId: 'M-003', strain: 'A', cageId: 'c1', sex: 'unknown', birthDate: null, initialGenotypingRecords: [],
+      })
+      await vm.createAnimal()
+      expect(vm.newAnimal.cageId).toBeNull()
+      expect(vm.registrationCount).toBe(2)
+      expect(gatewayMock.listAnimals).toHaveBeenCalledOnce()
+      vm.showCreate = false
+      await flushPromises()
+      expect(gatewayMock.listAnimals).toHaveBeenCalledTimes(2)
+      expect(vm.newAnimal.displayId).toBe('')
+    } finally {
+      wrapper.unmount()
+      currentAuthSession.value = undefined
+    }
   })
 
   it('forwards the route project_id when hydrating an animal detail', async () => {
@@ -109,6 +168,15 @@ describe('AnimalsView remote access context', () => {
 
     expect(gatewayMock.getAnimal).toHaveBeenCalledWith(animal.id, { projectId })
     expect(gatewayMock.getAnimalDetail).toHaveBeenCalledWith(animal.id, { projectId })
+    expect(gatewayMock.listGenotypes).not.toHaveBeenCalled()
+    expect(gatewayMock.listGeneLoci).not.toHaveBeenCalled()
+    expect(gatewayMock.listGenotypeDefinitions).not.toHaveBeenCalled()
+    expect(gatewayMock.listGenotypingRecords).not.toHaveBeenCalled()
+    gatewayMock.listGeneLoci.mockResolvedValue(Array.from({ length: 500 }, (_, i) => ({ id: 'locus-' + i, symbol: String(i) })))
+    gatewayMock.listGenotypes.mockResolvedValue([{ id: 'r1', locusId: 'locus-317' }, { id: 'r2', locusId: 'locus-317' }])
+    await router.replace({ query: { ...router.currentRoute.value.query, tab: 'genotypes' } })
+    await flushPromises()
+    expect(gatewayMock.listAlleles).toHaveBeenCalledExactlyOnceWith('locus-317', projectId, true)
   })
 
   it('shows the source batch and its gel evidence for a batch-created genotype record', async () => {
@@ -192,6 +260,11 @@ describe('AnimalsView remote access context', () => {
     })
     await flushPromises()
 
+    expect(gatewayMock.getGenotypingBatchForRecord).not.toHaveBeenCalled()
+    expect(gatewayMock.listGenotypingRecords).not.toHaveBeenCalled()
+    await router.replace({ query: { ...router.currentRoute.value.query, tab: 'genotypes' } })
+    await flushPromises()
+    expect(gatewayMock.listGeneLoci).not.toHaveBeenCalled()
     expect(gatewayMock.getGenotypingBatchForRecord).toHaveBeenCalledWith('record-1', projectId)
     expect(gatewayMock.listAttachments).toHaveBeenCalledWith({
       entityType: 'genotyping_batch',

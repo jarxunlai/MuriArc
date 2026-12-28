@@ -46,7 +46,9 @@ export const seedAnimals: Animal[] = animalRows.map(([id, code, sex, strain, gen
   status,
   cageId,
   projectNames,
-  weight: 20.8 + index * 0.32,
+  weight: Number((20.8 + index * 0.32).toFixed(2)),
+  weightUnit: 'g',
+  weightStatus: 'draft',
   timeline: makeTimeline(code, birthDate, seedCages.find((cage) => cage.id === cageId)?.code ?? '未分配'),
 }))
 

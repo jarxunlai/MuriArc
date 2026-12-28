@@ -1,3 +1,7 @@
+mod management;
+pub use management::ManagementAccess;
+pub(crate) use management::management_preview;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -68,6 +72,7 @@ pub struct StoreToolAccessContext {
     audit_read: bool,
     current_user_id: Option<Uuid>,
     writable_project_ids: BTreeSet<Uuid>,
+    management: ManagementAccess,
 }
 
 impl StoreToolAccessContext {
@@ -80,6 +85,7 @@ impl StoreToolAccessContext {
             audit_read: false,
             current_user_id: None,
             writable_project_ids: BTreeSet::new(),
+            management: ManagementAccess::default(),
         }
     }
 
@@ -87,6 +93,13 @@ impl StoreToolAccessContext {
     /// Admin or Animal Manager. Project membership alone must not set this.
     pub const fn with_lab_registry_read(mut self, allowed: bool) -> Self {
         self.lab_registry_read = allowed;
+        self
+    }
+
+    pub fn with_management(mut self, access: ManagementAccess) -> Self {
+        if self.allowed_project_ids.len() == 1 {
+            self.management = access;
+        }
         self
     }
 
@@ -235,6 +248,7 @@ impl StoreDomainToolExecutor {
         let mut animals = self
             .store
             .list_animals(&AnimalFilter {
+                animal_id: None,
                 lab_id: self.access.lab_id,
                 project_id: arguments.project_id,
                 cage_id: arguments.cage_id,
@@ -677,7 +691,10 @@ impl StoreDomainToolExecutor {
         request: &DomainToolRequest,
     ) -> Result<DomainToolOutput, ToolExecutionError> {
         let arguments: ExperimentGroupingDraftArgs = parse_arguments(request.arguments.clone())?;
-        if !self.access.can_write_project(arguments.project_id) {
+        if self.access.current_user_id != Some(request.user_id)
+            || !self.access.management.design_experiments
+            || self.fixed_project_id() != Some(arguments.project_id)
+        {
             return Err(rejected("project_write_forbidden"));
         }
         arguments.validate()?;
@@ -707,6 +724,7 @@ impl StoreDomainToolExecutor {
             .store
             .list_animal_overviews(
                 &AnimalFilter {
+                    animal_id: None,
                     lab_id: self.access.lab_id,
                     project_id: Some(project.id),
                     cage_id: None,
@@ -862,19 +880,14 @@ impl StoreDomainToolExecutor {
                 Vec::new()
             },
         };
-        let mut changes = cohorts
-            .iter()
-            .map(|cohort| FieldChange {
-                path: format!("/cohorts/{}", cohort.id),
-                before: None,
-                after: serde_json::to_value(cohort).ok(),
-            })
-            .collect::<Vec<_>>();
-        changes.extend(participations.iter().map(|participation| FieldChange {
-            path: format!("/participations/{}", participation.id),
-            before: None,
-            after: serde_json::to_value(participation).ok(),
-        }));
+        let changes = grouping_preview(
+            &application,
+            &plan,
+            &project.name,
+            &experiment.name,
+            overviews.iter().map(|row| &row.animal),
+        )
+        .ok_or_else(|| rejected("grouping_draft_invalid"))?;
         let draft = WriteDraft::new(
             DraftKind::ResearchPlan,
             ToolName::ExperimentGroupingDraft,
@@ -886,6 +899,7 @@ impl StoreDomainToolExecutor {
             changes,
             json!({
                 "operation": "apply_experiment_grouping",
+                "review_version": 2,
                 "plan": plan,
                 "application": application,
             }),
@@ -956,8 +970,17 @@ impl DomainToolExecutor for StoreDomainToolExecutor {
             .collect::<Vec<_>>();
         if !self.access.writable_project_ids.is_empty() {
             tools.push(ToolName::MutationDraft);
+        }
+        if self.access.management.design_experiments
+            && policy.allows_tool(ToolName::ExperimentGroupingDraft)
+        {
             tools.push(ToolName::ExperimentGroupingDraft);
         }
+        tools.extend(
+            management::TOOLS
+                .into_iter()
+                .filter(|tool| self.access.management.allows(*tool) && policy.allows_tool(*tool)),
+        );
         if self.access.activity_read {
             tools.push(ToolName::ActivityQuery);
         }
@@ -1034,7 +1057,7 @@ impl DomainToolExecutor for StoreDomainToolExecutor {
                 self.measurement_draft(&request).await
             }
             ToolName::MutationDraft => Err(rejected("unsupported_tool")),
-            ToolName::ExperimentGroupingDraft if !self.access.writable_project_ids.is_empty() => {
+            ToolName::ExperimentGroupingDraft if self.access.management.design_experiments => {
                 self.experiment_grouping_draft(&request).await
             }
             ToolName::ExperimentGroupingDraft => Err(rejected("unsupported_tool")),
@@ -1050,6 +1073,12 @@ impl DomainToolExecutor for StoreDomainToolExecutor {
                 }
                 backend.execute(access, request).await
             }
+            ToolName::AnimalRegistrationDraft
+            | ToolName::AnimalNoteDraft
+            | ToolName::ExperimentDraft
+            | ToolName::BreedingPairDraft
+            | ToolName::ExperimentTemplateCatalog
+            | ToolName::BreedingCatalog => self.management_tool(request).await,
             ToolName::ExperimentTemplateDraft => Err(rejected("unsupported_tool")),
         }
     }
@@ -1199,6 +1228,98 @@ impl ExperimentGroupingDraftArgs {
         }
         Ok(())
     }
+}
+
+/// Reproduce the exact first-generation preview when reviewing a previously
+/// saved plan. Its field paths and values must agree, not just its row count.
+pub(crate) fn legacy_grouping_preview(app: &AiExperimentGroupingApplication) -> Vec<FieldChange> {
+    let mut changes = app
+        .cohorts
+        .iter()
+        .map(|cohort| FieldChange {
+            path: format!("/cohorts/{}", cohort.id),
+            before: None,
+            after: serde_json::to_value(cohort).ok(),
+        })
+        .collect::<Vec<_>>();
+    changes.extend(app.participations.iter().map(|participation| FieldChange {
+        path: format!("/participations/{}", participation.id),
+        before: None,
+        after: serde_json::to_value(participation).ok(),
+    }));
+    changes
+}
+
+/// A signable projection of the server-resolved grouping. Use the same code
+/// when proposing it and when rechecking the approved rows. Model arguments
+/// never supply animal labels, identities, revisions or assignments.
+pub(crate) fn grouping_preview<'a>(
+    app: &AiExperimentGroupingApplication,
+    plan: &muriarc_application::ExperimentGroupingPlan,
+    project_name: &str,
+    experiment_name: &str,
+    rows: impl IntoIterator<Item = &'a muriarc_core::Animal>,
+) -> Option<Vec<FieldChange>> {
+    let animals = rows
+        .into_iter()
+        .map(|animal| (animal.id, animal))
+        .collect::<BTreeMap<_, _>>();
+    if animals.len() != app.expected_animal_revisions.len()
+        || animals.values().any(|a| a.lab_id != app.lab_id)
+    {
+        return None;
+    }
+    let mut changes = Vec::new();
+    let mut add = |path: &str, value: Value| {
+        changes.push(FieldChange {
+            path: path.to_owned(),
+            before: None,
+            after: Some(value),
+        })
+    };
+    add(
+        "/project",
+        json!({"id": app.project_id, "name": project_name, "revision": app.expected_project_revision}),
+    );
+    add(
+        "/experiment",
+        json!({"id": app.experiment_id, "name": experiment_name, "revision": app.expected_experiment_revision}),
+    );
+    // u64 seeds must round-trip through browsers without floating-point rounding.
+    add("/seed", json!(plan.seed.to_string()));
+    if !plan.stratify_by.is_empty() {
+        add("/stratify_by", json!(plan.stratify_by));
+    }
+    if !plan.balance_by.is_empty() {
+        add("/balance_by", json!(plan.balance_by));
+    }
+    let mut groups = app
+        .cohorts
+        .iter()
+        .map(|c| (c.id, Vec::new()))
+        .collect::<BTreeMap<_, _>>();
+    for participant in &app.participations {
+        let animal = muriarc_core::ManagementAnimal::from(*animals.get(&participant.animal_id)?);
+        groups.get_mut(&participant.cohort_id?)?.push(animal);
+    }
+    for cohort in &app.cohorts {
+        let members = groups.remove(&cohort.id)?;
+        add(
+            &format!("/cohorts/{}", cohort.id),
+            json!({
+                "id":cohort.id, "name":cohort.name, "animals":members,
+            }),
+        );
+    }
+    if !plan.exclusions.is_empty() {
+        let mut excluded = Vec::new();
+        for item in &plan.exclusions {
+            let animal = muriarc_core::ManagementAnimal::from(*animals.get(&item.animal_id)?);
+            excluded.push(json!({"animal":animal, "reason":item.reason}));
+        }
+        add("/excluded", json!(excluded));
+    }
+    Some(changes)
 }
 
 fn grouping_exclusion_reason(

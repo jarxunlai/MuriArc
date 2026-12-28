@@ -4,7 +4,7 @@
 
 ## 范围与状态
 
-普通用户在 Windows Desktop、本机 Docker 与远程私网 Server 之间选择时，应先阅读[配置使用指南](CONFIGURATION_cn.md)。其中的 Server Docker Tester 是未签名评估制品；本文继续说明源码 checkout 与正式交付边界。
+**浏览器试用从[原生安装指南](NATIVE_WEB_cn.md)开始。** Windows 与 Linux 可直接启动 Axum 和独立的 PostgreSQL 17，无需 Docker。安装入口只创建全新实例，启动时检查兼容性，停止时保留数据。已有容器测试包和正式交付的约束见下文。
 
 本文覆盖共享 Server 形态的源码 checkout 开发。当前候选源码身份为 `1.0.0 / E0001 / permanent-upgrade`，但根目录 Compose 不是签名正式制品，真实 RC 也尚未通过。稳定 Native/systemd 和 Managed Compose 合同见 [Server 正式交付](SERVER_DELIVERY_cn.md)。
 

@@ -101,7 +101,7 @@ impl EnvironmentRootConfig {
         })
     }
 
-    fn password(&self) -> &str {
+    pub(crate) fn password(&self) -> &str {
         self.password.as_str()
     }
 }

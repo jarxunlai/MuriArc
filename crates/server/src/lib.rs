@@ -13,6 +13,10 @@ mod error;
 mod jobs;
 mod mcp;
 #[cfg(feature = "postgres")]
+mod personal;
+#[cfg(feature = "postgres")]
+pub use personal::WindowsPersonal;
+#[cfg(feature = "postgres")]
 mod persistent_auth;
 mod routes;
 mod technical_logs;
@@ -106,6 +110,8 @@ pub struct AppState {
     pub(crate) admin_private_views: Arc<RwLock<HashSet<(uuid::Uuid, uuid::Uuid)>>>,
     pub technical_logs: Arc<dyn TechnicalLogService>,
     #[cfg(feature = "postgres")]
+    pub personal: Option<Arc<WindowsPersonal>>,
+    #[cfg(feature = "postgres")]
     pub user_governance: Option<Arc<PostgresUserGovernance>>,
 }
 
@@ -133,6 +139,8 @@ impl AppState {
             runtime_access_mode: RuntimeAccessMode::ReadWrite,
             admin_private_views: Arc::new(RwLock::new(HashSet::new())),
             technical_logs: Arc::new(DisabledTechnicalLogService),
+            #[cfg(feature = "postgres")]
+            personal: None,
             #[cfg(feature = "postgres")]
             user_governance: None,
         }

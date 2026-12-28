@@ -23,7 +23,7 @@ onMounted(async () => {
   <div class="page ai-page">
     <PageHeader
       title="AI 工作台"
-      description="查询动物与实验记录，或准备待你确认的测量草稿。"
+      description="查询项目记录，起草动物登记、实验设计、繁育配对和测量变更。"
       :show-ask-ai="false"
     >
       <template #actions>
@@ -39,22 +39,17 @@ onMounted(async () => {
 
 <style scoped>
 .ai-page {
-  display: flex;
-  height: calc(100vh - var(--muri-topbar-height));
-  min-height: 640px;
-  flex-direction: column;
+  display:flex; flex-direction:column; min-height:540px;
+  height:calc(100dvh - var(--muri-topbar-height)); padding-bottom:16px;
 }
-.workspace-surface {
-  min-height: 520px;
-  flex: 1;
-}
-@media (max-width: 900px) {
+.workspace-surface { flex:1 1 0; min-height:0; }
+@media (max-width:900px) {
   .ai-page {
-    height: auto;
-    min-height: calc(100dvh - 54px);
+    height:calc(100dvh - 56px); min-height:460px;
+    padding:12px 12px calc(72px + env(safe-area-inset-bottom));
   }
-  .workspace-surface {
-    min-height: calc(100dvh - 190px);
-  }
+  .ai-page :deep(.page-header) { margin-bottom:10px; align-items:center; flex-wrap:nowrap; }
+  .ai-page :deep(.page-header .heading) { width:auto; }
+  .ai-page :deep(.page-header .heading p), .ai-page :deep(.breadcrumb) { display:none; }
 }
 </style>

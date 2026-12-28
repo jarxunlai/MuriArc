@@ -261,6 +261,7 @@ impl DeploymentSecurityPolicy {
             external_api_enabled: self.external_api.enabled(),
             mcp_enabled: self.external_api.enabled(),
             chunked_attachment_upload: false,
+            invitation_registration: false,
         }
     }
 }
@@ -277,6 +278,7 @@ pub struct RuntimeCapabilities {
     pub external_api_enabled: bool,
     pub mcp_enabled: bool,
     pub chunked_attachment_upload: bool,
+    pub invitation_registration: bool,
 }
 
 fn normalize_hostname(value: &str) -> Result<String, String> {

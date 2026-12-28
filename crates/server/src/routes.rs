@@ -98,18 +98,59 @@ pub fn api_router(state: AppState) -> Router {
 /// Full shared-server router. API and MCP paths retain their JSON semantics;
 /// all other paths may fall back to the Vue entry point for client-side routes.
 pub fn application_router(state: AppState, ui_dir: Option<PathBuf>) -> Router {
+    #[cfg(feature = "postgres")]
+    let personal = state.personal.is_some();
     let router = base_router(state);
-    match ui_dir {
+    let router = match ui_dir {
         Some(ui_dir) => {
             let index = ServeFile::new(ui_dir.join("index.html"));
-            router.fallback_service(ServeDir::new(ui_dir).fallback(index))
+            // Compression is opt-in at package time. The service negotiates
+            // prebuilt encodings only for public UI files, never API responses.
+            let files = ServeDir::new(ui_dir).precompressed_gzip().fallback(index);
+            router.fallback_service(
+                Router::new()
+                    .fallback_service(files)
+                    .layer(middleware::from_fn(fresh_web_entry)),
+            )
         }
         None => router.fallback(fallback),
+    };
+    #[cfg(feature = "postgres")]
+    if personal {
+        return router.layer(middleware::from_fn(crate::personal::local_origin));
     }
+    router
+}
+
+/// A fresh navigation should pick up the published entry, even when two
+/// packages have the same file timestamp. Hashed chunks remain cacheable.
+async fn fresh_web_entry(mut request: Request, next: Next) -> axum::response::Response {
+    use axum::http::header::{CONTENT_TYPE, IF_MODIFIED_SINCE};
+
+    if !request.uri().path().starts_with("/assets/") {
+        request.headers_mut().remove(IF_MODIFIED_SINCE);
+    }
+    let mut response = next.run(request).await;
+    if response
+        .headers()
+        .get(CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"text/html"))
+    {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 fn base_router(state: AppState) -> Router {
-    let public = auth_api::public_router().layer(DefaultBodyLimit::max(MAX_API_JSON_BYTES));
+    let public = auth_api::public_router(&state).layer(DefaultBodyLimit::max(MAX_API_JSON_BYTES));
+    #[cfg(feature = "postgres")]
+    let public = if admin_users::registration_available(&state) {
+        public.merge(admin_users::registration_router().layer(DefaultBodyLimit::max(8192)))
+    } else {
+        public
+    };
     let ready_json = Router::new()
         .merge(ai_api::router())
         .merge(ai_images::router())
@@ -133,8 +174,16 @@ fn base_router(state: AppState) -> Router {
         .merge(library::router());
     #[cfg(feature = "postgres")]
     let ready_json = ready_json
-        .merge(admin_users::router())
+        .merge(admin_users::router(admin_users::registration_available(
+            &state,
+        )))
         .merge(technical_logs::router());
+    #[cfg(feature = "postgres")]
+    let ready_json = if state.personal.is_some() {
+        ready_json.route("/personal/changes", get(crate::personal::changes))
+    } else {
+        ready_json
+    };
     let ready = Router::new()
         .merge(ready_json.layer(DefaultBodyLimit::max(MAX_API_JSON_BYTES)))
         .merge(attachments::router())
@@ -182,7 +231,13 @@ async fn runtime_capabilities(
     headers: HeaderMap,
 ) -> Json<ItemResponse<crate::RuntimeCapabilities>> {
     let metadata = crate::auth::request_metadata(&headers);
-    item(state.deployment_security.capabilities(), &metadata)
+    let capabilities = state.deployment_security.capabilities();
+    #[cfg(feature = "postgres")]
+    let capabilities = crate::RuntimeCapabilities {
+        invitation_registration: admin_users::registration_available(&state),
+        ..capabilities
+    };
+    item(capabilities, &metadata)
 }
 
 async fn disable_shared_cache(request: Request, next: Next) -> axum::response::Response {

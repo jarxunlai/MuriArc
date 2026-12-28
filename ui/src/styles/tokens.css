@@ -65,6 +65,7 @@
   --muri-sidebar-width: 224px;
   --muri-topbar-height: 58px;
   --muri-content-max: 1480px;
+  --muri-dialog-width: 620px;
   --muri-transition-fast: 120ms ease;
   --muri-transition-panel: 180ms ease;
 }

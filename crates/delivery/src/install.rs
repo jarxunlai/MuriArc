@@ -1,6 +1,5 @@
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -8,12 +7,14 @@ use chrono::{DateTime, Utc};
 use muriarc_core::ApplicationVersion;
 use muriarc_upgrade::DeploymentProfile;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::{fs::OpenOptions, io::Write};
+#[cfg(unix)]
 use uuid::Uuid;
 
-use crate::{
-    DeliveryConfig, DeliveryError, VerifiedServerBundle, activate_release_link,
-    stage_verified_release, verify_server_bundle,
-};
+use crate::{DeliveryConfig, DeliveryError, VerifiedServerBundle};
+#[cfg(unix)]
+use crate::{activate_release_link, stage_verified_release, verify_server_bundle};
 
 pub const INSTALL_RECEIPT_FORMAT: u32 = 1;
 pub const INSTALL_RECEIPT_FILE: &str = "install-receipt.json";
@@ -214,6 +215,7 @@ pub fn load_delivery_config(control_root: &Path) -> Result<DeliveryConfig, Deliv
     Ok(config)
 }
 
+#[cfg(unix)]
 fn write_install_state(
     config: &DeliveryConfig,
     receipt: &InstallReceipt,
@@ -225,6 +227,7 @@ fn write_install_state(
     write_json_atomic(&receipt_path, receipt, 0o600)
 }
 
+#[cfg(unix)]
 fn write_json_atomic(
     path: &Path,
     value: &impl Serialize,
@@ -255,6 +258,7 @@ fn write_json_atomic(
     Ok(())
 }
 
+#[cfg(unix)]
 fn file_name(path: &Path) -> Result<&str, DeliveryError> {
     path.file_name()
         .and_then(|value| value.to_str())

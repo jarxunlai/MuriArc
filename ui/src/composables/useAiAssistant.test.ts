@@ -1469,6 +1469,96 @@ describe('useAiAssistant', () => {
     },
   )
 
+  it('isolates unsent text across threads, removes staged images and forgets drafts on sign-out', async () => {
+    const image = new File(['test'], 'private.png', { type: 'image/png' })
+    mocks.getAiConversation.mockImplementation(async (id: string) => ({
+      ...conversationDetail(), conversation: { ...conversationSummary(), id },
+    }))
+    await ai.openConversation('thread-a')
+    ai.composerDraft.value = 'A 还没有发送'
+    ai.stageImages([image])
+    await ai.openConversation('thread-b')
+    expect(ai.composerDraft.value).toBe('')
+    expect(ai.stagedImages.value).toHaveLength(0)
+    ai.composerDraft.value = 'B 的内容'
+    await ai.openConversation('thread-a')
+    expect(ai.composerDraft.value).toBe('A 还没有发送')
+    expect(ai.stagedImages.value).toHaveLength(0)
+    await ai.openConversation('thread-b')
+    expect(ai.composerDraft.value).toBe('B 的内容')
+    currentAuthSession.value = session('another-owner')
+    await ai.openConversation('thread-a')
+    expect(ai.composerDraft.value).toBe('')
+    expect(ai.stagedImages.value).toHaveLength(0)
+  })
+
+  it('pages by exclusive sequence and never reattaches old file evidence while browsing', async () => {
+    const earlier = conversationDetail()
+    earlier.messages[0].sourceRefs = [{
+      sourceId: 'old', sourceRevision: 1, fileName: 'old.csv', mediaType: 'text/csv', sizeBytes: 15,
+    }]
+    const latest = conversationDetail()
+    latest.messages = latest.messages.map(m => ({ ...m, id: 'late-' + m.id, sequence: m.sequence + 2 }))
+    mocks.getAiConversation.mockResolvedValueOnce(latest).mockResolvedValueOnce(earlier)
+    await ai.openConversation('conversation-1')
+    expect(ai.firstSequence.value).toBe(3)
+    ai.composerDraft.value = 'next'
+    await ai.loadEarlierMessages()
+    expect(mocks.getAiConversation).toHaveBeenLastCalledWith('conversation-1', 100, 3)
+    expect(ai.messages.value.map(m => m.id)).toEqual(['message-1', 'message-2', 'late-message-1', 'late-message-2'])
+    expect(ai.sources.value).toEqual([])
+    expect(mocks.listAiSources).not.toHaveBeenCalled()
+    expect(ai.firstSequence.value).toBe(1)
+    expect(ai.composerDraft.value).toBe('next')
+    await ai.loadEarlierMessages()
+    expect(mocks.getAiConversation).toHaveBeenCalledTimes(2)
+  })
+
+  it('rejects gaps and drops deferred pages after changing conversation', async () => {
+    const latest = conversationDetail()
+    latest.messages = latest.messages.map(m => ({ ...m, id: 'new-' + m.id, sequence: m.sequence + 3 }))
+    mocks.getAiConversation.mockResolvedValueOnce(latest).mockResolvedValueOnce(conversationDetail())
+    await ai.openConversation('conversation-1')
+    await expect(ai.loadEarlierMessages()).rejects.toThrow('不连续')
+    expect(ai.messages.value).toHaveLength(2)
+    let resolve!: (value: AiConversationDetail) => void
+    mocks.getAiConversation.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    const loading = ai.loadEarlierMessages()
+    expect(ai.loadingEarlier.value).toBe(true)
+    ai.newConversation()
+    resolve(conversationDetail())
+    await loading
+    expect(ai.loadingEarlier.value).toBe(false)
+    expect(ai.conversationId.value).toBeUndefined()
+    expect(ai.messages.value.some(m => m.id === 'message-1')).toBe(false)
+  })
+
+  it('pages visible conversations without duplicates and discards an old search page', async () => {
+    const gateway = mocks as typeof mocks & { queryAiConversations?: ReturnType<typeof vi.fn> }
+    const item = (id: string) => ({ ...conversationSummary(), id })
+    const query = vi.fn().mockResolvedValueOnce([item('4'), item('3')])
+      .mockResolvedValueOnce([item('3'), item('2')])
+    gateway.queryAiConversations = query
+    try {
+      await ai.setConversationFilter({ limit: 2 })
+      await ai.loadMoreConversations()
+      expect(query).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 2, limit: 2 }))
+      expect(ai.conversations.value.map(c => c.id)).toEqual(['4', '3', '2'])
+      let resolve!: (page: AiConversationSummary[]) => void
+      query.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+        .mockResolvedValueOnce([item('5')])
+      const old = ai.loadMoreConversations()
+      await ai.setConversationFilter({ titleQuery: '新标题' })
+      resolve([item('1')])
+      await old
+      expect(ai.conversations.value.map(c => c.id)).toEqual(['5'])
+      expect(ai.hasMoreConversations.value).toBe(false)
+      expect(ai.loadingMoreConversations.value).toBe(false)
+    } finally {
+      delete gateway.queryAiConversations
+    }
+  })
+
   it('shares the unsent composer draft between Drawer and Workspace consumers', () => {
     const drawer = useAiAssistant()
     const workspace = useAiAssistant()

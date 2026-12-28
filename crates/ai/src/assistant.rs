@@ -25,11 +25,13 @@ const SYSTEM_PROMPT: &str = concat!(
     "When the authoritative current user explicitly requests a supplied tool by its exact name, ",
     "call that tool before answering and wait for its result. Read results must be grounded in ",
     "their structured citations. Every write must remain a reviewable draft and can only be ",
-    "applied after separate human approval. Breeding guidance is analysis, prediction, and ",
-    "recommendation only: never create mating events or directly mutate animal records."
+    "applied after separate human approval. Never invent animals, timestamps or experimental facts. ",
+    "Resolve identifiers with permitted reads and ask about missing details. Propose registrations, ",
+    "notes, experiment designs or breeding pairs only for the user’s stated intent. Never create ",
+    "mating events, transfer animals, sign or claim that a proposal has been applied."
 );
 const TOOL_GROUNDING_MARKER: &str = "MURIARC_TOOL_GROUNDING_V1=";
-const ALL_TOOL_NAMES: [ToolName; 21] = [
+const ALL_TOOL_NAMES: [ToolName; 27] = [
     ToolName::ResourceSearch,
     ToolName::GenotypingQuery,
     ToolName::AnimalContext,
@@ -51,6 +53,12 @@ const ALL_TOOL_NAMES: [ToolName; 21] = [
     ToolName::ExperimentTemplateDraft,
     ToolName::MutationDraft,
     ToolName::ExperimentGroupingDraft,
+    ToolName::AnimalRegistrationDraft,
+    ToolName::AnimalNoteDraft,
+    ToolName::ExperimentDraft,
+    ToolName::BreedingPairDraft,
+    ToolName::BreedingCatalog,
+    ToolName::ExperimentTemplateCatalog,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -103,6 +111,16 @@ impl AssistantRuntimeConfig {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContextManagementTrace {
     pub estimated_input_tokens: u64,
+    /// Estimates for the first request, before and after packing eligible history.
+    /// Subsequent tool calls can change estimated_input_tokens.
+    #[serde(default)]
+    pub unpacked_input_tokens: u64,
+    #[serde(default)]
+    pub packed_input_tokens: u64,
+    #[serde(default)]
+    pub max_input_tokens: u32,
+    #[serde(default)]
+    pub retained_history_turns: u32,
     pub input_token_count_is_estimate: bool,
     pub context_trimmed: bool,
     pub trimmed_history_turns: u32,
@@ -315,7 +333,15 @@ pub trait DomainToolExecutor: Send + Sync {
             .filter(|tool| {
                 !matches!(
                     tool,
-                    ToolName::ActivityQuery | ToolName::AuditQuery | ToolName::ProvenanceQuery
+                    ToolName::ActivityQuery
+                        | ToolName::AuditQuery
+                        | ToolName::ProvenanceQuery
+                        | ToolName::AnimalRegistrationDraft
+                        | ToolName::AnimalNoteDraft
+                        | ToolName::ExperimentDraft
+                        | ToolName::BreedingPairDraft
+                        | ToolName::BreedingCatalog
+                        | ToolName::ExperimentTemplateCatalog
                 )
             })
             .collect()
@@ -2068,6 +2094,53 @@ fn tool_definition(tool: ToolName) -> ToolDefinition {
                 "required": ["operation", "project_id", "animal_id", "animal_revision", "key", "label", "value", "measured_at"],
                 "additionalProperties": false
             }),
+        ),
+        ToolName::AnimalRegistrationDraft => (
+            "Propose registering one real mouse and assigning it to this project, with a project-scoped identifier. Do not infer sex or birth date. No transfer or genotype assertions.",
+            json!({"type":"object", "additionalProperties":false,
+                "properties": {"project_id":uuid_schema(), "display_id":{"type":"string","minLength":1,"maxLength":64},
+                    "sex":{"type":"string","enum":["male","female","unknown"]}, "strain":short_text_schema(),
+                    "birth_date":{"type":"string","format":"date"}},
+                "required":["project_id","display_id","sex"]}),
+        ),
+        ToolName::AnimalNoteDraft => (
+            "Propose adding a project timeline note to an assigned animal. Does not change its status or measurements.",
+            json!({"type":"object", "additionalProperties":false,
+                "properties":{"project_id":uuid_schema(),"animal_id":uuid_schema(),
+                    "body":{"type":"string","minLength":1,"maxLength":muriarc_core::MAX_AI_ANIMAL_NOTE_CHARS}},
+                "required":["project_id","animal_id","body"]}),
+        ),
+        ToolName::ExperimentDraft => (
+            "Propose a draft experiment in this project. Describe the question, design, endpoints and unresolved constraints. Human signature required. No enrollment or procedures. Link a published template only when the user specifies it or confirms the choice. Use experiment_template_catalog to resolve its exact version. Otherwise omit template_version_id and explain that the plan is unbound.",
+            json!({"type":"object", "additionalProperties":false,
+                "properties":{"project_id":uuid_schema(), "name":{"type":"string","minLength":1,"maxLength":256},
+                    "description":{"type":"string","minLength":1,"maxLength":8000},
+                    "template_version_id":uuid_schema(),
+                    "starts_at":{"type":"string","format":"date-time"}},
+                "required":["project_id","name","description"]}),
+        ),
+        ToolName::ExperimentTemplateCatalog => (
+            "Find published measurement template versions for a proposed experiment. Return names, IDs, version and field count only. Never publish or change a template.",
+            json!({"type":"object", "additionalProperties":false,
+                "properties":{"project_id":uuid_schema(),"query":short_text_schema(),"limit":limit_schema(),"offset":offset_schema()},
+                "required":["project_id"]}),
+        ),
+        ToolName::BreedingCatalog => (
+            "Resolve colony names and identifiers for a breeding proposal. Available only to a lab breeding manager in a selected project. Returns no colony members.",
+            json!({"type":"object", "additionalProperties":false,
+                "properties":{"project_id":uuid_schema(),"query":short_text_schema(),"limit":limit_schema(),"offset":offset_schema()},
+                "required":["project_id"]}),
+        ),
+        ToolName::BreedingPairDraft => (
+            "Propose a breeding pair with explicitly identified members assigned to this project. Only record a user-confirmed start time. Human signature required. No mating, litter or pedigree assertion.",
+            json!({"type":"object","additionalProperties":false,
+                "properties":{"project_id":uuid_schema(), "colony_id":uuid_schema(),
+                    "name":{"type":"string","minLength":1,"maxLength":200},
+                    "male_animal_id":uuid_schema(),
+                    "female_animal_ids":{"type":"array","minItems":1,"maxItems":muriarc_core::MAX_AI_PAIR_FEMALES,
+                        "uniqueItems":true,"items":uuid_schema()},
+                    "started_at":{"type":"string","format":"date-time"}},
+                "required":["project_id","colony_id","name","male_animal_id","female_animal_ids","started_at"]}),
         ),
         ToolName::ExperimentGroupingDraft => (
             "Create a deterministic, human-reviewable experiment grouping plan from all currently authorized project animals. Candidate animal IDs and revisions are loaded by MuriArc, never supplied by the model. This tool never applies the plan; approval requires a researcher signature.",

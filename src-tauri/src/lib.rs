@@ -457,6 +457,13 @@ fn open_local_storage_directory(state: tauri::State<'_, StorageRootState>) -> Co
 }
 
 #[tauri::command]
+async fn cage_availability(
+    state: tauri::State<'_, DesktopState>,
+) -> CommandResult<Vec<muriarc_application::CageAvailability>> {
+    state.cage_availability().await.map_err(Into::into)
+}
+
+#[tauri::command]
 async fn list_cages(state: tauri::State<'_, DesktopState>) -> CommandResult<Vec<CageView>> {
     state.list_cages().await.map_err(Into::into)
 }
@@ -899,6 +906,19 @@ async fn create_observation_definition(
 ) -> CommandResult<muriarc_core::ObservationDefinition> {
     state
         .create_observation_definition(input)
+        .await
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+async fn current_observations(
+    state: tauri::State<'_, DesktopState>,
+    experiment_id: uuid::Uuid,
+    offset: u32,
+    limit: u32,
+) -> CommandResult<Vec<muriarc_core::CurrentObservation>> {
+    state
+        .current_observations(experiment_id, offset, limit)
         .await
         .map_err(Into::into)
 }
@@ -1359,6 +1379,7 @@ async fn list_ai_conversations(
     project_id: Option<String>,
     title_query: Option<String>,
     archive: Option<AiConversationArchiveFilter>,
+    offset: Option<u32>,
     limit: Option<u32>,
 ) -> CommandResult<Vec<AssistantConversationSummary>> {
     let project_id = project_id.as_deref().map(parse_uuid).transpose()?;
@@ -1367,6 +1388,7 @@ async fn list_ai_conversations(
             project_id,
             title_query,
             archive.unwrap_or_default(),
+            offset.unwrap_or(0),
             limit.unwrap_or(50),
         )
         .await
@@ -1390,9 +1412,14 @@ async fn get_ai_conversation(
     state: tauri::State<'_, DesktopAiState>,
     conversation_id: String,
     limit: Option<u32>,
+    before_sequence: Option<i64>,
 ) -> CommandResult<AssistantConversationDetail> {
     state
-        .get_conversation(parse_uuid(&conversation_id)?, limit.unwrap_or(200))
+        .get_conversation(
+            parse_uuid(&conversation_id)?,
+            limit.unwrap_or(200),
+            before_sequence,
+        )
         .await
         .map_err(Into::into)
 }
@@ -1749,6 +1776,7 @@ pub fn run() {
             request_restore_default_storage,
             open_local_storage_directory,
             list_cages,
+            cage_availability,
             create_cage,
             create_animal,
             list_animals,
@@ -1803,6 +1831,7 @@ pub fn run() {
             create_experiment_event,
             list_observation_definitions,
             create_observation_definition,
+            current_observations,
             list_observations,
             record_observation,
             list_observation_values,

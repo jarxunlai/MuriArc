@@ -16,18 +16,24 @@ MuriArc is independently developed and maintained by `jarxunlai`, with AI-assist
 
 ## Quick start
 
-For an individual Windows trial, use Desktop. To share records across a lab, use Server. Joining an existing lab? Ask its administrator for the address and an account; you do not need to deploy another server.
+**Start in a browser.** For an existing lab, sign in using the address and account provided by its administrator. For a local trial, [install the native web preview](docs/NATIVE_WEB.md) on Windows x64 or Linux without Docker. Computers, tablets and phones share the same responsive interface. The default preview listens only on the local machine. Other devices need a trusted private HTTPS endpoint.
+
+**Lab members can register by invitation.** On a Private Server with account governance, the lab administrator picks an email and project. The recipient has 24 hours to use the single-use code and choose a personal password. The initial grant is viewer access to that project. Admin provisioning remains available. To explore the interface offline, double-click `MuriArc-Preview.html` in the native package and reload to reset the sample.
+
+Use `Ctrl+K` or `Cmd+K` to find a page, register consecutive animals or paste a spreadsheet. Enter `@` followed by an animal identifier to open its record directly. Worksheets support per-animal entry and version history. AI conversations support project filtering, earlier messages and context compression details. In a selected project the assistant can prepare registrations, timeline notes, experiment plans, experimental groups and breeding pairs within the operator's permissions.
 
 > [!WARNING]
 > Both Tester deliveries are unsigned, not for production, and not formal RC evidence. The Server Tester is `linux/amd64`, defaults to an empty database, and loads synthetic standard-v1 only through explicit `init-demo`. It is not supported on the public Internet.
 
 | Entry | Use it when | Start here |
 | --- | --- | --- |
+| **Windows Personal preview** | Open a desktop window and browser under one Windows account with live updates | [Start, sync and back up](docs/PERSONAL_WINDOWS.md). Unsigned, for synthetic data only |
+| **Native web preview** | Evaluate a fresh or synthetic lab in a browser on Windows x64 or Linux | [Install, run and check](docs/NATIVE_WEB.md) |
 | **Windows Desktop Tester** | One researcher wants a local Windows app with synthetic standard-v1 data | [Download Windows Tester](https://github.com/jarxunlai/MuriArc/releases/tag/tester-v1.0.0-standard-v1-fd6f4c3e25df) and read [Configuration](docs/CONFIGURATION.md#3-windows-desktop-first-start) |
-| **Server Docker Tester** | One or more users want to evaluate the shared Web UI on a trusted local machine, LAN, or VPN | [Find the latest Server Tester prerelease](https://github.com/jarxunlai/MuriArc/releases) and read [Configuration](docs/CONFIGURATION.md#4-server-docker-prerequisites) |
+| **Existing Server Docker Tester** | Maintain an existing container evaluation | [Find the latest Server Tester prerelease](https://github.com/jarxunlai/MuriArc/releases) and read [Configuration](docs/CONFIGURATION.md#4-server-docker-prerequisites) |
 | **Developer source build** | You are changing or reviewing MuriArc | Follow [Environments](docs/ENVIRONMENTS.md) and [Server deployment](docs/DEPLOYMENT.md) |
 
-The complete bilingual setup, environment-variable, Root account, AI Provider, backup, recovery, and troubleshooting instructions live in the **[Configuration guide](docs/CONFIGURATION.md)**. GitHub release files and container images are separate parts of the Server Tester: download the small Compose ZIP, then its built-in verifier pulls the public digest-pinned GHCR image. No floating `latest` tag is published.
+The native web preview built from this source uses a dedicated PostgreSQL 17 cluster for synthetic evaluation. Existing Desktop and container testers retain their compatibility instructions. See the [configuration guide](docs/CONFIGURATION.md) for environment variables, Root accounts, AI providers, backup and troubleshooting.
 
 ## Release status
 
@@ -56,7 +62,7 @@ A snapshot is not yet a general restore format. Ordinary import/export is not a 
 | **Desktop** | Tauri v2 + Vue + SQLite | A researcher on one trusted Windows account | Native WebView window, local data root, attachment store, OS keyring for API keys; the passwordless local entry is operator confirmation, not an OS security boundary |
 | **Server** | Axum + Vue + PostgreSQL | Multiple users and projects within one laboratory | Argon2id credentials, HttpOnly session, CSRF, revocable scoped tokens, per-user encrypted Provider secrets, loopback-first deployment |
 
-Desktop is not delivered through VNC/noVNC or a browser desktop. Server is not a replacement for Desktop's local SQLite mode.
+Use the browser for daily work with Server. The existing Desktop edition keeps its independent SQLite data and OS keyring. No automatic migration to Server takes place.
 
 ## AI safety boundary
 

@@ -1,3 +1,4 @@
+mod ai_management;
 mod ai_models;
 mod ai_store;
 pub mod ai_store_validation;
@@ -21,6 +22,7 @@ mod records;
 mod store;
 mod workspace;
 
+pub use ai_management::*;
 pub use ai_models::*;
 pub use ai_store::*;
 pub use animal::*;

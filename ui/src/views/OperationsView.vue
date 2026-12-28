@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { computed, onMounted, ref, watch } from 'vue'
 import { RefreshCw, Search, ShieldCheck, Trash2 } from '@lucide/vue'
 import {
@@ -159,6 +160,7 @@ watch([scope, source], load)
 watch(currentProjectId, () => {
   if (gateway.mode === 'remote') void load()
 })
+usePersonalRefresh(load, () => loading.value)
 onMounted(() => {
   void load()
   void loadLogPolicy()

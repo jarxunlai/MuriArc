@@ -138,10 +138,48 @@ pub struct RecordObservationCommand {
     pub now: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct RecordedObservation {
-    pub observation: Observation,
-    pub value: ObservationValueRecord,
+pub use muriarc_core::CurrentObservation as RecordedObservation;
+
+/// The transport authorizes the experiment. Apply the same page bound, lab
+/// and relationship checks to the web and native worksheet.
+pub async fn current_observations(
+    store: &dyn MuriArcStore,
+    lab_id: Uuid,
+    experiment: &muriarc_core::Experiment,
+    offset: u32,
+    limit: u32,
+) -> ApplicationResult<Vec<RecordedObservation>> {
+    if experiment.lab_id != lab_id || experiment.meta.deleted_at.is_some() {
+        return Err(StoreError::NotFound {
+            entity: "experiment",
+            id: experiment.id,
+        }
+        .into());
+    }
+    if !(1..=muriarc_core::MAX_OBSERVATION_PAGE).contains(&limit)
+        || offset > muriarc_core::MAX_OBSERVATION_OFFSET
+    {
+        return Err(ApplicationError::Validation(
+            "observation page outside allowed range".into(),
+        ));
+    }
+    let rows = store
+        .current_observation_page(experiment, offset, limit)
+        .await?;
+    if rows.len() > limit as usize
+        || rows.iter().any(|row| {
+            row.observation.lab_id != lab_id
+                || row.observation.project_id != experiment.project_id
+                || row.observation.experiment_id != experiment.id
+                || row.value.observation_id != row.observation.id
+                || row.value.version != row.observation.current_value_version
+        })
+    {
+        return Err(ApplicationError::Validation(
+            "inconsistent observation worksheet".into(),
+        ));
+    }
+    Ok(rows)
 }
 
 /// Whether an AI extraction data cell targets a subject inside the selected

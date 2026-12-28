@@ -76,6 +76,30 @@ function testRouter(location: string) {
   return router
 }
 
+function renderBreeding(router: ReturnType<typeof testRouter>) {
+  return mount(BreedingView, {
+    global: {
+      plugins: [router],
+      stubs: {
+        PageHeader: { template: '<div><slot name="actions" /></div>' },
+        Alert: true,
+        Button: true,
+        Empty: true,
+        Form: true,
+        FormItem: true,
+        Input: true,
+        Modal: true,
+        Select: true,
+        Skeleton: true,
+        Spin: { template: '<div><slot /></div>' },
+        Tag: { template: '<span><slot /></span>' },
+        Tabs: { template: '<div><slot /></div>' },
+        TabPane: { template: '<section><slot /></section>' },
+      },
+    },
+  })
+}
+
 describe('BreedingView pedigree access', () => {
   beforeEach(() => {
     gatewayMock.listAnimals.mockReset().mockResolvedValue([animal])
@@ -93,32 +117,39 @@ describe('BreedingView pedigree access', () => {
     gatewayMock.listAnimalDrafts.mockReset().mockResolvedValue([])
   })
 
+  it('opens only the reviewed pair and ignores responses from a previous selection', async () => {
+    const pairs = ['pair-1', 'pair-2'].map(id => ({
+      id, name: id, colonyId: 'c-1', status: 'active', revision: 1, members: [],
+    }))
+    gatewayMock.listBreedingPairs.mockResolvedValue(pairs)
+    let complete!: (items: unknown[]) => void
+    gatewayMock.listLitters.mockReturnValueOnce(new Promise(resolve => { complete = resolve }))
+    const router = testRouter('/breeding?tab=pairs&pair=pair-2')
+    await router.isReady()
+    const wrapper = renderBreeding(router)
+    await flushPromises()
+    expect(gatewayMock.listMatingEvents).toHaveBeenCalledExactlyOnceWith('pair-2')
+    const target = wrapper.findAll('.select-row').find(row => row.text().includes('pair-1'))
+    expect(target).toBeDefined()
+    await target!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.pair).toBe('pair-1')
+    complete([{ id: 'obsolete-litter' }])
+    await flushPromises()
+    expect(gatewayMock.listAnimalDrafts).not.toHaveBeenCalled()
+    expect(wrapper.findAll('.select-row.selected').some(row => row.text().includes('pair-1'))).toBe(true)
+    await router.replace('/breeding?tab=pairs&pair=missing')
+    await flushPromises()
+    expect(wrapper.findAll('.select-row.selected').some(row => row.text().includes('pair-'))).toBe(false)
+    wrapper.unmount()
+  })
+
   it('loads the selected animal and both-direction pedigree in project scope', async () => {
     const projectId = 'project-1'
     const router = testRouter(`/breeding?animal=${animal.id}&project_id=${projectId}`)
     await router.isReady()
 
-    const wrapper = mount(BreedingView, {
-      global: {
-        plugins: [router],
-        stubs: {
-          PageHeader: { template: '<div><slot name="actions" /></div>' },
-          Alert: true,
-          Button: true,
-          Empty: true,
-          Form: true,
-          FormItem: true,
-          Input: true,
-          Modal: true,
-          Select: true,
-          Skeleton: true,
-          Spin: { template: '<div><slot /></div>' },
-          Tag: { template: '<span><slot /></span>' },
-          Tabs: { template: '<div><slot /></div>' },
-          TabPane: { template: '<section><slot /></section>' },
-        },
-      },
-    })
+    const wrapper = renderBreeding(router)
     await flushPromises()
 
     expect(gatewayMock.listAnimals).toHaveBeenCalledWith({ projectId })

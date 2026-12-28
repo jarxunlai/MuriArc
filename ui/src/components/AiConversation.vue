@@ -9,6 +9,9 @@ import {
   Bot,
   Check,
   ChevronDown,
+  ChevronUp,
+  Search,
+  Gauge,
   CornerDownLeft,
   Database,
   File,
@@ -30,10 +33,15 @@ import {
   AI_IMPORT_PREVIEW_ROW_LIMIT,
   aiImportApprovalBlockReason,
   isBulkMeasurementDraft,
+  managementDraftTitles,
 } from '@/domain/aiDrafts'
 import { useAiAssistant } from '@/composables/useAiAssistant'
+import {
+  canManageBreeding, canManageProjectAnimals, canWriteAnimal, canWriteExperiment, currentAuthSession,
+} from '@/services/projectContext'
 import { aiSourceAccept, privateImageAccept } from '@/domain/aiFiles'
 import AiMarkdown from './AiMarkdown.vue'
+import AiManagementPreview from './AiManagementPreview.vue'
 
 const props = withDefaults(defineProps<{ compact?: boolean }>(), { compact: false })
 const ai = useAiAssistant()
@@ -54,6 +62,7 @@ function contextAdjustment(reasons: string[]): string {
   else if (reasons.some((r) => ['history_turn_limit', 'history_token_budget', 'max_input_tokens'].includes(r))) {
     notes.push('为满足输入限制，省略了部分较早对话')
   }
+  if (reasons.includes('history_identifiers_preserved')) notes.push('单独保留了用户提及的编号，仍需查询核对')
   if (reasons.includes('earlier_tool_result_omitted')) notes.push('省略了较早工具结果的内容')
   if (reasons.includes('history_summary_omitted')) notes.push('后续请求省略了先前的摘要')
   if (reasons.includes('provider_context_retry')) notes.push('模型服务报告输入过长，缩短输入后重试')
@@ -96,24 +105,40 @@ const requestedModeLabel = computed(() =>
   `${modeLabels[ai.requestedMode.value]}${ai.fullActivationRequired.value ? '（待启用）' : ''}`)
 const effectiveModeLabel = computed(() =>
   ai.conversationId.value ? modeLabels[ai.autonomy.value.effectiveMode] : '尚未开始')
-const suggestions = computed(() => props.compact
-  ? ['已授权范围内有哪些异常？', '哪些正式数据还没记录？']
-  : ['总结进行中的实验', '找出待确认的基因型', '哪些动物缺少近期体重？'])
+const needsModelSetup = computed(() => !ai.loadingModels.value && !ai.conversationId.value
+  && !ai.modelOptions.value.some(option => !option.disabled))
+const suggestions = computed(() => {
+  if (props.compact) return ['已授权范围内有哪些异常？', '哪些正式数据还没记录？']
+  const questions = ['总结进行中的实验', '找出待确认的基因型', '哪些动物缺少近期体重？']
+  const project = ai.selectedProjectId.value
+  if (!project) return questions
+  // The assistant's selected project can differ from the page's top-bar scope.
+  if (canWriteAnimal() && canManageProjectAnimals()) questions.push('帮我准备小鼠登记草稿，先问我缺少的字段')
+  if (canWriteExperiment(currentAuthSession.value, project)) questions.push('帮我设计实验并核对可用的测量模板')
+  if (canManageBreeding()) questions.push('核对繁育成员后准备配对草稿')
+  return questions
+})
 const visibleDrafts = computed(() => {
   const projectId = ai.selectedProjectId.value
   if (!projectId) return []
   const drafts = new Map<string, AiWriteDraft>()
-  for (const message of ai.messages.value) {
-    for (const draft of message.drafts ?? []) {
-      if (draft.projectId === projectId) drafts.set(draft.id, draft)
-    }
+  const merge = (draft: AiWriteDraft) => {
+    const current = drafts.get(draft.id)
+    if (draft.projectId !== projectId || (current && current.revision > draft.revision)) return
+    if (current && current.revision === draft.revision
+      && current.status !== 'pending_approval' && draft.status === 'pending_approval') return
+    drafts.set(draft.id, draft)
   }
-  for (const draft of ai.conversationDrafts.value) drafts.set(draft.id, draft)
-  for (const draft of ai.pendingDrafts.value) {
-    if (draft.projectId === projectId) drafts.set(draft.id, draft)
-  }
+  for (const message of ai.messages.value) for (const draft of message.drafts ?? []) merge(draft)
+  for (const draft of ai.conversationDrafts.value) merge(draft)
+  for (const draft of ai.pendingDrafts.value) merge(draft)
   return [...drafts.values()]
 })
+const pendingReviews = computed(() => visibleDrafts.value.filter(draft => draft.status === 'pending_approval'))
+const conversationDraftIds = computed(() => new Set([
+  ...ai.conversationDrafts.value.map(draft => draft.id),
+  ...ai.messages.value.flatMap(message => message.drafts?.map(draft => draft.id) ?? []),
+]))
 const canSend = computed(() =>
   Boolean(
     ai.composerDraft.value.trim()
@@ -220,6 +245,7 @@ function sourceIcon(mediaType: string) {
 
 function draftTitle(draft: AiWriteDraft): string {
   if (isBulkMeasurementDraft(draft)) return '批量测量导入草稿'
+  if (draft.tool && managementDraftTitles[draft.tool]) return managementDraftTitles[draft.tool]
   return draft.kind === 'measurement_result' ? '科研测量草稿' : '数据变更草稿'
 }
 
@@ -487,9 +513,79 @@ async function restoreConversation() {
   }
 }
 
-watch(() => ai.messages.value.length, async () => {
+const latestBudget = computed(() => {
+  for (let i = ai.messages.value.length - 1; i >= 0; i--) {
+    const trace = ai.messages.value[i].trace?.context
+    if (trace?.maxInputTokens) {
+      return {
+        ...trace,
+        percent: Math.min(100, Math.round(100 * trace.estimatedInputTokens / trace.maxInputTokens)),
+        saved: Math.max(0, (trace.unpackedInputTokens ?? 0) - (trace.packedInputTokens ?? 0)),
+      }
+    }
+  }
+  return undefined
+})
+const search = ref('')
+const foundIndex = ref(0)
+const matches = computed(() => {
+  const query = search.value.trim().toLocaleLowerCase()
+  return query ? ai.messages.value.filter(m => m.content.toLocaleLowerCase().includes(query)) : []
+})
+function visitMatch(delta: number) {
+  if (!matches.value.length) return
+  foundIndex.value = (foundIndex.value + delta + matches.value.length) % matches.value.length
+  const id = matches.value[foundIndex.value].id
+  const target = Array.from(scrollArea.value?.querySelectorAll<HTMLElement>('[data-message-id]') ?? [])
+    .find(el => el.dataset.messageId === id)
+  target?.scrollIntoView?.({ block: 'center' })
+}
+watch(search, () => { foundIndex.value = 0 })
+watch(() => ai.conversationId.value, () => {
+  search.value = ''
+  for (const fields of [statements, signed, reinforcedConfirmed, currentPasswords]) {
+    for (const id of Object.keys(fields)) delete fields[id]
+  }
+})
+async function loadEarlier() {
+  const anchor = scrollArea.value?.querySelector<HTMLElement>('[data-message-id]')
+  const top = anchor?.getBoundingClientRect().top
+  try {
+    await ai.loadEarlierMessages()
+    await nextTick()
+    if (anchor?.isConnected && top !== undefined && scrollArea.value) {
+      scrollArea.value.scrollTop += anchor.getBoundingClientRect().top - top
+    }
+    foundIndex.value = 0
+  } catch (error) {
+    toast.error(error instanceof Error ? error.message : '无法加载更早的消息，请重试')
+  }
+}
+// Keep a new reply in view even when earlier approvals follow the transcript.
+// The pending placeholder is replaced in place, retaining its original id.
+function revealConversationItem(target: HTMLElement | undefined, alignEnd = false) {
+  const area = scrollArea.value
+  if (!area || !target) return
+  const inset = 12
+  const box = target.getBoundingClientRect()
+  const start = box.top - area.getBoundingClientRect().top + area.scrollTop
+  const top = alignEnd ? Math.min(start - inset, start + box.height - area.clientHeight + 12) : start - inset
+  area.scrollTo?.({ top: Math.max(0, top), behavior: 'auto' })
+}
+function latestMessage() {
+  const nodes = scrollArea.value?.querySelectorAll<HTMLElement>('[data-message-id]')
+  if (nodes?.length) revealConversationItem(nodes[nodes.length - 1], true)
+}
+function showReview(id?: string) {
+  const cards = Array.from(scrollArea.value?.querySelectorAll<HTMLElement>('[data-review-id]') ?? [])
+  revealConversationItem(cards.find(card => card.dataset.reviewId === id) ?? cards[0])
+}
+watch([() => ai.messages.value.at(-1)?.id, () => ai.messages.value.at(-1)?.pending], async () => {
   await nextTick()
-  scrollArea.value?.scrollTo({ top: scrollArea.value.scrollHeight, behavior: 'smooth' })
+  const next = ai.messages.value.at(-1)?.drafts?.find(draft =>
+    pendingReviews.value.some(review => review.id === draft.id))
+  if (next) showReview(next.id)
+  else latestMessage()
 })
 
 watch(ai.conversationArchived, (archived) => {
@@ -505,8 +601,35 @@ onUnmounted(releaseImageComposer)
 
 <template>
   <section class="ai-conversation" :class="{ compact, archived: ai.conversationArchived.value }">
+    <div class="history-bar">
+      <div v-if="ai.firstSequence.value > 1 || ai.messages.value.length > 2 || visibleDrafts.length" class="history-controls">
+        <n-button v-if="ai.firstSequence.value > 1" size="small" secondary :loading="ai.loadingEarlier.value"
+          :disabled="ai.busy.value" @click="loadEarlier">加载更早消息</n-button>
+        <label class="message-search">
+          <Search :size="15" aria-hidden="true" />
+          <input v-model="search" type="search" aria-label="查找已加载的消息" placeholder="查找已加载的消息"
+            @keydown.enter.prevent="!$event.isComposing && visitMatch(0)" />
+        </label>
+        <button v-if="visibleDrafts.length && !search.trim()" type="button" @click="showReview(pendingReviews[0]?.id)">
+          {{ pendingReviews.length ? '待审批 ' + pendingReviews.length : '草稿记录 ' + visibleDrafts.length }}
+        </button>
+        <template v-if="search.trim()">
+          <span role="status">{{ matches.length ? foundIndex + 1 : 0 }} / {{ matches.length }}</span>
+          <button type="button" :disabled="!matches.length" aria-label="上一条匹配" @click="visitMatch(-1)"><ChevronUp :size="16" /></button>
+          <button type="button" :disabled="!matches.length" aria-label="下一条匹配" @click="visitMatch(1)"><ChevronDown :size="16" /></button>
+        </template>
+      </div>
+    </div>
     <div ref="scrollArea" class="message-list" aria-live="polite">
-      <div class="context-strip">
+      <section v-if="needsModelSetup" class="model-setup" aria-labelledby="model-setup-title">
+        <span class="setup-mark"><Bot :size="26" /></span>
+        <h2 id="model-setup-title">连接你的第一个模型</h2>
+        <p>在个人设置中添加模型，测试连接并选择默认对话模型。发送前，请确认模型服务可以接收所选项目的数据。</p>
+        <router-link :to="{ name: 'settings', query: { tab: 'ai' } }" class="setup-link" @click="ai.drawerOpen.value = false">
+          <Layers3 :size="16" />配置 AI 模型
+        </router-link>
+      </section>
+      <div v-else class="context-strip">
         <div class="context-scope">
           <Database :size="14" />
           <span title="仅表示打开或展示 AI 的界面位置，不改变数据授权范围">
@@ -586,7 +709,8 @@ onUnmounted(releaseImageComposer)
           <span>{{ ai.conversationReadOnlyReason.value }}</span>
         </div>
       </div>
-      <article v-for="entry in ai.messages.value" :key="entry.id" class="message" :class="entry.role">
+      <article v-for="entry in ai.messages.value" v-show="!needsModelSetup || entry.id !== 'welcome'" :key="entry.id" class="message" :data-message-id="entry.id"
+        :class="[entry.role, { 'search-match': matches[foundIndex]?.id === entry.id }]">
         <div class="avatar">
           <Bot v-if="entry.role === 'assistant'" :size="17" />
           <UserRound v-else :size="17" />
@@ -706,18 +830,20 @@ onUnmounted(releaseImageComposer)
       </article>
 
       <section v-if="visibleDrafts.length" class="draft-section" aria-label="AI 写入草稿">
-        <div class="draft-section-title"><FileSignature :size="17" />写入草稿</div>
-        <article v-for="draft in visibleDrafts" :key="draft.id" class="draft-card">
+        <div class="draft-section-title"><FileSignature :size="17" />写入草稿
+          <button type="button" @click="latestMessage">回到最新消息</button>
+        </div>
+        <article v-for="draft in visibleDrafts" :key="draft.id" class="draft-card" :data-review-id="draft.id">
           <header>
             <div>
               <strong>{{ draftTitle(draft) }}</strong>
               <span>
-                项目：{{ ai.selectedProject.value?.name ?? draft.projectId }} · {{ requirementLabels[draft.requirement] }}
+                {{ conversationDraftIds.has(draft.id) ? '当前会话' : '项目审批队列' }} · 项目：{{ ai.selectedProject.value?.name ?? draft.projectId }} · {{ requirementLabels[draft.requirement] }}
                 · 版本 {{ draft.revision }}
               </span>
             </div>
             <n-tag size="small" :type="draft.status === 'applied' ? 'success' : draft.status === 'rejected' ? 'error' : 'warning'">
-              {{ statusLabels[draft.status] }}
+              {{ draft.status === 'applied' && draft.appliedEntityId ? '已写入' : statusLabels[draft.status] }}
             </n-tag>
           </header>
           <section
@@ -843,6 +969,9 @@ onUnmounted(releaseImageComposer)
               </div>
             </div>
           </details>
+          <AiManagementPreview v-else-if="draft.tool && managementDraftTitles[draft.tool]
+            && (draft.tool !== 'experiment_grouping_draft' || draft.changes.some(row => row.path === '/experiment'))" :draft="draft"
+            @open="ai.drawerOpen.value = false" />
           <div v-else class="diff-list">
             <div v-for="change in draft.changes" :key="change.path" class="diff-row">
               <code>{{ change.path }}</code>
@@ -892,7 +1021,7 @@ onUnmounted(releaseImageComposer)
                 :rows="2"
                 maxlength="500"
                 show-count
-                placeholder="填写研究者签署声明，例如：我已核对动物、指标、数值与单位"
+                :placeholder="draft.kind === 'research_plan' ? '填写签署声明，确认已核对方案和涉及的对象' : '填写研究者签署声明，例如：我已核对动物、指标、数值与单位'"
               />
               <n-checkbox v-model:checked="signed[draft.id]">我已核对上述更改，并以研究者身份签署</n-checkbox>
             </div>
@@ -1019,7 +1148,7 @@ onUnmounted(releaseImageComposer)
         >{{ item }}</button>
       </div>
       <div
-        v-if="ai.composerDisabledReason.value"
+        v-if="ai.composerDisabledReason.value && !needsModelSetup"
         class="composer-blocked"
         role="status"
         data-testid="composer-disabled-reason"
@@ -1147,6 +1276,16 @@ onUnmounted(releaseImageComposer)
           <template #icon><CornerDownLeft :size="17" /></template>
         </n-button>
       </div>
+      <details v-if="latestBudget" class="budget" aria-label="模型上下文用量">
+        <summary>
+          <Gauge :size="14" />
+          <span>上次输入约 {{ latestBudget.percent }}%</span>
+          <meter min="0" max="100" low="65" high="85" optimum="30" :value="latestBudget.percent"
+            aria-label="估算输入占比" />
+          <span v-if="latestBudget.saved">首轮请求精简约 {{ latestBudget.saved.toLocaleString() }} tokens</span>
+        </summary>
+        <p>最近一次请求的估算输入为 {{ latestBudget.estimatedInputTokens.toLocaleString() }} / {{ latestBudget.maxInputTokens?.toLocaleString() }} tokens，保留 {{ latestBudget.retainedHistoryTurns }} 轮完整历史。工具调用可能改变用量。{{ latestBudget.contextTrimmed ? contextAdjustment(latestBudget.trimReasons) + '。' : '' }}压缩只影响发给模型的内容，原始消息仍可查阅。</p>
+      </details>
       <div class="safety-note">
         <AlertCircle v-if="ai.sources.value.some((source) => source.status === 'error')" :size="13" />
         <ShieldCheck v-else :size="13" />
@@ -1271,8 +1410,37 @@ onUnmounted(releaseImageComposer)
 </template>
 
 <style scoped>
+.draft-section-title button {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  font-size: 12px;
+  color: var(--muri-primary);
+  padding: 6px;
+}
+.history-controls,.message-search,.history-controls button,.budget summary { display:flex; align-items:center; gap:7px; }
+.history-bar:not(:empty) { border-bottom:1px solid var(--muri-border); background:var(--muri-surface-muted); }
+.history-controls { max-width:760px; flex-wrap:wrap; padding:5px 8px; margin:auto; color:var(--muri-text-secondary); font-size:12px; }
+.history-controls:focus-within { box-shadow:inset 0 -2px var(--muri-primary-border); }
+.message-search { flex:1 1 132px; min-width:0; padding:0 4px; }
+.message-search input,.history-controls > button:not(.n-button) { font:inherit; color:inherit; border:0; background:transparent; }
+.message-search input { min-width:0; width:100%; height:30px; }
+.history-controls > button:not(.n-button) { cursor:pointer; padding:7px; border-radius:var(--muri-radius-xs); }
+.history-controls > button:hover { background:var(--muri-surface-sunken); }
+.search-match .bubble { outline:2px solid var(--muri-primary); outline-offset:2px; }
+.budget { margin:7px auto 0; max-width:760px; color:var(--muri-text-secondary); font-size:12px; }
+.budget summary { cursor:pointer; flex-wrap:wrap; list-style:none; }
+.budget summary:hover { color:var(--muri-primary); }
+.budget meter { width:72px; height:10px; }
+.budget p { margin:5px 0; line-height:1.6; }
+@media (max-width:600px) {
+  .message-search input { font-size:16px; }
+  .history-controls { gap:4px; }
+  .message-search input { font-size:16px; }
+  .history-controls > button { min-height:40px; }
+}
 .context-adjustment { margin: 8px 0 0; color: var(--muri-text-secondary); font-size: 12px; line-height: 1.5; }
-.ai-conversation { display: grid; grid-template-rows: minmax(0, 1fr) auto; min-height: 0; height: 100%; background: var(--muri-surface); }
+.ai-conversation { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; min-height: 0; height: 100%; background: var(--muri-surface); }
 .message-list { overflow: auto; padding: 20px; }
 .context-strip { display: flex; align-items: center; gap: 6px; width: fit-content; margin: 0 auto 20px; padding: 6px 10px; border: 1px solid var(--muri-border); border-radius: 999px; color: var(--muri-text-secondary); background: var(--muri-surface-muted); font-size: 12px; }.scope-divider { color: var(--muri-border-strong); }.autonomy-select { width: 82px; }
 .archive-readonly-banner { display: grid; max-width: 760px; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; margin: -8px auto 18px; padding: 10px 12px; border: 1px solid var(--muri-warning-border); border-radius: var(--muri-radius); color: var(--muri-text-secondary); background: var(--muri-warning-soft); }.archive-readonly-banner > svg { color: var(--muri-warning-text); }.archive-readonly-banner > div { display: flex; min-width: 0; flex-direction: column; gap: 2px; }.archive-readonly-banner strong { color: var(--muri-text); font-size: 12px; }.archive-readonly-banner span { font-size: 11px; }
@@ -1320,4 +1488,21 @@ onUnmounted(releaseImageComposer)
 @media (max-width: 700px) { .conversation-controls { grid-template-columns: minmax(0, 1fr) minmax(104px, .48fr); }.mode-status { grid-column: 1 / -1; }.diff-row { grid-template-columns: 1fr 18px 1fr; }.diff-row code { grid-column: 1 / -1; }.draft-card { padding: 11px; }.vision-route { grid-template-columns: auto minmax(0, 1fr); }.vision-route > small { grid-column: 1 / -1; } }
 @media (max-width: 430px) { .message-list { padding: 14px 10px; }.context-strip { padding: 9px; }.conversation-controls { grid-template-columns: minmax(0, 1fr); }.mode-status { grid-column: auto; }.composer { padding-inline: 10px; }.safety-note { align-items: flex-start; text-align: center; }.bubble { max-width: calc(100% - 40px); overflow-wrap: anywhere; }.staged-image-list { grid-template-columns: minmax(0, 1fr); }.image-staging-heading { align-items: flex-start; flex-direction: column; }.message-images { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (prefers-reduced-motion: reduce) { .bubble.pending { animation: none; }.tool-trace summary svg { transition: none; } }
+.model-setup { display:flex; width:min(100%,420px); margin:clamp(20px,8vh,92px) auto 32px; flex-direction:column; align-items:center; text-align:center; }
+.setup-mark { display:grid; width:54px; height:54px; border-radius:17px; place-items:center; color:var(--muri-primary); background:var(--muri-primary-soft); }
+.model-setup h2 { margin:16px 0 8px; font-size:21px; }
+.model-setup p { margin:0 0 20px; line-height:1.8; color:var(--muri-text-secondary); }
+.setup-link { display:inline-flex; min-height:42px; align-items:center; gap:8px; padding:0 18px; border-radius:9px; color:white; font-weight:600; background:var(--muri-primary); }
+.setup-link:hover { background:var(--muri-primary-hover); }
+.composer { min-height:0; max-height:48dvh; overflow:auto; }
+@media (max-width:760px) {
+  .model-setup { margin:18px auto; max-width:320px; }
+  .model-setup h2 { font-size:18px; }
+  .model-setup p { font-size:13px; margin-bottom:16px; }
+  .composer { padding:10px; }
+  .conversation-controls { grid-template-columns:minmax(0,1fr) minmax(86px,.55fr); gap:7px; }
+  .mode-status { grid-column:1 / -1; }
+  .message-list { overscroll-behavior:contain; }
+  .context-strip { margin-bottom:12px; }
+}
 </style>

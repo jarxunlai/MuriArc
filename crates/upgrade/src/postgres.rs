@@ -647,7 +647,31 @@ mod tests {
         let Some(database_url) = muriarc_core::test_database::postgres_test_url() else {
             return;
         };
-        let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
+        // This test intentionally replaces the active lease with a five-minute
+        // rollback lease. Never leave that lease on the shared integration DB.
+        let name = format!("muriarc_test_fencing_{}", Uuid::new_v4().simple());
+        let mut admin = PgConnection::connect(&database_url).await.unwrap();
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        let outcome = tokio::spawn(exercise_fencing(database_url, name.clone())).await;
+        // Use only this invocation's generated database, including on assertion failure.
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&mut admin)
+            .await
+            .unwrap();
+        outcome.expect("isolated fencing checks failed");
+    }
+
+    async fn exercise_fencing(database_url: String, name: String) {
+        let options = database_url
+            .parse::<sqlx::postgres::PgConnectOptions>()
+            .unwrap()
+            .database(&name);
+        let store = Arc::new(PostgresStore::from_pool(
+            PgPool::connect_with(options).await.unwrap(),
+        ));
         store.migrate().await.unwrap();
         let repository = PostgresUpgradeRepository::new(store.pool().clone());
 
@@ -722,5 +746,6 @@ mod tests {
             repository.current_generation().await.unwrap().identity,
             source.identity
         );
+        store.pool().close().await;
     }
 }

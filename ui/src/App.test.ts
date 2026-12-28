@@ -25,6 +25,7 @@ vi.mock('@/services/gateway', () => gatewayState)
 vi.mock('@/components/AiDrawer.vue', () => ({ default: { template: '<div />' } }))
 
 import App from './App.vue'
+import WorkspaceShell from './components/WorkspaceShell.vue'
 
 const naive = create({
   components: [
@@ -58,6 +59,19 @@ afterEach(() => {
 })
 
 describe('project-scoped navigation shell', () => {
+  it('keeps the login page outside the authenticated workspace', async () => {
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/login', meta: { authShell: true }, component: { template: '<main>登录实验室</main>' } }],
+    })
+    await router.push('/login')
+    const wrapper = mount(App, { global: { plugins: [router] } })
+    expect(wrapper.text()).toContain('登录实验室')
+    expect(wrapper.find('.app-shell').exists()).toBe(false)
+    expect(wrapper.find('.bottom-nav').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   for (const role of ['viewer', 'editor'] as const) {
     it(`shows ${role} the project animal, cage and experiment views`, async () => {
       const session = projectSession(role)
@@ -72,10 +86,11 @@ describe('project-scoped navigation shell', () => {
       await router.push('/animals')
       await router.isReady()
 
-      const wrapper = mount(App, { global: { plugins: [naive, router] } })
+      const wrapper = mount(WorkspaceShell, { global: { plugins: [naive, router] } })
 
       expect(wrapper.find('[data-testid="project-switcher"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="project-scope"]').text()).toBe('Project one')
+      expect(wrapper.find('.scope-role').exists()).toBe(role === 'viewer')
       availableProjects.value = [...availableProjects.value, { id: 'project-2', name: 'Project two' }]
       await wrapper.vm.$nextTick()
       expect(wrapper.find('[data-testid="project-switcher"]').exists()).toBe(true)
@@ -95,7 +110,7 @@ describe('project-scoped navigation shell', () => {
     await router.push('/data')
     await router.isReady()
 
-    const wrapper = mount(App, { global: { plugins: [naive, router] } })
+    const wrapper = mount(WorkspaceShell, { global: { plugins: [naive, router] } })
     const active = () => wrapper.findAll('.bottom-nav .active').map((link) => link.text())
     expect(active()).toEqual(['更多'])
 

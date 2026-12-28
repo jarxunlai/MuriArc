@@ -1,9 +1,10 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import CagesView from './CagesView.vue'
+import { currentAuthSession, currentProjectId } from '@/services/projectContext'
 
 const gateway = vi.hoisted(() => ({
-  mode: 'local', listCages: vi.fn(), listAnimals: vi.fn(), moveAnimals: vi.fn(),
+  mode: 'local', cageAvailability: vi.fn(), listCages: vi.fn(), listAnimals: vi.fn(), moveAnimals: vi.fn(),
 }))
 vi.mock('@/services/gateway', () => ({ gateway }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }), useRouter: () => ({ push: vi.fn() }) }))
@@ -47,6 +48,39 @@ describe('cage transfer confirmation', () => {
     vm.pendingMoveIds = ['m1']
     expect(vm.targetOptions[1].disabled).toBe(false)
     wrapper.unmount()
+  })
+
+  it('includes empty lab cages only for a manager and checks the full occupancy on project transfers', async () => {
+    gateway.mode = 'remote'
+    currentProjectId.value = 'p'
+    currentAuthSession.value = {
+      user: { id: 'manager', labId: 'lab', displayName: 'Manager', labRoles: ['animal_manager'], projectRoles: [],
+        authentication: 'session', mustChangePassword: false, isEnvironmentRoot: false },
+      csrfAvailable: true,
+    }
+    gateway.cageAvailability.mockResolvedValueOnce([
+      { id: 'other-full', section: 'B', code: 'Full', capacity: 1, occupied: 1 },
+      { id: 'other-open', section: 'C', code: 'Empty', capacity: 3, occupied: 0 },
+    ])
+    const wrapper = mount(CagesView, { global: { stubs } })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as {
+        reviewMove(ids: string[]): void
+        targetOptions: Array<{ value: string; disabled: boolean }>
+      }
+      vm.reviewMove(['m1'])
+      await flushPromises()
+      expect(vm.targetOptions).toMatchObject([
+        { value: 'other-full', disabled: true }, { value: 'other-open', disabled: false },
+      ])
+      expect(gateway.moveAnimals).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      currentAuthSession.value = undefined
+      currentProjectId.value = undefined
+      gateway.mode = 'local'
+    }
   })
 
   it('previews only the dragged animal; cancel leaves the checkbox selection and records no transfer', async () => {

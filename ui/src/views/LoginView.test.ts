@@ -9,14 +9,18 @@ const gatewayMock = vi.hoisted(() => ({
   mode: 'remote' as const,
   displayName: '共享实验室',
   login: vi.fn(),
+  registerInvited: vi.fn(),
 }))
 
-vi.mock('@/services/gateway', () => ({ gateway: gatewayMock }))
+const capabilities = vi.hoisted(() => ({ value: { invitationRegistration: false, passwordMinChars: 8 } }))
+vi.mock('@/services/gateway', () => ({ gateway: gatewayMock, currentRuntimeCapabilities: capabilities }))
 
 const naive = create({ components: [NAlert, NButton, NForm, NFormItem, NInput] })
 
 describe('Remote LoginView', () => {
   beforeEach(() => {
+    capabilities.value.invitationRegistration = false
+    gatewayMock.registerInvited.mockReset().mockResolvedValue(undefined)
     gatewayMock.login.mockReset().mockResolvedValue({
       user: {
         id: 'user-1', labId: 'lab-1', displayName: '研究员',
@@ -52,6 +56,62 @@ describe('Remote LoginView', () => {
     expect(storage).not.toHaveBeenCalled()
     expect(router.currentRoute.value.fullPath).toBe('/animals?project_id=project-1')
     storage.mockRestore()
+  })
+
+  it('does not advertise registration on a server without invitation support', async () => {
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/login', component: LoginView }] })
+    await router.push('/login')
+    const wrapper = mount(LoginView, { global: { plugins: [naive, router] } })
+    expect(wrapper.find('.register-link').exists()).toBe(false)
+    expect(wrapper.text()).toContain('联系实验室管理员')
+  })
+
+  it('keeps invitation secrets out of routes and storage, then requires a personal login', async () => {
+    capabilities.value.invitationRegistration = true
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/login', component: LoginView }] })
+    await router.push('/login')
+    const wrapper = mount(LoginView, { global: { plugins: [naive, router] } })
+    const stored = vi.spyOn(Storage.prototype, 'setItem')
+    try {
+      await wrapper.get('input[autocomplete="username"]').setValue('  member@example.org  ')
+      await wrapper.get('input[autocomplete="current-password"]').setValue('prior-login-attempt')
+      await wrapper.get('.register-link').trigger('click')
+      expect(wrapper.text()).toContain('只读成员')
+      await wrapper.get('input[aria-label="显示名称"]').setValue('  成员甲 ')
+      const code = wrapper.get('input[aria-label="邀请码"]')
+      const password = wrapper.get('input[aria-label="设置密码"]')
+      const confirm = wrapper.get('input[aria-label="确认密码"]')
+      await code.setValue('invitation-placeholder')
+      await password.setValue('personal-password')
+      await confirm.setValue('different')
+      await wrapper.get('form').trigger('submit')
+      expect(gatewayMock.registerInvited).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('密码不一致')
+      await confirm.setValue('personal-password')
+      gatewayMock.registerInvited.mockRejectedValueOnce({ status: 400, message: 'do not echo backend content' })
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(wrapper.text()).toContain('请核对受邀邮箱')
+      expect(wrapper.text()).not.toContain('do not echo')
+      for (const input of [code, password, confirm]) expect(input.element).toHaveProperty('value', '')
+      await code.setValue('second-placeholder')
+      await password.setValue('personal-password')
+      await confirm.setValue('personal-password')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(gatewayMock.registerInvited).toHaveBeenLastCalledWith({
+        email: 'member@example.org', displayName: '成员甲', code: 'second-placeholder', password: 'personal-password',
+      })
+      expect(wrapper.text()).toContain('注册成功')
+      expect(wrapper.get('input[autocomplete="username"]').element).toHaveProperty('value', 'member@example.org')
+      expect(wrapper.get('input[autocomplete="current-password"]').element).toHaveProperty('value', '')
+      expect(gatewayMock.login).not.toHaveBeenCalled()
+      expect(router.currentRoute.value.fullPath).toBe('/login')
+      expect(stored).not.toHaveBeenCalled()
+    } finally {
+      stored.mockRestore()
+      wrapper.unmount()
+    }
   })
 
   it('keeps a typed password when only the email is missing before a request', async () => {

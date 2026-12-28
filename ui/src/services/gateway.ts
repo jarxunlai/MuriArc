@@ -1,3 +1,5 @@
+import { loadCurrentValues } from './observationSheet'
+import { personalMode, personalWindowId } from './personalSync'
 import { invoke } from '@tauri-apps/api/core'
 import { shallowRef } from 'vue'
 import type {
@@ -55,6 +57,9 @@ import type {
   Litter,
   LocusPrediction,
   LoginInput,
+  ProjectInvitation,
+  IssueInvitationInput,
+  InvitedRegistrationInput,
   LabRole,
   ManagedUser,
   ManagedUserStatus,
@@ -102,6 +107,7 @@ export interface CreateCageInput {
 
 export interface CreateAnimalInput {
   displayId: string
+  assignmentProjectId?: string
   identifierScope: 'lab' | 'project'
   projectId?: string
   cageId?: string
@@ -159,6 +165,14 @@ export interface CreateProcedureInput {
   performedAt?: string
   status: Procedure['status']
   details?: Record<string, unknown>
+}
+
+export interface CageAvailability {
+  id: string
+  section: string
+  code: string
+  occupied: number
+  capacity: number
 }
 
 export interface AnimalAccessContext {
@@ -824,6 +838,7 @@ export interface RuntimeCapabilities {
   externalApiEnabled: boolean
   mcpEnabled: boolean
   chunkedAttachmentUpload: boolean
+  invitationRegistration?: boolean
 }
 
 export const currentRuntimeCapabilities = shallowRef<RuntimeCapabilities>({
@@ -845,12 +860,17 @@ export interface MuriArcGateway {
   readonly currentSession?: AuthSession
   readonly requiresLocalWelcome?: boolean
   getRuntimeCapabilities?(): Promise<RuntimeCapabilities>
+  listRegistry?(context?: AnimalAccessContext): Promise<{ animals: Animal[]; cages: Cage[] }>
+  cageAvailability(): Promise<CageAvailability[]>
   listCages(context?: AnimalAccessContext): Promise<Cage[]>
   createCage(input: CreateCageInput): Promise<Cage>
   createAnimal(input: CreateAnimalInput): Promise<Animal>
   listAnimals(context?: AnimalAccessContext): Promise<Animal[]>
   getAnimal(id: string, context?: AnimalAccessContext): Promise<Animal | undefined>
   getAnimalDetail(id: string, context?: AnimalAccessContext): Promise<AnimalDetail>
+  searchAnimalSummaries?(term: string, context?: AnimalAccessContext, signal?: AbortSignal): Promise<Animal[]>
+  getAnimalRecord?(id: string, cageNames: ReadonlyMap<string, string> | undefined, context?: AnimalAccessContext):
+    Promise<{ summary: Animal; detail: AnimalDetail; cageNames: ReadonlyMap<string, string> }>
   createAnimalSample(input: CreateAnimalSampleInput): Promise<AnimalSample>
   createPedigree(input: CreatePedigreeInput): Promise<PedigreeRelation>
   listGeneLoci(projectId?: string, includeArchived?: boolean): Promise<GeneLocus[]>
@@ -920,6 +940,7 @@ export interface MuriArcGateway {
   createExperimentEvent(input: CreateExperimentEventInput): Promise<ExperimentEvent>
   listObservationDefinitions(experimentId: string): Promise<ObservationDefinition[]>
   createObservationDefinition(input: CreateObservationDefinitionInput): Promise<ObservationDefinition>
+  currentObservations(experimentId: string): Promise<RecordedObservation[]>
   listObservations(filter: ObservationFilter): Promise<Observation[]>
   recordObservation(input: RecordObservationInput): Promise<RecordedObservation>
   listObservationValues(observationId: string): Promise<ObservationValueRecord[]>
@@ -980,7 +1001,7 @@ export interface MuriArcGateway {
   aiTurn(input: AiTurnInput): Promise<AiTurnResponse>
   listAiConversations(projectId?: string, limit?: number): Promise<AiConversationSummary[]>
   queryAiConversations?(input?: AiConversationListInput): Promise<AiConversationSummary[]>
-  getAiConversation(conversationId: string, limit?: number): Promise<AiConversationDetail>
+  getAiConversation(conversationId: string, limit?: number, beforeSequence?: number): Promise<AiConversationDetail>
   updateAiConversation?(
     conversationId: string,
     input: AiConversationUpdateInput,
@@ -995,7 +1016,12 @@ export interface MuriArcGateway {
   getAiDraft(draftId: string): Promise<AiWriteDraft>
   decideAiDraft(draftId: string, input: AiDraftDecisionInput): Promise<AiDraftDecisionResponse>
   restoreSession?(): Promise<AuthSession>
+  renewPersonalSession?(): Promise<AuthSession>
   login?(input: LoginInput): Promise<AuthSession>
+  registerInvited?(input: InvitedRegistrationInput): Promise<void>
+  listInvitations?(): Promise<ProjectInvitation[]>
+  issueInvitation?(input: IssueInvitationInput): Promise<{ invitation: ProjectInvitation; code: string }>
+  revokeInvitation?(id: string, input: { expectedRevision: number; currentPassword: string }): Promise<void>
   logout?(): Promise<void>
   changePassword?(input: ChangePasswordInput): Promise<AuthSession>
   updateProfile?(input: UpdateProfileInput): Promise<AuthSession>
@@ -1091,6 +1117,7 @@ export class LocalTauriGateway implements MuriArcGateway {
     return this.call<void>('apply_desktop_update', { input })
   }
 
+  cageAvailability() { return this.call<CageAvailability[]>('cage_availability') }
   listCages(_context?: AnimalAccessContext) { return this.call<Cage[]>('list_cages') }
   createCage(input: CreateCageInput) { return this.call<Cage>('create_cage', { input }) }
   createAnimal(input: CreateAnimalInput) { return this.call<Animal>('create_animal', { input }) }
@@ -1366,6 +1393,12 @@ export class LocalTauriGateway implements MuriArcGateway {
     return this.call<RawObservationDefinition>('create_observation_definition', { input })
       .then(mapObservationDefinition)
   }
+  currentObservations(experimentId: string) {
+    return loadCurrentValues(experimentId, async (offset, limit) => {
+      const rows = await this.call<RawRecordedObservation[]>('current_observations', { experimentId, offset, limit })
+      return rows.map(mapRecordedObservation)
+    })
+  }
   listObservations(filter: ObservationFilter) {
     return this.call<RawObservation[]>('list_observations', { ...filter })
       .then((items) => items.map(mapObservation))
@@ -1536,13 +1569,15 @@ export class LocalTauriGateway implements MuriArcGateway {
       projectId: input.projectId,
       titleQuery: input.titleQuery,
       archive: input.archive ?? 'active',
+      ...(input.offset ? { offset: input.offset } : {}),
       limit: input.limit ?? 100,
     }).then((items) => items.map(mapAiConversationSummary))
   }
-  async getAiConversation(conversationId: string, limit = 200) {
+  async getAiConversation(conversationId: string, limit = 200, beforeSequence?: number) {
     const detail = await this.call<RawAiConversationDetail>('get_ai_conversation', {
       conversationId,
       limit,
+      ...(beforeSequence != null ? { beforeSequence } : {}),
     })
     return mapAiConversationDetail(detail)
   }
@@ -1657,7 +1692,7 @@ interface RawAnimalOverview {
   animal: RawAnimal
   genotype: string
   projects: RawProject[]
-  latest_weight?: { value: number; unit?: string | null; measured_at: string } | null
+  latest_weight?: { value: number; unit?: string | null; status?: 'draft' | 'signed'; measured_at: string } | null
 }
 
 interface RawDetailExperiment {
@@ -1743,6 +1778,7 @@ interface RawProvenanceSummary {
 }
 
 interface RawAnimalDetail {
+  overview?: RawAnimalOverview
   events: RawAnimalEvent[]
   experiments: RawDetailExperiment[]
   measurements: RawDetailMeasurement[]
@@ -2094,6 +2130,11 @@ interface RawExperiment {
   name: string
   status: 'draft' | 'active' | 'completed' | 'cancelled' | 'archived'
   starts_at?: string | null
+  animal_count?: number
+  completed_steps?: number
+  total_steps?: number
+  planned_steps?: number
+  groups?: { name: string; count: number }[]
   meta: { revision: number }
 }
 interface RawJob {
@@ -2163,6 +2204,7 @@ interface RawRuntimeCapabilities {
   external_api_enabled: boolean
   mcp_enabled: boolean
   chunked_attachment_upload: boolean
+  invitation_registration?: boolean
 }
 
 interface RawAiCitation {
@@ -2199,6 +2241,10 @@ interface RawAiTurnResponse {
     }
     context?: {
       estimatedInputTokens: number
+      retainedHistoryTurns?: number
+      maxInputTokens?: number
+      packedInputTokens?: number
+      unpackedInputTokens?: number
       inputTokenCountIsEstimate: boolean
       contextTrimmed: boolean
       trimmedHistoryTurns: number
@@ -2325,6 +2371,7 @@ export interface RemoteHttpGatewayOptions {
 }
 
 interface RemoteRequestOptions {
+  recovered?: boolean
   csrf?: boolean
   accept?: string
   contentType?: string | null
@@ -2332,7 +2379,7 @@ interface RemoteRequestOptions {
 
 export class RemoteHttpGateway implements MuriArcGateway {
   readonly mode = 'remote' as const
-  readonly displayName = '共享实验室'
+  readonly displayName = personalMode ? '本机个人空间' : '共享实验室'
   private readonly baseUrl: string
   private readonly fetchRequest: typeof globalThis.fetch
   private readonly onUnauthorized: () => void
@@ -2370,6 +2417,7 @@ export class RemoteHttpGateway implements MuriArcGateway {
       externalApiEnabled: raw.external_api_enabled,
       mcpEnabled: raw.mcp_enabled,
       chunkedAttachmentUpload: raw.chunked_attachment_upload,
+      invitationRegistration: raw.invitation_registration === true,
     }
     if (!Number.isSafeInteger(capabilities.passwordMinChars)
       || capabilities.passwordMinChars < 8
@@ -2395,6 +2443,10 @@ export class RemoteHttpGateway implements MuriArcGateway {
     const method = (init.method ?? 'GET').toUpperCase()
     const requiresCsrf = options.csrf ?? !['GET', 'HEAD', 'OPTIONS'].includes(method)
     if (requiresCsrf) {
+      if (personalMode && this.session?.expiresAt && Date.parse(this.session.expiresAt) <= Date.now() + 1000) {
+        await this.renewPersonalSession()
+      }
+      if (personalMode) headers.set('X-MuriArc-Window', personalWindowId)
       if (!this.csrfToken) {
         throw new HttpGatewayError(
           403,
@@ -2418,7 +2470,13 @@ export class RemoteHttpGateway implements MuriArcGateway {
 
     if (!response.ok) {
       const payload = await response.json().catch(() => undefined) as { error?: { code?: string; message?: string } } | undefined
-      if (response.status === 401) {
+      if (personalMode && !options.recovered && path !== '/auth/personal'
+        && (response.status === 401 || payload?.error?.code === 'csrf_failed')) {
+        // Restore the local session without jumping away from an in-progress form.
+        // A rejected write is never automatically resubmitted.
+        await this.renewPersonalSession()
+        if (method === 'GET') return this.send(path, init, { ...options, recovered: true })
+      } else if (response.status === 401 && !personalMode) {
         this.clearSession()
         this.onUnauthorized()
       } else if (payload?.error?.code === 'password_change_required') {
@@ -2462,8 +2520,9 @@ export class RemoteHttpGateway implements MuriArcGateway {
   }
 
   async restoreSession(): Promise<AuthSession> {
-    if (this.session) return this.session
+    if (this.session && (!personalMode || Date.parse(this.session.expiresAt ?? '') > Date.now())) return this.session
     if (this.restoringSession) return this.restoringSession
+    if (personalMode) return this.renewPersonalSession()
     this.restoringSession = this.request<ApiItem<RawAuthUser>>('/auth/session')
       .then(async (response) => {
         const csrf = await this.request<ApiItem<RawCsrfResponse>>('/auth/csrf')
@@ -2482,17 +2541,60 @@ export class RemoteHttpGateway implements MuriArcGateway {
     return this.restoringSession
   }
 
+  async renewPersonalSession(): Promise<AuthSession> {
+    if (!personalMode) throw new Error('个人空间仅在本机个人版中可用')
+    if (this.restoringSession) return this.restoringSession
+    const open = async () => {
+      const response = await this.request<ApiItem<RawLoginResponse>>(
+        '/auth/personal',
+        { method: 'POST', headers: { 'X-MuriArc-Personal': 'open' } },
+        { csrf: false },
+      )
+      return this.acceptSession(response.data)
+    }
+    // Tabs in one browser share a cookie. Serialize the very first session creation.
+    this.restoringSession = (navigator.locks
+      ? navigator.locks.request('muriarc-personal-session', open) : open())
+      .finally(() => { this.restoringSession = undefined })
+    return this.restoringSession
+  }
+
+  async registerInvited(input: InvitedRegistrationInput): Promise<void> {
+    await this.send('/auth/register', { method: 'POST', body: JSON.stringify(input) }, { csrf: false })
+  }
+
+  async listInvitations(): Promise<ProjectInvitation[]> {
+    return (await this.request<ApiCollection<ProjectInvitation>>('/admin/invitations')).data
+  }
+
+  async issueInvitation(input: IssueInvitationInput): Promise<{ invitation: ProjectInvitation; code: string }> {
+    const result = await this.request<ApiItem<{ invitation: ProjectInvitation; code: string }>>(
+      '/admin/invitations', { method: 'POST', body: JSON.stringify(input) },
+    )
+    return result.data
+  }
+
+  async revokeInvitation(id: string, input: { expectedRevision: number; currentPassword: string }): Promise<void> {
+    await this.send(`/admin/invitations/${encodeURIComponent(id)}/revoke`, {
+      method: 'POST', body: JSON.stringify(input),
+    })
+  }
+
   async login(input: LoginInput): Promise<AuthSession> {
     this.clearSession()
     const response = await this.request<ApiItem<RawLoginResponse>>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email: input.email, password: input.password }),
     }, { csrf: false })
-    this.csrfToken = response.data.csrf_token
+    return this.acceptSession(response.data)
+  }
+
+  private acceptSession(data: RawLoginResponse): AuthSession {
+    this.csrfToken = data.csrf_token
     this.session = {
-      user: mapAuthUser(response.data.user),
+      user: mapAuthUser(data.user),
       csrfAvailable: true,
-      expiresAt: response.data.expires_at,
+      expiresAt: data.expires_at,
     }
     currentAuthSession.value = this.session
     return this.session
@@ -2642,6 +2744,10 @@ export class RemoteHttpGateway implements MuriArcGateway {
     return response.data
   }
 
+  async cageAvailability(): Promise<CageAvailability[]> {
+    return (await this.request<ApiCollection<CageAvailability>>('/cages/availability')).data
+  }
+
   async listCages(context?: AnimalAccessContext): Promise<Cage[]> {
     const projectId = activeProjectId(context?.projectId)
     const query = projectId
@@ -2709,9 +2815,6 @@ export class RemoteHttpGateway implements MuriArcGateway {
   }
 
   async createAnimal(input: CreateAnimalInput): Promise<Animal> {
-    if (input.cageId) {
-      throw new Error('共享版请先登记动物，再通过转笼操作分配笼位')
-    }
     const response = await this.request<ApiItem<RawAnimal>>('/animals', {
       method: 'POST',
       body: JSON.stringify({
@@ -2723,6 +2826,8 @@ export class RemoteHttpGateway implements MuriArcGateway {
         strain: input.strain || null,
         birth_date: input.birthDate || null,
         legacy_id: null,
+        initial_cage_id: input.cageId || undefined,
+        assignment_project_id: input.assignmentProjectId || undefined,
         initial_genotyping_records: (input.initialGenotypingRecords ?? []).map((record) => ({
           genotype_definition_id: record.genotypeDefinitionId,
           state: record.state,
@@ -2735,23 +2840,40 @@ export class RemoteHttpGateway implements MuriArcGateway {
     return mapAnimal(response.data)
   }
 
+  async listRegistry(context?: AnimalAccessContext) {
+    const projectId = activeProjectId(context?.projectId)
+    const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : ''
+    const [cages, rows] = await Promise.all([
+      this.request<ApiCollection<RawCage>>(`/cages${query}`),
+      this.animalOverviews(projectId),
+    ])
+    return {
+      cages: mapCages(cages.data, rows.map((row) => row.animal)),
+      animals: rows.map(mapAnimalOverview),
+    }
+  }
+
   async listAnimals(context?: AnimalAccessContext): Promise<Animal[]> {
-    const rows: Animal[] = []
+    return (await this.animalOverviews(activeProjectId(context?.projectId))).map(mapAnimalOverview)
+  }
+
+  // Bind the project once. A mid-request project change must not mix pages.
+  private async animalOverviews(projectId?: string): Promise<RawAnimalOverview[]> {
+    const rows: RawAnimalOverview[] = []
     const pageSize = 500
-    for (let page = 0; page < 20; page += 1) {
-      const query = new URLSearchParams({
-        limit: String(pageSize),
-        offset: String(page * pageSize),
-      })
-      const projectId = activeProjectId(context?.projectId)
+    const maximum = 10_000
+    for (let offset = 0; offset <= maximum; offset += pageSize) {
+      const limit = offset === maximum ? 1 : pageSize
+      const query = new URLSearchParams({ limit: String(limit), offset: String(offset) })
       if (projectId) query.set('project_id', projectId)
       const response = await this.request<ApiCollection<RawAnimalOverview>>(
         `/animal-overviews?${query}`,
       )
-      rows.push(...response.data.map(mapAnimalOverview))
-      if (response.data.length < pageSize) return rows
+      if (rows.length + response.data.length > maximum) break
+      rows.push(...response.data)
+      if (response.data.length < limit) return rows
     }
-    throw new Error('动物列表超过 10000 条，请按项目或条件缩小范围')
+    throw new Error('动物列表超过 10000 条，请选择范围更小的项目')
   }
 
   async getAnimal(id: string, context?: AnimalAccessContext): Promise<Animal | undefined> {
@@ -2769,7 +2891,7 @@ export class RemoteHttpGateway implements MuriArcGateway {
         this.request<ApiCollection<RawAnimalEvent>>(`/animals/${pathId}/events${query}`),
         cagesRequest,
       ])
-      const overviewQuery = new URLSearchParams({ q: response.data.display_id, limit: '500' })
+      const overviewQuery = new URLSearchParams({ animal_id: id, limit: '1' })
       if (projectId) overviewQuery.set('project_id', projectId)
       const overviews = await this.request<ApiCollection<RawAnimalOverview>>(
         `/animal-overviews?${overviewQuery}`,
@@ -2785,21 +2907,56 @@ export class RemoteHttpGateway implements MuriArcGateway {
     }
   }
 
-  async getAnimalDetail(id: string, context?: AnimalAccessContext): Promise<AnimalDetail> {
+  private async readAnimalRecord(id: string, projectId?: string) {
     const query = new URLSearchParams({ limit: '500' })
-    const projectId = activeProjectId(context?.projectId)
     if (projectId) query.set('project_id', projectId)
+    const response = await this.request<ApiItem<RawAnimalDetail>>(
+      `/animals/${encodeURIComponent(id)}/detail?${query}`,
+    )
+    return response.data
+  }
+
+  async searchAnimalSummaries(term: string, context?: AnimalAccessContext, signal?: AbortSignal) {
+    const text = term.trim()
+    if (!text || new TextEncoder().encode(text).length > 256) return []
+    const projectId = activeProjectId(context?.projectId)
+    const query = new URLSearchParams({ q: text, limit: '8', offset: '0' })
+    if (projectId) query.set('project_id', projectId)
+    const result = await this.request<ApiCollection<RawAnimalOverview>>('/animal-overviews?' + query, { signal })
+    if (projectId && result.data.some(row => row.projects.length !== 1 || row.projects[0].id !== projectId)) {
+      throw new Error('查询结果与当前项目不一致，请刷新后重试')
+    }
+    return result.data.slice(0, 8).map(mapAnimalOverview)
+  }
+
+  async getAnimalRecord(id: string, knownCages: ReadonlyMap<string, string> | undefined, context?: AnimalAccessContext) {
+    const projectId = activeProjectId(context?.projectId)
+    const query = projectId ? '?project_id=' + encodeURIComponent(projectId) : ''
+    // A shared record link has no cached directory. Do not enumerate every
+    // animal (or every occupied cage's members) just to label its timeline.
+    const [record, cageNames] = await Promise.all([
+      this.readAnimalRecord(id, projectId),
+      knownCages ?? this.request<ApiCollection<RawCage>>('/cages' + query)
+        .then(result => new Map(result.data.map(cage => [cage.id, cage.display_id]))),
+    ])
+    const overview = record.overview
+    if (!overview || overview.animal.id !== id || (projectId && (
+      overview.projects.length !== 1 || overview.projects[0].id !== projectId
+    ))) throw new Error('返回的动物与当前项目不一致，请刷新后重试')
+    const detail = mapAnimalDetail(record, cageNames)
+    return { summary: { ...mapAnimalOverview(overview), timeline: detail.timeline }, detail, cageNames }
+  }
+
+  async getAnimalDetail(id: string, context?: AnimalAccessContext): Promise<AnimalDetail> {
+    const projectId = activeProjectId(context?.projectId)
     const cagesRequest = !currentAuthSession.value || hasLabRegistryAccess()
       ? this.request<ApiCollection<RawCage>>('/cages')
       : Promise.resolve({ data: [], count: 0, request_id: '' })
-    const [response, cages] = await Promise.all([
-      this.request<ApiItem<RawAnimalDetail>>(
-        `/animals/${encodeURIComponent(id)}/detail?${query}`,
-      ),
-      cagesRequest,
+    const [detail, cages] = await Promise.all([
+      this.readAnimalRecord(id, projectId), cagesRequest,
     ])
     return mapAnimalDetail(
-      response.data,
+      detail,
       new Map(cages.data.map((cage) => [cage.id, cage.display_id])),
     )
   }
@@ -3474,6 +3631,7 @@ export class RemoteHttpGateway implements MuriArcGateway {
           name: input.name,
           description: input.description || null,
           template_version_id: input.templateVersionId,
+          starts_at: input.startDate ? `${input.startDate}T00:00:00Z` : null,
         }),
       }),
     ])
@@ -3652,6 +3810,14 @@ export class RemoteHttpGateway implements MuriArcGateway {
       },
     )
     return mapObservationDefinition(response.data)
+  }
+
+  currentObservations(experimentId: string) {
+    return loadCurrentValues(experimentId, async (offset, limit) => {
+      const query = new URLSearchParams({ experiment_id: experimentId, offset: String(offset), limit: String(limit) })
+      const response = await this.request<ApiCollection<RawRecordedObservation>>(`/observations/current?${query}`)
+      return response.data.map(mapRecordedObservation)
+    })
   }
 
   async listObservations(filter: ObservationFilter): Promise<Observation[]> {
@@ -4020,14 +4186,16 @@ export class RemoteHttpGateway implements MuriArcGateway {
     })
     if (input.projectId) query.set('project_id', input.projectId)
     if (input.titleQuery?.trim()) query.set('q', input.titleQuery.trim())
+    if (input.offset) query.set('offset', String(input.offset))
     const response = await this.request<ApiCollection<RawAiConversationSummary>>(
       `/ai/conversations?${query.toString()}`,
     )
     return response.data.map(mapAiConversationSummary)
   }
 
-  async getAiConversation(conversationId: string, limit = 200): Promise<AiConversationDetail> {
+  async getAiConversation(conversationId: string, limit = 200, beforeSequence?: number): Promise<AiConversationDetail> {
     const query = new URLSearchParams({ limit: String(limit) })
+    if (beforeSequence != null) query.set('before_sequence', String(beforeSequence))
     const response = await this.request<ApiItem<RawAiConversationDetail>>(
       `/ai/conversations/${encodeURIComponent(conversationId)}?${query.toString()}`,
     )
@@ -4210,6 +4378,10 @@ function mapAiTurn(raw: RawAiTurnResponse): AiTurnResponse {
       },
       context: {
         estimatedInputTokens: raw.trace.context?.estimatedInputTokens ?? 0,
+        retainedHistoryTurns: raw.trace.context?.retainedHistoryTurns,
+        maxInputTokens: raw.trace.context?.maxInputTokens,
+        packedInputTokens: raw.trace.context?.packedInputTokens,
+        unpackedInputTokens: raw.trace.context?.unpackedInputTokens,
         inputTokenCountIsEstimate: raw.trace.context?.inputTokenCountIsEstimate ?? false,
         contextTrimmed: raw.trace.context?.contextTrimmed ?? false,
         trimmedHistoryTurns: raw.trace.context?.trimmedHistoryTurns ?? 0,
@@ -4347,6 +4519,8 @@ function mapAnimalOverview(raw: RawAnimalOverview): Animal {
   animal.projectRefs = raw.projects.map(({ id, name }) => ({ id, name }))
   animal.projectNames = animal.projectRefs.map((project) => project.name)
   animal.weight = raw.latest_weight?.value
+  animal.weightUnit = raw.latest_weight?.unit
+  animal.weightStatus = raw.latest_weight?.status
   return animal
 }
 
@@ -4366,7 +4540,7 @@ function mapDetailSample(raw: RawDetailSample): AnimalSample {
 
 function mapAnimalDetail(
   raw: RawAnimalDetail,
-  cageNames: Map<string, string>,
+  cageNames: ReadonlyMap<string, string>,
 ): AnimalDetail {
   return {
     timeline: raw.events.map((event) => mapTimelineEvent(event, cageNames)),
@@ -4759,7 +4933,7 @@ function mapAnimal(raw: RawAnimal): Animal {
   }
 }
 
-function mapTimelineEvent(raw: RawAnimalEvent, cages: Map<string, string>): TimelineEvent {
+function mapTimelineEvent(raw: RawAnimalEvent, cages: ReadonlyMap<string, string>): TimelineEvent {
   const kind = raw.kind
   let type: TimelineEvent['type'] = 'note'
   let title = '记录'
@@ -4799,20 +4973,49 @@ function mapTimelineEvent(raw: RawAnimalEvent, cages: Map<string, string>): Time
 }
 
 function mapCages(cages: RawCage[], animals: RawAnimal[]): Cage[] {
-  return cages.map((raw) => {
-    const residents = animals.filter((animal) => animal.current_cage_id === raw.id)
-    const strains = [...new Set(residents.map((animal) => animal.strain).filter(Boolean))]
-    return {
+  // Project membership has already been applied to both inputs. Never infer
+  // residents from global state or reuse an index across requests.
+  const byId = new Map<string, Cage>()
+  const mixedStrains = new Map<string, Set<string>>()
+  const result = cages.map((raw): Cage => {
+    const cage: Cage = {
       id: raw.id,
       code: raw.display_id,
       room: raw.section,
       rack: raw.location ?? '未设置',
       capacity: raw.capacity,
-      animalIds: residents.map((animal) => animal.id),
-      status: residents.length === 0 ? 'empty' : residents.length > raw.capacity ? 'attention' : 'normal',
-      summary: residents.length === 0 ? '空笼' : strains.length ? strains.join(' · ') : `${residents.length} 只动物`,
+      animalIds: [],
+      status: 'empty',
+      summary: '',
     }
+    byId.set(cage.id, cage)
+    return cage
   })
+  for (const animal of animals) {
+    if (!animal.current_cage_id) continue
+    const cage = byId.get(animal.current_cage_id)
+    if (!cage) continue
+    cage.animalIds.push(animal.id)
+    if (!animal.strain || animal.strain === cage.summary) continue
+    if (!cage.summary) {
+      cage.summary = animal.strain
+    } else {
+      let strains = mixedStrains.get(cage.id)
+      if (!strains) {
+        strains = new Set([cage.summary])
+        mixedStrains.set(cage.id, strains)
+      }
+      strains.add(animal.strain)
+    }
+  }
+  for (const cage of result) {
+    const count = cage.animalIds.length
+    cage.status = !count ? 'empty' : count > cage.capacity ? 'attention' : 'normal'
+    const strains = mixedStrains.get(cage.id)
+    if (strains) cage.summary = [...strains].join(' · ')
+    if (!cage.summary) cage.summary = count ? `${count} 只动物` : '空笼'
+  }
+  return result
 }
 
 function mapProjectAnimalAssignment(
@@ -4890,10 +5093,13 @@ function mapExperiment(raw: RawExperiment, project: string): Experiment {
     project,
     status,
     startDate: raw.starts_at?.slice(0, 10) ?? '',
-    animalCount: 0,
-    completedSteps: status === 'completed' ? 1 : 0,
-    totalSteps: 1,
-    groups: [],
+    animalCount: raw.animal_count ?? 0,
+    completedSteps: raw.completed_steps ?? 0,
+    plannedSteps: raw.planned_steps ?? 0,
+    totalSteps: raw.total_steps ?? 0,
+    groups: (raw.groups ?? []).map((group, index) => ({
+      ...group, color: ['#7398bd', '#009ca6', '#ef9f27', '#8d9c65'][index % 4],
+    })),
     revision: raw.meta.revision,
   }
 }

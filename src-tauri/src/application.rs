@@ -7,13 +7,13 @@ use muriarc_application::{
     CreateProcedureCommand, CreateProjectCommand, CreateTemplateVersionCommand,
     InitialGenotypingRecordInput, PublishTemplateVersionCommand, TransferAnimalsCommand,
     TransitionExperimentCommand, TransitionParticipationCommand,
-    create_animal as create_animal_use_case, create_cage as create_cage_use_case,
-    create_cohort as create_cohort_use_case, create_experiment as create_experiment_use_case,
+    create_cage as create_cage_use_case, create_cohort as create_cohort_use_case,
+    create_experiment as create_experiment_use_case,
     create_participation as create_participation_use_case,
     create_procedure as create_procedure_use_case, create_project as create_project_use_case,
     create_template_version as create_template_version_use_case,
     publish_template_version as publish_template_version_use_case,
-    transfer_animals as transfer_animals_use_case,
+    register_animal as create_animal_use_case, transfer_animals as transfer_animals_use_case,
     transition_experiment as transition_experiment_use_case,
     transition_participation as transition_participation_use_case,
 };
@@ -232,6 +232,12 @@ impl DesktopState {
             .map_err(Into::into)
     }
 
+    pub(crate) async fn cage_availability(
+        &self,
+    ) -> Result<Vec<muriarc_application::CageAvailability>, DesktopError> {
+        Ok(muriarc_application::cage_availability(&self.store, self.lab_id).await?)
+    }
+
     pub(crate) async fn list_cages(&self) -> Result<Vec<CageView>, DesktopError> {
         let cages = self.store.list_cages(self.lab_id).await?;
         let animals = self
@@ -323,6 +329,7 @@ impl DesktopState {
                     .collect(),
                 now,
             },
+            input.assignment_project_id,
             &audit,
         )
         .await?;
@@ -365,26 +372,10 @@ impl DesktopState {
     }
 
     async fn animal_overview(&self, animal: Animal) -> Result<AnimalOverview, DesktopError> {
-        self.store
-            .list_animal_overviews(
-                &AnimalFilter {
-                    lab_id: self.lab_id,
-                    query: Some(animal.display_id.clone()),
-                    ..AnimalFilter::default()
-                },
-                0,
-                500,
-            )
-            .await?
-            .into_iter()
-            .find(|candidate| candidate.animal.id == animal.id)
-            .ok_or_else(|| {
-                StoreError::NotFound {
-                    entity: "animal",
-                    id: animal.id,
-                }
-                .into()
-            })
+        Ok(
+            muriarc_application::load_animal_overview(&self.store, self.lab_id, None, animal.id)
+                .await?,
+        )
     }
 
     async fn animal_detail(&self, animal: Animal) -> Result<AnimalView, DesktopError> {
@@ -567,14 +558,7 @@ impl DesktopState {
             &audit,
         )
         .await?;
-        Ok(experiment_view(
-            experiment,
-            project.name,
-            0,
-            0,
-            1,
-            Vec::new(),
-        ))
+        Ok(experiment_view(experiment.into(), project.name))
     }
 
     pub(crate) async fn complete_experiment(
@@ -829,65 +813,19 @@ impl DesktopState {
     pub(crate) async fn list_experiments(&self) -> Result<Vec<ExperimentView>, DesktopError> {
         let mut result = Vec::new();
         for project in self.store.list_projects(self.lab_id).await? {
-            for experiment in self
-                .store
-                .list_experiments(&ExperimentFilter {
+            let rows = muriarc_application::experiment_overviews(
+                &self.store,
+                self.lab_id,
+                &ExperimentFilter {
                     project_id: project.id,
                     status: None,
-                })
-                .await?
-            {
-                let procedures = self.store.list_procedures(experiment.id, None).await?;
-                let completed_steps = procedures
-                    .iter()
-                    .filter(|procedure| procedure.status == ProcedureStatus::Completed)
-                    .count();
-                let total_steps = procedures.len().max(1);
-                let participations = self
-                    .store
-                    .list_participations(&ParticipationFilter {
-                        project_id: project.id,
-                        experiment_id: Some(experiment.id),
-                        animal_id: None,
-                        cohort_id: None,
-                    })
-                    .await?;
-                let animal_count = participations.len();
-                let cohort_counts = participations
-                    .iter()
-                    .filter_map(|participation| {
-                        participation
-                            .cohort_id
-                            .map(|cohort_id| (cohort_id, 1_usize))
-                    })
-                    .fold(
-                        BTreeMap::<Uuid, usize>::new(),
-                        |mut counts, (cohort_id, increment)| {
-                            *counts.entry(cohort_id).or_default() += increment;
-                            counts
-                        },
-                    );
-                let groups = self
-                    .store
-                    .list_cohorts(experiment.id)
-                    .await?
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, cohort)| ExperimentGroupView {
-                        count: cohort_counts.get(&cohort.id).copied().unwrap_or_default(),
-                        name: cohort.name,
-                        color: ["#7398bd", "#009ca6", "#ef9f27", "#8d9c65"][index % 4].to_owned(),
-                    })
-                    .collect();
-                result.push(experiment_view(
-                    experiment,
-                    project.name.clone(),
-                    animal_count,
-                    completed_steps,
-                    total_steps,
-                    groups,
-                ));
-            }
+                },
+            )
+            .await?;
+            result.extend(
+                rows.into_iter()
+                    .map(|row| experiment_view(row, project.name.clone())),
+            );
         }
         Ok(result)
     }
@@ -1029,14 +967,17 @@ fn normalized_required(
 }
 
 fn cage_views(cages: Vec<Cage>, animals: &[Animal]) -> Vec<CageView> {
+    let mut residents = std::collections::HashMap::<Uuid, Vec<&Animal>>::new();
+    for animal in animals {
+        if let Some(id) = animal.current_cage_id {
+            residents.entry(id).or_default().push(animal);
+        }
+    }
     cages
         .into_iter()
         .map(|cage| {
-            let residents = animals
-                .iter()
-                .filter(|animal| animal.current_cage_id == Some(cage.id))
-                .collect::<Vec<_>>();
-            cage_view(cage, &residents)
+            let animals = residents.get(&cage.id).map_or(&[][..], Vec::as_slice);
+            cage_view(cage, animals)
         })
         .collect()
 }
@@ -1106,6 +1047,8 @@ fn animal_summary(animal: Animal) -> AnimalView {
         project_names: Vec::new(),
         project_refs: Vec::new(),
         weight: None,
+        weight_unit: None,
+        weight_status: None,
         timeline: Vec::new(),
     }
 }
@@ -1128,12 +1071,15 @@ fn animal_overview_view(overview: AnimalOverview) -> AnimalView {
         .iter()
         .map(|project| project.name.clone())
         .collect();
-    let weight = overview.latest_weight.map(|weight| weight.value);
     let mut view = animal_summary(overview.animal);
     view.genotype = genotype;
     view.project_names = project_names;
     view.project_refs = project_refs;
-    view.weight = weight;
+    if let Some(weight) = overview.latest_weight {
+        view.weight = Some(weight.value);
+        view.weight_unit = weight.unit;
+        view.weight_status = Some(weight.status);
+    }
     view
 }
 
@@ -1145,14 +1091,18 @@ fn template_view(template: ExperimentTemplateVersion) -> TemplateView {
     }
 }
 
-fn experiment_view(
-    experiment: Experiment,
-    project: String,
-    animal_count: usize,
-    completed_steps: usize,
-    total_steps: usize,
-    groups: Vec<ExperimentGroupView>,
-) -> ExperimentView {
+fn experiment_view(row: muriarc_core::ExperimentOverview, project: String) -> ExperimentView {
+    let experiment = row.experiment;
+    let groups = row
+        .groups
+        .into_iter()
+        .enumerate()
+        .map(|(index, group)| ExperimentGroupView {
+            count: group.count,
+            name: group.name,
+            color: ["#7398bd", "#009ca6", "#ef9f27", "#8d9c65"][index % 4].to_owned(),
+        })
+        .collect();
     ExperimentView {
         id: experiment.id.to_string(),
         project_id: experiment.project_id.to_string(),
@@ -1170,9 +1120,10 @@ fn experiment_view(
             .starts_at
             .map(|value| value.date_naive().to_string())
             .unwrap_or_default(),
-        animal_count,
-        completed_steps,
-        total_steps,
+        animal_count: row.animal_count,
+        completed_steps: row.completed_steps,
+        planned_steps: row.planned_steps,
+        total_steps: row.total_steps,
         groups,
         next_action: None,
         revision: experiment.meta.revision,
@@ -1265,6 +1216,7 @@ pub(crate) enum AnimalIdentifierScopeInput {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct CreateAnimalInput {
+    pub assignment_project_id: Option<Uuid>,
     pub display_id: String,
     pub identifier_scope: AnimalIdentifierScopeInput,
     pub project_id: Option<String>,
@@ -1394,6 +1346,8 @@ pub(crate) struct AnimalView {
     project_names: Vec<String>,
     project_refs: Vec<ProjectView>,
     weight: Option<f64>,
+    weight_unit: Option<String>,
+    weight_status: Option<muriarc_core::RecordStatus>,
     timeline: Vec<TimelineEventView>,
 }
 
@@ -1566,9 +1520,10 @@ pub(crate) struct ExperimentView {
     project: String,
     status: String,
     start_date: String,
-    animal_count: usize,
-    completed_steps: usize,
-    total_steps: usize,
+    animal_count: i64,
+    completed_steps: i64,
+    planned_steps: i64,
+    total_steps: i64,
     groups: Vec<ExperimentGroupView>,
     next_action: Option<String>,
     revision: i64,
@@ -1577,7 +1532,7 @@ pub(crate) struct ExperimentView {
 #[derive(Debug, Serialize)]
 struct ExperimentGroupView {
     name: String,
-    count: usize,
+    count: i64,
     color: String,
 }
 
@@ -1842,6 +1797,7 @@ mod tests {
             .unwrap();
         let animal = state
             .create_animal(CreateAnimalInput {
+                assignment_project_id: None,
                 display_id: "M-001".to_owned(),
                 identifier_scope: AnimalIdentifierScopeInput::Project,
                 project_id: Some(project.id.clone()),

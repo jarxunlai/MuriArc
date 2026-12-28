@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   NAlert,
@@ -15,6 +16,7 @@ import {
 } from 'naive-ui'
 import { FolderKey, KeyRound, Pencil, RefreshCw, ShieldCheck, Trash2, UserPlus } from '@lucide/vue'
 import PageHeader from '@/components/PageHeader.vue'
+import ProjectInvitations from '@/components/ProjectInvitations.vue'
 import type {
   LabRole,
   ManagedProjectMembership,
@@ -423,7 +425,7 @@ async function resetPassword() {
     })
     replaceUser(updated)
     closePasswordReset()
-    message.success('临时密码已设置；目标会话与 external token 已撤销')
+    message.success('已设置临时密码，并撤销该成员的登录会话和外部访问令牌')
   } catch (error) {
     message.error(`重置失败：${errorMessage(error)}`)
   } finally {
@@ -433,6 +435,8 @@ async function resetPassword() {
   }
 }
 
+usePersonalRefresh(load, () => loading.value || !!pending.value || createOpen.value || profileSaving.value || resetSaving.value,
+  ['projects'])
 onMounted(() => void load())
 watch(currentProjectId, () => {
   if (projectAdminMode.value) void load()
@@ -444,14 +448,18 @@ watch(currentProjectId, () => {
     <PageHeader title="成员管理" :description="projectAdminMode ? '管理当前项目成员及项目角色；不能修改实验室账号或其他项目。' : '管理实验室账号、角色以及成员可以访问的项目。'">
       <template #actions>
         <n-button secondary :loading="loading" @click="load"><template #icon><RefreshCw :size="16" /></template>刷新</n-button>
-        <n-button v-if="labAdminMode" type="primary" :disabled="!available" @click="createOpen = true"><template #icon><UserPlus :size="16" /></template>新建成员</n-button>
+        <ProjectInvitations v-if="labAdminMode && currentRuntimeCapabilities.invitationRegistration"
+          :projects="projects" :selected="currentProjectId" />
+        <n-button v-if="labAdminMode" secondary :disabled="!available" @click="createOpen = true"><template #icon><UserPlus :size="16" /></template>新建成员</n-button>
       </template>
     </PageHeader>
 
     <n-alert type="info" :bordered="false" class="security-alert">
       {{ projectAdminMode
-        ? '项目权限变更要求当前密码并写入审计；最后一名有效项目管理员 不能被移除或降级。'
-        : '账号治理要求当前管理员密码。只有环境管理员能创建或管理实验室管理员；管理员永远不能查看任何用户的现有密码。' }}
+        ? '更改项目权限需要本人密码，并会留下审计记录。每个项目至少保留一名有效的项目管理员。'
+        : currentRuntimeCapabilities.invitationRegistration
+          ? '邀请成员时选择一个项目，新成员注册后只能查看该项目。修改账号或权限需要你的密码。'
+          : '新建成员时请按项目分配权限。新成员首次登录须修改临时密码。' }}
     </n-alert>
 
     <section class="toolbar surface">
@@ -466,8 +474,8 @@ watch(currentProjectId, () => {
           <span class="member-avatar">{{ user.displayName.charAt(0) || '用' }}</span>
           <div><strong>{{ user.displayName }}</strong><span>{{ user.email }}</span></div>
           <div class="badges">
-            <n-tag v-if="user.isEnvironmentRoot" size="small" type="error" :bordered="false">Environment Root</n-tag>
-            <n-tag v-else-if="user.labRole === 'lab_admin'" size="small" type="warning" :bordered="false">LabAdmin</n-tag>
+            <n-tag v-if="user.isEnvironmentRoot" size="small" type="error" :bordered="false">环境管理员</n-tag>
+            <n-tag v-else-if="user.labRole === 'lab_admin'" size="small" type="warning" :bordered="false">实验室管理员</n-tag>
             <n-tag v-if="user.mustChangePassword" size="small" type="info" :bordered="false">必须改密</n-tag>
             <n-tag size="small" :type="user.status === 'active' ? 'success' : 'default'" :bordered="false">{{ user.status === 'active' ? '正常' : '已停用' }}</n-tag>
           </div>
@@ -483,7 +491,7 @@ watch(currentProjectId, () => {
             :disabled="!canGovern(user)"
             @update:value="(role: LabRole | null) => beginLabRole(user, role)"
           />
-          <small>{{ labRoleLabel(user.labRole) }}<template v-if="!canGovern(user)"> · {{ user.isEnvironmentRoot ? '部署配置管理' : user.id === currentUserId ? '当前账号请使用账号安全' : '同级 LabAdmin 仅 Root 可治理' }}</template></small>
+          <small>{{ labRoleLabel(user.labRole) }}<template v-if="!canGovern(user)"> · {{ user.isEnvironmentRoot ? '部署配置管理' : user.id === currentUserId ? '当前账号请使用账号安全' : '只有环境管理员可调整此账号' }}</template></small>
         </div>
 
         <div class="projects-block">
@@ -555,7 +563,7 @@ watch(currentProjectId, () => {
           <n-form-item label="项目角色"><n-select v-model:value="pending.role" :options="projectRoleOptions" /></n-form-item>
         </n-form>
       </template>
-      <p class="confirm-copy"><ShieldCheck :size="18" />该操作会立即改变实时权限，并记录操作者、revision 和审计信息。</p>
+      <p class="confirm-copy"><ShieldCheck :size="18" />更改立即生效。系统会记录操作者、变更内容和版本。</p>
       <n-form-item label="当前管理员密码"><n-input v-model:value="currentPassword" type="password" show-password-on="click" autocomplete="current-password" @keyup.enter="applyAction" /></n-form-item>
       <template #footer><div class="modal-actions"><n-button @click="closePending">取消</n-button><n-button type="primary" :loading="applying" @click="applyAction">确认变更</n-button></div></template>
     </n-modal>

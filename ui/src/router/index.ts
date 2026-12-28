@@ -11,6 +11,7 @@ import {
   setCurrentProject,
 } from '@/services/projectContext'
 import { routeScrollPosition } from './navigation'
+import { personalMode } from '@/services/personalSync'
 
 const routes: RouteRecordRaw[] = [
   { path: '/', redirect: '/cages' },
@@ -29,7 +30,9 @@ const routes: RouteRecordRaw[] = [
   { path: '/admin/ai', name: 'ai-admin', component: () => import('@/views/AiAdminView.vue'), meta: { title: 'AI 管理', section: '管理与工具' } },
   { path: '/settings', name: 'settings', component: () => import('@/views/SettingsView.vue'), meta: { title: '设置' } },
   { path: '/members', name: 'members', component: () => import('@/views/MembersView.vue'), meta: { title: '成员管理', section: '管理与工具' } },
-  { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue'), meta: { title: '登录', authShell: true } },
+  personalMode
+    ? { path: '/login', name: 'login', redirect: to => safeRedirect(to.query.redirect) }
+    : { path: '/login', name: 'login', component: () => import('@/views/LoginView.vue'), meta: { title: '登录', authShell: true } },
   { path: '/change-password', name: 'change-password', component: () => import('@/views/ChangePasswordView.vue'), meta: { title: '修改密码', authShell: true } },
   { path: '/welcome', name: 'local-welcome', component: () => import('@/views/LocalWelcomeView.vue'), meta: { title: '进入本地空间', authShell: true } },
   { path: '/:pathMatch(.*)*', redirect: '/cages' },
@@ -117,7 +120,7 @@ router.beforeEach(async (to) => {
     if (error instanceof HttpGatewayError && error.code === 'password_change_required') {
       return { name: 'change-password', query: { redirect: safeRedirect(to.fullPath) } }
     }
-    if (error instanceof HttpGatewayError && error.status === 401) {
+    if (!personalMode && error instanceof HttpGatewayError && error.status === 401) {
       return to.name === 'login'
         ? true
         : { name: 'login', query: { redirect: safeRedirect(to.fullPath) } }

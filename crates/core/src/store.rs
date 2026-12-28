@@ -48,6 +48,9 @@ pub enum StoreError {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnimalFilter {
     pub lab_id: Uuid,
+    /// Exact identity, independent of display ID, search pattern and namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animal_id: Option<Uuid>,
     pub project_id: Option<Uuid>,
     pub cage_id: Option<Uuid>,
     pub status: Option<AnimalStatus>,
@@ -210,6 +213,8 @@ pub trait MuriArcStore: crate::WorkspaceStore + crate::AiOperationStore + Send +
     async fn create_cage(&self, cage: &Cage, audit: &AuditContext) -> StoreResult<()>;
     async fn get_cage(&self, id: Uuid) -> StoreResult<Cage>;
     async fn list_cages(&self, lab_id: Uuid) -> StoreResult<Vec<Cage>>;
+    /// Lab-wide counts for authorized cage managers. Never expose other projects' residents.
+    async fn cage_occupancy(&self, lab_id: Uuid) -> StoreResult<Vec<(Cage, i64)>>;
     async fn list_cages_for_project(
         &self,
         lab_id: Uuid,
@@ -221,6 +226,18 @@ pub trait MuriArcStore: crate::WorkspaceStore + crate::AiOperationStore + Send +
         &self,
         animal: &Animal,
         genotyping_records: &[crate::GenotypingRecord],
+        audit: &AuditContext,
+    ) -> StoreResult<()> {
+        self.register_animal(animal, genotyping_records, None, audit)
+            .await
+    }
+    /// Identifier scope alone never grants project access. Only an explicit,
+    /// authorized assignment participates in the registration transaction.
+    async fn register_animal(
+        &self,
+        animal: &Animal,
+        genotyping_records: &[crate::GenotypingRecord],
+        assignment_project_id: Option<Uuid>,
         audit: &AuditContext,
     ) -> StoreResult<()>;
     async fn get_animal(&self, id: Uuid) -> StoreResult<Animal>;
@@ -241,6 +258,23 @@ pub trait MuriArcStore: crate::WorkspaceStore + crate::AiOperationStore + Send +
         project_id: Option<Uuid>,
         ids: &[Uuid],
     ) -> StoreResult<Vec<Animal>>;
+    /// Read one live animal and verify its lab and optional active project
+    /// assignment in the same statement. Callers still authorize the operation.
+    async fn get_scoped_animal(
+        &self,
+        lab_id: Uuid,
+        project_id: Option<Uuid>,
+        animal_id: Uuid,
+    ) -> StoreResult<Animal> {
+        self.list_animals_by_ids(lab_id, project_id, &[animal_id])
+            .await?
+            .into_iter()
+            .find(|animal| animal.id == animal_id && animal.lab_id == lab_id)
+            .ok_or(StoreError::NotFound {
+                entity: "animal",
+                id: animal_id,
+            })
+    }
     async fn append_animal_event(
         &self,
         event: &AnimalEvent,
@@ -260,6 +294,12 @@ pub trait MuriArcStore: crate::WorkspaceStore + crate::AiOperationStore + Send +
     ) -> StoreResult<()>;
     async fn get_experiment(&self, id: Uuid) -> StoreResult<Experiment>;
     async fn list_experiments(&self, filter: &ExperimentFilter) -> StoreResult<Vec<Experiment>>;
+    /// One consistent snapshot per project. Keep ungrouped animals in the total.
+    async fn experiment_overviews(
+        &self,
+        lab_id: Uuid,
+        filter: &ExperimentFilter,
+    ) -> StoreResult<Vec<crate::ExperimentOverview>>;
     async fn transition_experiment(
         &self,
         id: Uuid,
@@ -583,6 +623,14 @@ pub trait MuriArcStore: crate::WorkspaceStore + crate::AiOperationStore + Send +
         &self,
         filter: &crate::ObservationFilter,
     ) -> StoreResult<Vec<crate::Observation>>;
+    /// Stable order by creation time then ID. Scope and current value version
+    /// are verified in SQL. Never fetch all prior versions for a worksheet.
+    async fn current_observation_page(
+        &self,
+        experiment: &Experiment,
+        offset: u32,
+        limit: u32,
+    ) -> StoreResult<Vec<crate::CurrentObservation>>;
     async fn get_observation_value(&self, id: Uuid) -> StoreResult<crate::ObservationValueRecord>;
     async fn list_observation_values(
         &self,

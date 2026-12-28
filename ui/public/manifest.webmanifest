@@ -21,5 +21,19 @@
       "type": "image/png",
       "purpose": "any"
     }
+  ],
+  "shortcuts": [
+    {
+      "name": "动物档案",
+      "url": "/#/animals"
+    },
+    {
+      "name": "实验管理",
+      "url": "/#/experiments"
+    },
+    {
+      "name": "AI 助手",
+      "url": "/#/ai"
+    }
   ]
 }

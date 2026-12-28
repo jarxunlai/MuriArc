@@ -289,6 +289,10 @@ pub struct AssistantImageEvidence {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WriteDraftSummary {
     pub id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<crate::ToolName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_entity_id: Option<Uuid>,
     pub kind: DraftKind,
     pub project_id: Option<Uuid>,
     pub changes: Vec<FieldChange>,
@@ -305,6 +309,26 @@ impl From<&WriteDraft> for WriteDraftSummary {
     fn from(draft: &WriteDraft) -> Self {
         Self {
             id: draft.id(),
+            tool: Some(draft.tool()),
+            applied_entity_id: match (draft.status(), draft.tool()) {
+                (DraftStatus::Applied, crate::ToolName::ExperimentGroupingDraft) => draft
+                    .payload()
+                    .pointer("/application/experiment_id")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|id| Uuid::parse_str(id).ok()),
+                (
+                    DraftStatus::Applied,
+                    crate::ToolName::AnimalRegistrationDraft
+                    | crate::ToolName::AnimalNoteDraft
+                    | crate::ToolName::ExperimentDraft
+                    | crate::ToolName::BreedingPairDraft,
+                ) => serde_json::from_value::<muriarc_core::AiManagementApplication>(
+                    draft.payload().clone(),
+                )
+                .ok()
+                .map(|app| app.entity().1),
+                _ => None,
+            },
             kind: draft.kind(),
             project_id: draft.project_id(),
             changes: draft.changes().to_vec(),

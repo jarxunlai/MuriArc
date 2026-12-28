@@ -64,7 +64,7 @@ pub use source_context::{
     AssistantSourceResolver, MAX_ASSISTANT_SOURCE_CONTEXT_BYTES, MAX_ASSISTANT_SOURCES,
     ResolvedAssistantSource,
 };
-pub use store_executor::{StoreDomainToolExecutor, StoreToolAccessContext};
+pub use store_executor::{ManagementAccess, StoreDomainToolExecutor, StoreToolAccessContext};
 pub use transport::{
     AiAutonomyUpdateRequest, AiAutonomyView, AiConversationReadOnlyReason,
     AssistantConversationDetail, AssistantConversationMessage, AssistantConversationSourceRef,

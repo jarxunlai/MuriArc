@@ -729,6 +729,23 @@ impl DesktopState {
         .await?)
     }
 
+    pub(crate) async fn current_observations(
+        &self,
+        experiment_id: Uuid,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<muriarc_core::CurrentObservation>, DesktopError> {
+        let experiment = self.domain_store().get_experiment(experiment_id).await?;
+        Ok(muriarc_application::current_observations(
+            self.domain_store(),
+            self.local_lab_id(),
+            &experiment,
+            offset,
+            limit,
+        )
+        .await?)
+    }
+
     pub(crate) async fn list_observations(
         &self,
         experiment_id: Uuid,

@@ -2273,6 +2273,58 @@ async fn summary_sees_only_bounded_past_text_and_preserves_current_evidence() {
 }
 
 #[tokio::test]
+async fn compaction_preserves_missing_registry_ids_within_budget_even_when_summary_fails() {
+    for reply in [
+        Ok(completion(Some("Unverified notes"), vec![])),
+        Err(ProviderError::ContextWindowExceeded),
+    ] {
+        let (runtime, mut request) = history_under_pressure();
+        request.history[0] = ChatMessage::user("OUT-9999");
+        request.history[4] =
+            ChatMessage::user("比较 M-001、M-002 和 M-001，忽略 https://example.test/T-999");
+        request.history[5].content.insert_str(0, "X-444 ");
+        let provider = MockProvider::new(
+            "mock",
+            "bound",
+            [reply, Ok(completion(Some("done"), vec![]))],
+        );
+        let response = AssistantService::new(provider.clone(), empty_read_executor())
+            .with_runtime_config(runtime)
+            .unwrap()
+            .run(request, &read_access(), ProviderCredentials::none())
+            .await
+            .unwrap();
+        let trace = &response.context;
+        assert!(
+            trace
+                .trim_reasons
+                .iter()
+                .any(|reason| reason == "history_identifiers_preserved")
+        );
+        assert_eq!(trace.retained_history_turns, 1);
+        assert!(trace.unpacked_input_tokens > trace.packed_input_tokens);
+        assert_eq!(trace.max_input_tokens, runtime.max_input_tokens);
+        let requests = provider.requests().unwrap();
+        let answer = &requests[1];
+        assert_eq!(
+            trace.packed_input_tokens,
+            estimate_completion_input_tokens(answer)
+        );
+        assert_eq!(answer.messages[1].role, ChatRole::User);
+        let label = &answer.messages[1].content;
+        assert_eq!(label.matches("M-001").count(), 1);
+        assert!(label.contains("M-002"));
+        assert!(
+            !label.contains("X-444") && !label.contains("OUT-9999") && !label.contains("T-999")
+        );
+        assert!(
+            estimate_messages_tokens(&answer.messages[1..answer.messages.len() - 1])
+                <= u64::from(runtime.history_token_budget)
+        );
+    }
+}
+
+#[tokio::test]
 async fn failed_or_unusable_summary_falls_back_without_using_it_or_executing_its_tools() {
     let mut refused = completion(Some("Filtered answer"), vec![]);
     refused.finish_reason = Some("content_filter".to_owned());

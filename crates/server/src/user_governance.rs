@@ -19,6 +19,32 @@ use crate::{
     persistent_auth::{hash_password_with_policy, verify_password},
 };
 
+mod invitations;
+pub(crate) use invitations::{InvitationSummary, IssuedInvitation, RegisterWithInvitation};
+
+#[derive(Clone, Copy)]
+struct GovernanceAudit<'a> {
+    actor: &'a AuthPrincipal,
+    metadata: &'a RequestMetadata,
+}
+
+impl<'a> From<&AdminMutationContext<'a>> for GovernanceAudit<'a> {
+    fn from(context: &AdminMutationContext<'a>) -> Self {
+        Self {
+            actor: context.actor,
+            metadata: context.metadata,
+        }
+    }
+}
+
+struct AccountProvision {
+    user: User,
+    password_hash: Zeroizing<String>,
+    must_change_password: bool,
+    lab_role: Option<LabRole>,
+    project_roles: Vec<InitialProjectRole>,
+}
+
 const GOVERNANCE_LOCK_ID: i64 = 5_568_604_466_432_177_474;
 const MAX_INITIAL_PROJECTS: usize = 500;
 const MAX_PASSWORD_BYTES: usize = 1024;
@@ -269,9 +295,40 @@ impl PostgresUserGovernance {
         self.lock_and_validate_actor(&mut transaction, context, &verified)
             .await?;
 
-        let project_names = self
-            .validate_projects(&mut transaction, &command.project_roles)
+        let created = self
+            .insert_account(
+                &mut transaction,
+                context.into(),
+                AccountProvision {
+                    user,
+                    password_hash: Zeroizing::new(password_hash),
+                    must_change_password: true,
+                    lab_role: command.lab_role,
+                    project_roles: command.project_roles,
+                },
+            )
             .await?;
+        transaction.commit().await.map_err(database)?;
+        Ok(created)
+    }
+
+    // Both administrative provisioning and invitation redemption commit the
+    // account, credential, memberships, audit and inherited defaults together.
+    async fn insert_account(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        context: GovernanceAudit<'_>,
+        provision: AccountProvision,
+    ) -> Result<ManagedUser, UserGovernanceError> {
+        let AccountProvision {
+            user,
+            password_hash,
+            must_change_password,
+            lab_role,
+            project_roles,
+        } = provision;
+        let now = user.meta.created_at;
+        let project_names = self.validate_projects(transaction, &project_roles).await?;
 
         sqlx::query(
             "INSERT INTO users (id, lab_id, email, display_name, status, created_at, updated_at, deleted_at, revision) VALUES ($1, $2, $3, $4, 'active', $5, $5, NULL, 1)",
@@ -281,11 +338,11 @@ impl PostgresUserGovernance {
         .bind(&user.email)
         .bind(&user.display_name)
         .bind(now)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await
         .map_err(conflict_or_database)?;
         write_audit(
-            &mut transaction,
+            transaction,
             context,
             None,
             "user",
@@ -299,28 +356,33 @@ impl PostgresUserGovernance {
         .await?;
 
         sqlx::query(
-            "INSERT INTO user_credentials (user_id, password_hash, created_at, password_changed_at, must_change_password, credential_policy_revision, revision) VALUES ($1, $2, $3, $3, TRUE, $4, 1)",
+            "INSERT INTO user_credentials (user_id, password_hash, created_at, password_changed_at, must_change_password, credential_policy_revision, revision) VALUES ($1, $2, $3, $3, $5, $4, 1)",
         )
         .bind(user.id)
-        .bind(&password_hash)
+        .bind(password_hash.as_str())
         .bind(now)
         .bind(self.credential_policy.revision())
-        .execute(&mut *transaction)
+        .bind(must_change_password)
+        .execute(&mut **transaction)
         .await
         .map_err(conflict_or_database)?;
         write_audit(
-            &mut transaction,
+            transaction,
             context,
             None,
             "user_credential",
             user.id,
             "create",
-            "auth.credential.temporary.created",
+            if must_change_password {
+                "auth.credential.temporary.created"
+            } else {
+                "auth.credential.registered"
+            },
             None,
             Some(json!({
                 "algorithm": "argon2id",
                 "created_at": now,
-                "must_change_password": true,
+                "must_change_password": must_change_password,
                 "credential_policy_revision": self.credential_policy.revision(),
                 "revision": 1
             })),
@@ -328,17 +390,14 @@ impl PostgresUserGovernance {
         )
         .await?;
 
-        let lab_membership = command
-            .lab_role
-            .map(|role| Membership::lab(self.lab_id, user.id, role, now));
+        let lab_membership = lab_role.map(|role| Membership::lab(self.lab_id, user.id, role, now));
         if let Some(membership) = &lab_membership {
-            insert_membership(&mut transaction, membership).await?;
-            write_membership_audit(&mut transaction, context, "create", None, membership, now)
-                .await?;
+            insert_membership(transaction, membership).await?;
+            write_membership_audit(transaction, context, "create", None, membership, now).await?;
         }
 
-        let mut project_memberships = Vec::with_capacity(command.project_roles.len());
-        for assignment in command.project_roles {
+        let mut project_memberships = Vec::with_capacity(project_roles.len());
+        for assignment in project_roles {
             let membership = Membership::project(
                 self.lab_id,
                 assignment.project_id,
@@ -346,9 +405,8 @@ impl PostgresUserGovernance {
                 assignment.role,
                 now,
             );
-            insert_membership(&mut transaction, &membership).await?;
-            write_membership_audit(&mut transaction, context, "create", None, &membership, now)
-                .await?;
+            insert_membership(transaction, &membership).await?;
+            write_membership_audit(transaction, context, "create", None, &membership, now).await?;
             project_memberships.push(ManagedProjectMembership {
                 membership_id: membership.id,
                 project_id: assignment.project_id,
@@ -362,7 +420,7 @@ impl PostgresUserGovernance {
         }
 
         PostgresAiProviderStore::inherit_environment_root_local_default(
-            &mut transaction,
+            transaction,
             self.lab_id,
             self.environment_root_user_id,
             user.id,
@@ -371,7 +429,6 @@ impl PostgresUserGovernance {
         .await
         .map_err(|_| UserGovernanceError::Unavailable)?;
 
-        transaction.commit().await.map_err(database)?;
         project_memberships.sort_by(|left, right| {
             left.project_name
                 .cmp(&right.project_name)
@@ -384,7 +441,7 @@ impl PostgresUserGovernance {
             status: user.status,
             revision: user.meta.revision,
             credential_revision: 1,
-            must_change_password: true,
+            must_change_password,
             is_environment_root: false,
             lab_membership_id: lab_membership.as_ref().map(|membership| membership.id),
             lab_role: lab_membership
@@ -1579,9 +1636,9 @@ async fn revoke_user_authentication(
     Ok(())
 }
 
-async fn write_membership_audit(
+async fn write_membership_audit<'a>(
     transaction: &mut Transaction<'_, Postgres>,
-    context: &AdminMutationContext<'_>,
+    context: impl Into<GovernanceAudit<'a>>,
     action: &'static str,
     before: Option<&Membership>,
     after: &Membership,
@@ -1609,9 +1666,9 @@ async fn write_membership_audit(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn write_audit(
+async fn write_audit<'a>(
     transaction: &mut Transaction<'_, Postgres>,
-    context: &AdminMutationContext<'_>,
+    context: impl Into<GovernanceAudit<'a>>,
     project_id: Option<Uuid>,
     entity_type: &'static str,
     entity_id: Uuid,
@@ -1621,6 +1678,7 @@ async fn write_audit(
     after: Option<Value>,
     occurred_at: DateTime<Utc>,
 ) -> Result<(), UserGovernanceError> {
+    let context = context.into();
     sqlx::query(
         "INSERT INTO audit_entries (id, lab_id, project_id, entity_type, entity_id, action, actor_type, actor_user_id, actor_display_name, source, request_id, reason, before_json, after_json, occurred_at, operation_code, operation_version, operation_params_json) VALUES ($1, $2, $3, $4, $5, $6, 'human', $7, $8, 'web', $9, $10, $11, $12, $13, $14, 1, $15)",
     )
@@ -1830,6 +1888,227 @@ mod tests {
             metadata,
             current_password: password,
         }
+    }
+
+    #[tokio::test]
+    async fn postgres_project_invitation_is_scoped_single_use_expiring_and_audited() {
+        let Some(database_url) = muriarc_core::test_database::postgres_test_url() else {
+            return;
+        };
+        let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
+        store.migrate().await.unwrap();
+        let admin_password = format!("admin-{}", Uuid::new_v4());
+        let bootstrap = crate::BootstrapSeedConfig::new(
+            Uuid::new_v4(),
+            "Invitation integration lab",
+            Uuid::new_v4(),
+            format!("invite-admin-{}@example.org", Uuid::new_v4()),
+            "Invitation manager",
+        )
+        .unwrap()
+        .with_password_hash(crate::hash_password(&admin_password).unwrap())
+        .unwrap();
+        crate::seed_postgres_bootstrap(store.as_ref(), &bootstrap)
+            .await
+            .unwrap();
+        let lab = bootstrap.lab_id;
+        let auth = crate::PostgresAuthBackend::new(
+            store.as_ref().clone(),
+            store.clone(),
+            lab,
+            bootstrap.user_id,
+        )
+        .unwrap();
+        let service = PostgresUserGovernance::new(store.as_ref().clone(), lab, bootstrap.user_id);
+        let (admin, method, _) = login_session(&auth, &bootstrap.user_email, &admin_password).await;
+        let metadata = RequestMetadata {
+            request_id: Uuid::new_v4().to_string(),
+            reason: None,
+        };
+        let step_up = SensitivePassword::new(admin_password);
+        let admin_context = context(&admin, method, &metadata, &step_up);
+        let audit = AuditContext::system(WriteSource::Migration);
+        let project = Project::new(lab, "Permitted project", Utc::now()).unwrap();
+        store.create_project(&project, &audit).await.unwrap();
+        let another = Project::new(lab, "Unrelated project", Utc::now()).unwrap();
+        store.create_project(&another, &audit).await.unwrap();
+        let address = format!("invited-{}@example.org", Uuid::new_v4());
+        let secret = format!("personal-{}", Uuid::new_v4());
+        let registration = |invitation: &IssuedInvitation| RegisterWithInvitation {
+            email: address.clone(),
+            display_name: "Invited researcher".into(),
+            code: SensitivePassword::new(&invitation.code),
+            password: SensitivePassword::new(&secret),
+        };
+        let bad_password = SensitivePassword::new("wrong-password");
+        assert!(matches!(
+            service
+                .issue_invitation(
+                    &context(&admin, method, &metadata, &bad_password),
+                    &address,
+                    project.id,
+                )
+                .await,
+            Err(UserGovernanceError::StepUpFailed)
+        ));
+        assert!(matches!(
+            service
+                .issue_invitation(
+                    &context(&admin, AuthenticationMethod::Bearer, &metadata, &step_up),
+                    &address,
+                    project.id,
+                )
+                .await,
+            Err(UserGovernanceError::SessionRequired)
+        ));
+        assert!(matches!(
+            service
+                .issue_invitation(&admin_context, &address, Uuid::new_v4())
+                .await,
+            Err(UserGovernanceError::NotFound)
+        ));
+        let issue = || service.issue_invitation(&admin_context, &address, project.id);
+        let first = issue().await.unwrap();
+        assert!(matches!(
+            issue().await,
+            Err(UserGovernanceError::Conflict(_))
+        ));
+        let pending = service.pending_invitations(&admin, method).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].project_id, project.id);
+        assert!(
+            !serde_json::to_string(&pending)
+                .unwrap()
+                .contains(&first.code)
+        );
+        assert!(
+            service
+                .revoke_invitation(&admin_context, first.invitation.id, 9)
+                .await
+                .is_err()
+        );
+        service
+            .revoke_invitation(&admin_context, first.invitation.id, 1)
+            .await
+            .unwrap();
+        assert!(
+            service
+                .register_invited(registration(&first), &metadata)
+                .await
+                .is_err()
+        );
+
+        let expired = issue().await.unwrap();
+        // Fixture clock shift without waiting a day.
+        sqlx::query(
+            "UPDATE project_registration_invitations
+            SET created_at = now() - interval '2 days', expires_at = now() - interval '1 day'
+            WHERE id = $1",
+        )
+        .bind(expired.invitation.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(
+            service
+                .register_invited(registration(&expired), &metadata)
+                .await
+                .is_err()
+        );
+        let invite = issue().await.unwrap();
+        let mut mismatched = registration(&invite);
+        mismatched.email = format!("wrong-{address}");
+        assert!(
+            service
+                .register_invited(mismatched, &metadata)
+                .await
+                .is_err()
+        );
+        let mut weak = registration(&invite);
+        weak.password = SensitivePassword::new("x");
+        assert!(service.register_invited(weak, &metadata).await.is_err());
+        let mut copied = registration(&invite);
+        copied.password = SensitivePassword::new(&invite.code);
+        assert!(service.register_invited(copied, &metadata).await.is_err());
+        let mut bad_code = registration(&invite);
+        bad_code.code = SensitivePassword::new(crate::generate_secret_token("mri_").unwrap());
+        assert!(service.register_invited(bad_code, &metadata).await.is_err());
+
+        let mut mixed_case = registration(&invite);
+        mixed_case.email = format!(" {} ", address.to_uppercase());
+        let (a, b) = tokio::join!(
+            service.register_invited(mixed_case, &metadata),
+            service.register_invited(registration(&invite), &metadata),
+        );
+        assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+        assert!(
+            service
+                .register_invited(registration(&invite), &metadata)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .pending_invitations(&admin, method)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (member, member_method, _) = login_session(&auth, &address, &secret).await;
+        assert!(!member.must_change_password());
+        assert_eq!(member.lab_roles().count(), 0);
+        assert_eq!(
+            member.project_roles().collect::<Vec<_>>(),
+            vec![(project.id, ProjectRole::Viewer)]
+        );
+        assert!(matches!(
+            service.pending_invitations(&member, member_method).await,
+            Err(UserGovernanceError::Forbidden)
+        ));
+        assert!(matches!(
+            issue().await,
+            Err(UserGovernanceError::Conflict(_))
+        ));
+        let rows: Vec<(String, Uuid, String)> = sqlx::query_as(
+            "SELECT operation_code,actor_user_id,to_jsonb(a)::text FROM audit_entries a
+             WHERE lab_id=$1 AND entity_type='project_invitation' ORDER BY occurred_at",
+        )
+        .bind(lab)
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.0 == "auth.invitation.revoked")
+                .count(),
+            1
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.0 == "auth.invitation.accepted" && r.1 == member.user_id)
+                .count(),
+            1
+        );
+        assert!(rows.iter().all(|r| !r.2.contains(&invite.code)
+            && !r.2.contains(&secret)
+            && !r.2.contains(&address)
+            && !r.2.contains(&first.code)));
+        let stale = service
+            .issue_invitation(&admin_context, "stale@example.org", project.id)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE memberships SET revision = revision + 1 WHERE user_id = $1 AND lab_role = 'lab_admin'")
+            .bind(bootstrap.user_id).execute(store.pool()).await.unwrap();
+        let mut request = registration(&stale);
+        request.email = "stale@example.org".into();
+        assert!(service.register_invited(request, &metadata).await.is_err());
+        let total: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE lab_id = $1")
+            .bind(lab)
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(total, 2);
     }
 
     #[tokio::test]

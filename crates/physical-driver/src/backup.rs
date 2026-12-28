@@ -694,6 +694,8 @@ fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
 }
 
 fn copy_regular_file(source: &Path, destination: &Path, mode: u32) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = mode;
     let metadata = fs::symlink_metadata(source).context("copy source is unavailable")?;
     anyhow::ensure!(
         metadata.is_file() && !metadata.file_type().is_symlink(),

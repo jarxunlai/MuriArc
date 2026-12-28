@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { MAX_PORTABLE_AI_IMAGE_BYTES, isPrivateImageType, privateImageAccept } from '@/domain/aiFiles'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
@@ -33,7 +34,8 @@ import {
   NSkeleton,
   NSpace,
   NSpin,
-  NSwitch,
+  NRadioGroup,
+  NRadioButton,
   NTabPane,
   NTabs,
   NTag,
@@ -66,15 +68,19 @@ import {
   type PrivateImageRecord,
 } from '@/services/gateway'
 import {
+  availableProjects,
+  currentAuthSession,
   canCreateProject,
   canPublishTemplate,
   canWriteExperiment,
   currentProjectId,
 } from '@/services/projectContext'
 import PageHeader from '@/components/PageHeader.vue'
-import { router } from '@/router'
+import { animalCellIndex, nextOpenCell } from '@/services/observationSheet'
+import { useRouter } from 'vue-router'
 
 const message = useMessage()
+const router = useRouter()
 const currentRoute = router.currentRoute
 const detailMode = computed(() => typeof currentRoute.value.params.experimentId === 'string')
 const detailSection = computed(() => {
@@ -83,6 +89,30 @@ const detailSection = computed(() => {
     ? value
     : 'overview'
 })
+const workspaceNav = ref<HTMLElement | null>(null)
+// Keep the current section legible when a deep link opens on a phone or the
+// available width changes. Avoid moving the document away from the worksheet.
+watch([workspaceNav, detailSection], ([nav], _, onCleanup) => {
+  if (!nav) return
+  const revealActive = () => {
+    const item = nav.querySelector<HTMLElement>('[aria-current="page"]')
+    if (!item || nav.scrollWidth <= nav.clientWidth) return
+    const viewport = nav.getBoundingClientRect()
+    const box = item.getBoundingClientRect()
+    if (box.left < viewport.left + 8 || box.right > viewport.right - 8) {
+      nav.scrollLeft += box.left - viewport.left - (viewport.width - box.width) / 2
+    }
+  }
+  revealActive()
+  if (typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(revealActive)
+  observer.observe(nav)
+  // Counts arrive after the navigation. They can shift an active link even
+  // when the container itself does not resize.
+  for (const link of nav.children) observer.observe(link)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
+
 const detailSections = [
   { key: 'overview', label: '概览' },
   { key: 'design', label: '实验设计' },
@@ -193,7 +223,7 @@ const newObservation = reactive({
 const observationValueForm = reactive({
   numberValue: null as number | null,
   textValue: '',
-  booleanValue: false,
+  booleanValue: null as boolean | null,
   dateValue: null as number | null,
   categoryValue: null as string | null,
   jsonValue: '{}',
@@ -252,7 +282,7 @@ const selectedVisionProfile = computed(() => visionProfiles.value.find((profile)
   profile.id === selectedVisionProfileId.value) ?? null)
 const extractionCandidate = computed(() => extractionDraft.value?.candidates[0] ?? null)
 const extractionCellLocked = computed(() =>
-  dataEntryAiBusy.value || Boolean(extractionDraft.value))
+  busy.value || dataEntryAiBusy.value || Boolean(extractionDraft.value))
 const currentDataCellReady = computed(() => Boolean(
   selected.value
   && newObservation.experimentEventId
@@ -327,6 +357,7 @@ function buildObservationValue(definition: ObservationDefinition): ObservationVa
     case 'text':
       return { type: 'text', value: observationValueForm.textValue }
     case 'boolean':
+      if (observationValueForm.booleanValue === null) throw new Error('请明确选择是或否')
       return { type: 'boolean', value: observationValueForm.booleanValue }
     case 'date': {
       const value = dateValue(observationValueForm.dateValue)
@@ -345,7 +376,7 @@ function resetObservationValue(value?: ObservationValueData) {
   Object.assign(observationValueForm, {
     numberValue: value?.type === 'number' ? value.value : null,
     textValue: value?.type === 'text' ? value.value : '',
-    booleanValue: value?.type === 'boolean' ? value.value : false,
+    booleanValue: value?.type === 'boolean' ? value.value : null,
     dateValue: value?.type === 'date' ? new Date(`${value.value}T00:00:00`).getTime() : null,
     categoryValue: value?.type === 'category' ? value.value : null,
     jsonValue: value?.type === 'json' ? JSON.stringify(value.value, null, 2) : '{}',
@@ -396,8 +427,16 @@ function eventNotes(event: ExperimentEvent) {
   return typeof notes === 'string' && notes.trim() ? notes : ''
 }
 
+const eventByProcedure = computed(() => {
+  const events = new Map<string, ExperimentEvent>()
+  for (const event of experimentEvents.value) {
+    const id = event.details.procedure_id
+    if (typeof id === 'string' && !events.has(id)) events.set(id, event)
+  }
+  return events
+})
 function procedureEvent(procedure: Procedure) {
-  return experimentEvents.value.find((event) => event.details.procedure_id === procedure.id)
+  return eventByProcedure.value.get(procedure.id)
 }
 
 function procedureNodeStatus(procedure: Procedure) {
@@ -408,15 +447,21 @@ function procedureNodeTime(procedure: Procedure) {
   return procedure.performedAt ?? procedure.scheduledAt
 }
 
-function cellObservation(animalId: string, eventId: string, definitionId: string) {
-  return observations.value.find((observation) => observation.subjectType === 'animal'
-    && observation.subjectId === animalId
-    && observation.experimentEventId === eventId
-    && observation.definitionId === definitionId)
-}
+const cellObservation = computed(() => animalCellIndex(observations.value))
+const nextAnimal = computed(() => {
+  const { subjectType, subjectId, experimentEventId, definitionId } = newObservation
+  if (subjectType !== 'animal' || !subjectId || !experimentEventId || !definitionId) return
+  return nextOpenCell(participations.value, subjectId,
+    id => Boolean(cellObservation.value(id, experimentEventId, definitionId)))
+})
+const historyRows = ref<ObservationValueRecord[]>([])
+const historyLoading = ref(false)
+const historyFailed = ref(false)
+let historyRequest = 0
+let sheetRequest = 0
 
 function cellDisplayValue(animalId: string, eventId: string, definitionId: string) {
-  const observation = cellObservation(animalId, eventId, definitionId)
+  const observation = cellObservation.value(animalId, eventId, definitionId)
   return formatObservationValue(observation ? latestObservationValue(observation)?.value : undefined)
 }
 
@@ -493,6 +538,7 @@ async function restorePendingExtraction(generation: number) {
     || !newObservation.experimentEventId || !newObservation.subjectId) return
   const drafts = await gateway.listAiExtractions(experiment.projectId)
   if (!isCurrentDataEntryGeneration(generation) || !showObservation.value) return
+  if (definition.id !== newObservation.definitionId || busy.value || extractionDraft.value) return
   const draft = drafts.find((entry) =>
     entry.status === 'pending_approval'
     && entry.projectId === experiment.projectId
@@ -752,7 +798,7 @@ function editDataCell(
   event: ExperimentEvent,
   definition: ObservationDefinition,
 ) {
-  const existing = cellObservation(participation.animalId, event.id, definition.id)
+  const existing = cellObservation.value(participation.animalId, event.id, definition.id)
   if (existing) {
     if (definition.policy === 'immutable') openObservationHistory(existing)
     else openObservationRevision(existing)
@@ -791,8 +837,8 @@ async function load() {
       gateway.listExperiments(),
       gateway.listProjects(),
       gateway.listPublishedTemplates(),
-      gateway.listAnimals(),
-      gateway.listGenotypeDefinitions(),
+      detailMode.value ? gateway.listAnimals() : Promise.resolve([]),
+      detailMode.value ? gateway.listGenotypeDefinitions() : Promise.resolve([]),
     ])
     experiments.value = loadedExperiments
     projects.value = loadedProjects
@@ -818,38 +864,31 @@ function openExperiment(experiment: Experiment) {
 }
 
 async function loadExperimentDetail(experiment: Experiment) {
+  const request = ++sheetRequest
   selected.value = experiment
   try {
-    const [loadedCohorts, loadedParticipations, loadedProcedures, loadedEvents, loadedDefinitions, loadedObservations] = await Promise.all([
+    const [loadedCohorts, loadedParticipations, loadedProcedures, loadedEvents, loadedDefinitions, currentValues, attachments] = await Promise.all([
       gateway.listCohorts(experiment.id),
       gateway.listParticipations(experiment.projectId, experiment.id),
       gateway.listProcedures(experiment.id),
       gateway.listExperimentEvents(experiment.id),
       gateway.listObservationDefinitions(experiment.id),
-      gateway.listObservations({ experimentId: experiment.id }),
+      gateway.currentObservations(experiment.id),
+      gateway.listAttachments?.({
+        entityType: 'experiment', entityId: experiment.id, projectId: experiment.projectId,
+      }) ?? Promise.resolve([]),
     ])
-    if (selected.value?.id !== experiment.id) return
+    if (request !== sheetRequest || selected.value?.id !== experiment.id) return
     cohorts.value = loadedCohorts
     participations.value = loadedParticipations
     procedures.value = loadedProcedures
     experimentEvents.value = loadedEvents
     observationDefinitions.value = loadedDefinitions
-    observations.value = loadedObservations
-    if (gateway.listAttachments) {
-      experimentAttachments.value = await gateway.listAttachments({
-        entityType: 'experiment',
-        entityId: experiment.id,
-        projectId: experiment.projectId,
-      })
-    } else {
-      experimentAttachments.value = []
-    }
-    const values = await Promise.all(loadedObservations.map(async (observation) => [
-      observation.id,
-      await gateway.listObservationValues(observation.id),
-    ] as const))
-    if (selected.value?.id === experiment.id) observationValues.value = new Map(values)
+    observations.value = currentValues.map(row => row.observation)
+    observationValues.value = new Map(currentValues.map(row => [row.observation.id, [row.value]]))
+    experimentAttachments.value = attachments
   } catch (error) {
+    if (request !== sheetRequest) return
     message.error(error instanceof Error ? error.message : '读取实验详情失败')
   }
 }
@@ -858,8 +897,13 @@ async function createProject() {
   if (!newProject.name.trim()) return message.warning('请输入项目名称')
   busy.value = true
   try {
+    const actor = currentAuthSession.value?.user.id
     const project = await gateway.createProject({ ...newProject, name: newProject.name.trim() })
+    if (actor !== currentAuthSession.value?.user.id) return
     projects.value.push(project)
+    if (gateway.mode === 'remote' && actor && !availableProjects.value.some(item => item.id === project.id)) {
+      availableProjects.value = [...availableProjects.value, project]
+    }
     newExperiment.projectId = project.id
     showProject.value = false
     Object.assign(newProject, { name: '', description: '' })
@@ -1181,7 +1225,10 @@ function changeObservationSubject(type: ObservationSubjectType) {
       : null
 }
 
-async function createObservation() {
+async function createObservation(advance = false) {
+  if (busy.value || dataEntryAiBusy.value || dataEntryMode.value !== 'manual') return
+  const generation = dataEntryGeneration
+  const nextParticipant = advance ? nextAnimal.value : undefined
   const definition = selectedObservationDefinition.value
   if (!selected.value || !newObservation.experimentEventId || !definition
     || !newObservation.subjectId) {
@@ -1200,20 +1247,43 @@ async function createObservation() {
       recordedAt: instantValue(newObservation.recordedAt),
       notes: newObservation.notes.trim() || undefined,
     })
+    if (!isCurrentDataEntryGeneration(generation) || !showObservation.value
+      || recorded.observation.experimentId !== selected.value?.id) return
     observations.value.push(recorded.observation)
     const next = new Map(observationValues.value)
     next.set(recorded.observation.id, [recorded.value])
     observationValues.value = next
-    showObservation.value = false
-    message.success('科学观察已记录')
+    const event = experimentEvents.value.find(item => item.id === recorded.observation.experimentEventId)
+    if (nextParticipant && event && nextAnimal.value?.id === nextParticipant.id
+      && !cellObservation.value(nextParticipant.animalId, event.id, definition.id)) {
+      editDataCell(nextParticipant, event, definition)
+      message.success(`已保存，下一只为 ${animalLabels.value.get(nextParticipant.animalId) ?? nextParticipant.animalId}`)
+    } else {
+      showObservation.value = false
+      message.success('科学观察已记录')
+    }
   } catch (error) {
     message.error(error instanceof Error ? error.message : '记录观察失败')
   } finally { busy.value = false }
 }
 
-function openObservationHistory(observation: Observation) {
+async function openObservationHistory(observation: Observation) {
+  const request = ++historyRequest
   historyObservation.value = observation
+  historyRows.value = []
+  historyLoading.value = true
+  historyFailed.value = false
   showObservationHistory.value = true
+  try {
+    const rows = await gateway.listObservationValues(observation.id)
+    if (request !== historyRequest) return
+    if (rows.some(row => row.observationId !== observation.id)) throw new Error('观察记录不一致')
+    historyRows.value = rows
+  } catch {
+    if (request === historyRequest) historyFailed.value = true
+  } finally {
+    if (request === historyRequest) historyLoading.value = false
+  }
 }
 
 function openObservationRevision(observation: Observation) {
@@ -1300,7 +1370,15 @@ watch(() => newObservationDefinition.valueType, (value) => {
   if (value !== 'number') newObservationDefinition.unit = ''
   if (value !== 'category') newObservationDefinition.categoriesText = ''
 })
-watch(() => newObservation.definitionId, () => resetObservationValue())
+watch(() => [newObservation.definitionId, newObservation.subjectType, newObservation.subjectId,
+  newObservation.experimentEventId], () => {
+  if (!showObservation.value || extractionDraft.value) return
+  resetObservationValue()
+  clearDataEntryImages()
+  dataEntryImageError.value = ''
+  newObservation.notes = ''
+  newObservation.contextJson = '{}'
+}, { flush: 'sync' })
 watch(showObservation, (visible) => {
   if (!visible && dataEntryAiBusy.value) {
     showObservation.value = true
@@ -1309,9 +1387,16 @@ watch(showObservation, (visible) => {
   if (!visible) resetDataEntryAiState()
 })
 onUnmounted(() => {
+  historyRequest++
+  sheetRequest++
   dataEntryGeneration += 1
   clearDataEntryImages()
 })
+usePersonalRefresh(loadRoute, () => busy.value || loading.value || attachmentUploading.value
+  || showCreate.value || showProject.value || showTemplate.value || showCohort.value
+  || showEnroll.value || showProcedure.value || showExperimentEvent.value
+  || showObservationDefinition.value || showObservation.value || showObservationRevision.value
+  || showObservationHistory.value || dataEntryAiBusy.value)
 onMounted(loadRoute)
 </script>
 
@@ -1331,7 +1416,7 @@ onMounted(loadRoute)
     <section class="metrics">
       <div class="surface"><FlaskConical :size="19" /><span>进行中的实验</span><strong>{{ experiments.filter((e) => e.status === 'active').length }}</strong></div>
       <div class="surface"><UsersRound :size="19" /><span>已纳入动物</span><strong>{{ experiments.reduce((n, e) => n + e.animalCount, 0) }}</strong></div>
-      <div class="surface"><CalendarClock :size="19" /><span>待执行步骤</span><strong>{{ experiments.reduce((n, e) => n + Math.max(0, e.totalSteps - e.completedSteps), 0) }}</strong></div>
+      <div class="surface"><CalendarClock :size="19" /><span>待执行步骤</span><strong>{{ experiments.reduce((n, e) => n + (e.status === 'active' || e.status === 'draft' ? e.plannedSteps ?? Math.max(0, e.totalSteps - e.completedSteps) : 0), 0) }}</strong></div>
       <div class="surface"><CheckCircle2 :size="19" /><span>已完成实验</span><strong>{{ experiments.filter((e) => e.status === 'completed').length }}</strong></div>
     </section>
     <div class="filter-row" role="group" aria-label="按状态筛选">
@@ -1358,7 +1443,10 @@ onMounted(loadRoute)
             <n-progress type="line" :percentage="experiment.totalSteps ? experiment.completedSteps / experiment.totalSteps * 100 : 0" :show-indicator="false" :height="6" />
             <p v-if="experiment.status === 'cancelled'">实验已取消</p>
             <p v-else-if="experiment.nextAction"><CalendarClock :size="14" />{{ experiment.nextAction }}</p>
-            <p v-else-if="experiment.status === 'completed' || experiment.completedSteps >= experiment.totalSteps" class="completed"><CheckCircle2 :size="14" />流程已完成</p>
+            <p v-else-if="!experiment.totalSteps">暂无步骤记录</p>
+            <p v-else-if="experiment.completedSteps === experiment.totalSteps" class="completed"><CheckCircle2 :size="14" />流程已完成</p>
+            <p v-else-if="experiment.status === 'completed'">实验已结束</p>
+            <p v-else-if="experiment.plannedSteps === 0">暂无待执行步骤</p>
             <p v-else><CalendarClock :size="14" />等待记录步骤</p>
             <n-button secondary size="small" @click="openExperiment(experiment)">打开实验</n-button>
           </div>
@@ -1414,7 +1502,7 @@ onMounted(loadRoute)
               </div>
             </div>
           </div>
-          <nav class="workspace-nav" aria-label="实验工作区导航"><router-link v-for="item in detailSections" :key="item.key" :to="{ name: 'experiment-detail', params: { experimentId: selected.id, section: item.key }, query: currentRoute.query }" :class="{ active: detailSection === item.key }" :aria-current="detailSection === item.key ? 'page' : undefined">{{ item.label }}<span v-if="sectionCounts[item.key]" class="nav-count">{{ sectionCounts[item.key] }}</span></router-link></nav>
+          <nav ref="workspaceNav" class="workspace-nav" aria-label="实验工作区导航"><router-link v-for="item in detailSections" :key="item.key" :to="{ name: 'experiment-detail', params: { experimentId: selected.id, section: item.key }, query: currentRoute.query }" :class="{ active: detailSection === item.key }" :aria-current="detailSection === item.key ? 'page' : undefined">{{ item.label }}<span v-if="sectionCounts[item.key]" class="nav-count">{{ sectionCounts[item.key] }}</span></router-link></nav>
         </header>
 
         <section v-if="detailSection === 'overview'" class="workspace-section">
@@ -1494,7 +1582,7 @@ onMounted(loadRoute)
         <section v-else-if="detailSection === 'data'" class="workspace-section data-section">
           <div class="section-toolbar"><div><h2>数据工作表</h2><p>行对应参与动物，表头由采集节点和数据列组成；点击单元格即可录入或修订。</p></div><div v-if="writeAllowed && selectedIsOpen"><n-button @click="openObservationDefinition">添加数据列</n-button><n-button type="primary" :disabled="!experimentEvents.length || !observationDefinitions.length" @click="openObservation">录入实验级数据</n-button></div></div>
           <n-tabs type="segment" size="small" class="data-view-switch">
-            <n-tab-pane name="animal" tab="动物纵向数据"><div v-if="participations.length && experimentEvents.length && observationDefinitions.length" class="sheet surface"><table class="data-grid"><thead><tr><th rowspan="2" class="frozen frozen-id">动物编号</th><th rowspan="2" class="frozen frozen-group">实验组</th><th v-for="event in experimentEvents" :key="event.id" :colspan="observationDefinitions.length" class="event-heading"><strong>{{ event.label }}</strong><small>{{ formatInstant(event.occurredAt) }}</small></th></tr><tr><template v-for="event in experimentEvents" :key="event.id"><th v-for="definition in observationDefinitions" :key="event.id + '-' + definition.id"><strong>{{ definition.label }}</strong><small v-if="definition.unit">{{ definition.unit }}</small></th></template></tr></thead><tbody><tr v-for="participation in participations" :key="participation.id"><td class="frozen frozen-id"><strong>{{ animalLabels.get(participation.animalId) ?? participation.animalId }}</strong></td><td class="frozen frozen-group">{{ participation.cohortId ? cohortLabels.get(participation.cohortId) : '未分组' }}</td><template v-for="event in experimentEvents" :key="event.id"><td v-for="definition in observationDefinitions" :key="participation.id + '-' + event.id + '-' + definition.id"><button type="button" class="data-cell" :class="{ filled: !!cellObservation(participation.animalId, event.id, definition.id) }" :disabled="!writeAllowed || !selectedIsOpen" @click="editDataCell(participation, event, definition)">{{ cellDisplayValue(participation.animalId, event.id, definition.id) }}</button></td></template></tr></tbody></table></div><n-empty v-else description="请先纳入动物，并准备采集节点和数据列" /></n-tab-pane>
+            <n-tab-pane name="animal" tab="动物纵向数据"><div v-if="participations.length && experimentEvents.length && observationDefinitions.length" class="sheet surface"><table class="data-grid"><thead><tr><th rowspan="2" class="frozen frozen-id">动物编号</th><th rowspan="2" class="frozen frozen-group">实验组</th><th v-for="event in experimentEvents" :key="event.id" :colspan="observationDefinitions.length" class="event-heading"><strong>{{ event.label }}</strong><small>{{ formatInstant(event.occurredAt) }}</small></th></tr><tr><template v-for="event in experimentEvents" :key="event.id"><th v-for="definition in observationDefinitions" :key="event.id + '-' + definition.id"><strong>{{ definition.label }}</strong><small v-if="definition.unit">{{ definition.unit }}</small></th></template></tr></thead><tbody><tr v-for="participation in participations" :key="participation.id"><td class="frozen frozen-id"><strong>{{ animalLabels.get(participation.animalId) ?? participation.animalId }}</strong></td><td class="frozen frozen-group">{{ participation.cohortId ? cohortLabels.get(participation.cohortId) : '未分组' }}</td><template v-for="event in experimentEvents" :key="event.id"><td v-for="definition in observationDefinitions" :key="participation.id + '-' + event.id + '-' + definition.id"><button type="button" class="data-cell" :aria-label="[animalLabels.get(participation.animalId) ?? participation.animalId, event.label, definition.label, cellDisplayValue(participation.animalId, event.id, definition.id)].join(' · ')" :class="{ filled: !!cellObservation(participation.animalId, event.id, definition.id) }" :disabled="!writeAllowed || !selectedIsOpen" @click="editDataCell(participation, event, definition)">{{ cellDisplayValue(participation.animalId, event.id, definition.id) }}</button></td></template></tr></tbody></table></div><n-empty v-else description="请先纳入动物，并准备采集节点和数据列" /></n-tab-pane>
             <n-tab-pane name="experiment" tab="实验级记录"><div class="surface experiment-records"><div v-for="observation in experimentLevelObservations" :key="observation.id" class="compact-row"><div><strong>{{ definitionLabels.get(observation.definitionId) ?? observation.definitionId }}</strong><small>{{ eventLabels.get(observation.experimentEventId) ?? observation.experimentEventId }} · v{{ observation.currentValueVersion }}</small></div><div class="observation-actions"><b>{{ formatObservationValue(latestObservationValue(observation)?.value) }}</b><n-button text size="tiny" @click="openObservationHistory(observation)">历史</n-button><n-button v-if="writeAllowed && selectedIsOpen && observationDefinitions.find((definition) => definition.id === observation.definitionId)?.policy !== 'immutable'" text type="primary" size="tiny" @click="openObservationRevision(observation)">修订</n-button></div></div><n-empty v-if="!experimentLevelObservations.length" description="尚无实验级记录" /></div></n-tab-pane>
           </n-tabs>
           <article class="surface experiment-attachments data-attachments">
@@ -1539,9 +1627,9 @@ onMounted(loadRoute)
       preset="card"
       title="录入实验数据"
       class="data-entry-dialog"
-      :closable="!dataEntryAiBusy"
-      :mask-closable="!dataEntryAiBusy"
-      :close-on-esc="!dataEntryAiBusy"
+      :closable="!busy && !dataEntryAiBusy"
+      :mask-closable="false"
+      :close-on-esc="!busy && !dataEntryAiBusy"
     >
       <n-alert type="info" :show-icon="false">
         当前数据单元由采集节点、数据列与数据对象共同确定。AI 只能为这个单元生成候选，不能修改绑定，也不会直接写入正式数据。
@@ -1607,7 +1695,7 @@ onMounted(loadRoute)
 
       <n-tabs v-model:value="dataEntryMode" type="segment">
         <n-tab-pane name="manual" tab="手工录入">
-          <n-form v-if="selectedObservationDefinition" label-placement="top">
+          <n-form v-if="selectedObservationDefinition" :disabled="busy" label-placement="top">
             <n-form-item
               v-if="selectedObservationDefinition.valueType === 'number'"
               :label="'数值（' + selectedObservationDefinition.unit + '）'"
@@ -1621,7 +1709,10 @@ onMounted(loadRoute)
             <n-form-item
               v-else-if="selectedObservationDefinition.valueType === 'boolean'"
               label="是/否"
-            ><n-switch v-model:value="observationValueForm.booleanValue" /></n-form-item>
+            ><n-radio-group v-model:value="observationValueForm.booleanValue" aria-label="是或否" :disabled="busy">
+                <n-radio-button :value="true">是</n-radio-button>
+                <n-radio-button :value="false">否</n-radio-button>
+              </n-radio-group></n-form-item>
             <n-form-item
               v-else-if="selectedObservationDefinition.valueType === 'date'"
               label="日期"
@@ -1724,7 +1815,7 @@ onMounted(loadRoute)
               :percentage="Math.round(extractionCandidate.confidence * 100)"
               :show-indicator="false"
             />
-            <n-form v-if="selectedObservationDefinition" label-placement="top">
+            <n-form v-if="selectedObservationDefinition" :disabled="busy" label-placement="top">
               <n-form-item
                 v-if="selectedObservationDefinition.valueType === 'number'"
                 :label="'候选数值（' + selectedObservationDefinition.unit + '）'"
@@ -1738,7 +1829,10 @@ onMounted(loadRoute)
               <n-form-item
                 v-else-if="selectedObservationDefinition.valueType === 'boolean'"
                 label="候选是/否"
-              ><n-switch v-model:value="observationValueForm.booleanValue" /></n-form-item>
+              ><n-radio-group v-model:value="observationValueForm.booleanValue" aria-label="是或否" :disabled="busy">
+                <n-radio-button :value="true">是</n-radio-button>
+                <n-radio-button :value="false">否</n-radio-button>
+              </n-radio-group></n-form-item>
               <n-form-item
                 v-else-if="selectedObservationDefinition.valueType === 'date'"
                 label="候选日期"
@@ -1795,11 +1889,16 @@ onMounted(loadRoute)
             @click="rejectExtractionCandidate"
           >放弃候选并释放图片</n-button>
           <n-button
+            v-if="dataEntryMode === 'manual' && nextAnimal && !extractionDraft && !dataEntryImages.length"
+            secondary :disabled="!currentDataCellReady || busy"
+            @click="createObservation(true)"
+          >保存并录入下一只</n-button>
+          <n-button
             v-if="dataEntryMode === 'manual'"
             type="primary"
             :loading="busy"
             :disabled="!currentDataCellReady"
-            @click="createObservation"
+            @click="createObservation()"
           >保存数据</n-button>
           <n-button
             v-else-if="!extractionDraft"
@@ -1824,7 +1923,10 @@ onMounted(loadRoute)
       <n-form v-if="revisionDefinition" label-placement="top">
         <n-form-item v-if="revisionDefinition.valueType === 'number'" :label="`数值（${revisionDefinition.unit}）`" required><n-input-number v-model:value="observationValueForm.numberValue" /></n-form-item>
         <n-form-item v-else-if="revisionDefinition.valueType === 'text'" label="文本值" required><n-input v-model:value="observationValueForm.textValue" type="textarea" /></n-form-item>
-        <n-form-item v-else-if="revisionDefinition.valueType === 'boolean'" label="布尔值"><n-switch v-model:value="observationValueForm.booleanValue" /></n-form-item>
+        <n-form-item v-else-if="revisionDefinition.valueType === 'boolean'" label="布尔值"><n-radio-group v-model:value="observationValueForm.booleanValue" aria-label="是或否" :disabled="busy">
+                <n-radio-button :value="true">是</n-radio-button>
+                <n-radio-button :value="false">否</n-radio-button>
+              </n-radio-group></n-form-item>
         <n-form-item v-else-if="revisionDefinition.valueType === 'date'" label="日期值" required><n-date-picker v-model:value="observationValueForm.dateValue" type="date" /></n-form-item>
         <n-form-item v-else-if="revisionDefinition.valueType === 'category'" label="分类值" required><n-select v-model:value="observationValueForm.categoryValue" :options="revisionDefinition.categories.map((value) => ({ label: value, value }))" /></n-form-item>
         <n-form-item v-else label="JSON 值" required><n-input v-model:value="observationValueForm.jsonValue" type="textarea" :rows="3" /></n-form-item>
@@ -1835,8 +1937,12 @@ onMounted(loadRoute)
     </n-modal>
 
     <n-modal v-model:show="showObservationHistory" preset="card" title="观察值版本历史" class="dialog-card">
-      <n-list v-if="historyObservation" bordered>
-        <n-list-item v-for="value in observationValues.get(historyObservation.id) ?? []" :key="value.id">
+      <div v-if="historyLoading" role="status">正在读取版本历史…</div>
+      <n-alert v-else-if="historyFailed && historyObservation" type="warning">
+        无法读取版本历史。<n-button text @click="openObservationHistory(historyObservation)">重试</n-button>
+      </n-alert>
+      <n-list v-else-if="historyObservation" bordered>
+        <n-list-item v-for="value in historyRows" :key="value.id">
           <div>
             <strong>v{{ value.version }} · {{ formatObservationValue(value.value) }}</strong>
             <small>{{ new Date(value.recordedAt).toLocaleString('zh-CN') }} · {{ value.notes || '无修订说明' }}</small>
@@ -1859,7 +1965,9 @@ onMounted(loadRoute)
 .filter-chip:hover { color: var(--muri-text); border-color: var(--muri-text-tertiary); }
 .filter-chip[aria-pressed="true"] { color: var(--muri-text); border-color: var(--muri-text); background: var(--muri-surface-sunken); font-weight: 500; }
 .filter-count { color: var(--muri-text-tertiary); font-size: 12px; font-variant-numeric: tabular-nums; }
-.data-view-switch { max-width: 300px; }
+.data-view-switch { width:100%; min-width:0; }
+.data-view-switch :deep(.n-tabs-nav) { max-width:300px; }
+.data-view-switch :deep(.n-tabs-pane-wrapper), .data-view-switch :deep(.n-tab-pane) { min-width:0; max-width:100%; }
 .skeleton-card { display: block; padding: 18px 20px; }
 .experiment-list { display: flex; flex-direction: column; gap: 10px; }
 .experiment-card { display: grid; grid-template-columns: 1fr 300px; overflow: hidden; }
@@ -1897,7 +2005,7 @@ h2 { margin: 7px 0 4px; font-size: 16px; }
 .observation-actions { display: flex; align-items: center; gap: 6px; }
 :deep(.n-list-item small) { display: block; color: var(--muri-text-tertiary); font-weight: 400; }
 @media (max-width: 900px) { .metrics { grid-template-columns: 1fr 1fr; }.experiment-card { grid-template-columns: 1fr; }.progress-panel { border-top: 1px solid var(--muri-border); border-left: 0; } }
-@media (max-width: 540px) { .metrics { grid-template-columns: 1fr 1fr; }.metrics > div { grid-template-columns: 24px 1fr; }.metrics strong { grid-column: 2; }.filter-row { overflow-x: auto; justify-content: flex-start; }.form-grid { grid-template-columns: 1fr; gap: 0; }.detail-actions { flex-wrap: wrap; }.detail-actions button { flex: 1; }.data-entry-images { grid-template-columns: minmax(0, 1fr); }.data-entry-dialog :deep(.n-card__content) { padding-inline: 14px; }.data-entry-dialog :deep(.n-tabs-tab) { min-width: 0; }.candidate-review { padding: 10px; } }
+@media (max-width: 540px) { .metrics { grid-template-columns: 1fr 1fr; }.metrics > div { grid-template-columns: 24px 1fr; }.metrics strong { grid-column: 2; }.filter-row { overflow-x: auto; justify-content: flex-start; }.form-grid { grid-template-columns: 1fr; gap: 0; }.detail-actions { flex-wrap: wrap; }.detail-actions button { flex: 1; }.data-entry-images { grid-template-columns: minmax(0, 1fr); }.data-entry-dialog :deep(.n-card-content) { padding-inline: 14px; }.data-entry-dialog :deep(.n-tabs-tab) { min-width: 0; }.candidate-review { padding: 10px; } }
 
 .experiment-workspace { display: flex; flex-direction: column; gap: 16px; }
 .workspace-header { overflow: hidden; }
@@ -1973,7 +2081,10 @@ h2 { margin: 7px 0 4px; font-size: 16px; }
 .attachment-row span { color: var(--muri-text-tertiary); font-size: 11px; }
 .attachment-row > div:last-child { display: flex; gap: 7px; }
 .data-section :deep(.n-tabs-nav) { margin-bottom: 10px; }
-.sheet { max-height: calc(100vh - 310px); }
+.sheet { max-height:max(240px, calc(100dvh - 310px)); max-width:100%; overscroll-behavior-inline:contain; }
+.data-grid thead { position:sticky; top:0; z-index:3; }
+.data-grid tbody tr:hover td { background:var(--muri-surface-hover); }
+.data-grid .frozen strong { display:block; max-width:160px; overflow-wrap:anywhere; font-family:var(--muri-font-mono); font-size:13px; }
 .data-grid { min-width: max-content; }
 .data-grid th,.data-grid td { min-width: 120px; height: 46px; padding: 0; border-right: 1px solid var(--muri-border); border-bottom: 1px solid var(--muri-border); background: var(--muri-surface); text-align: center; }
 .data-grid th { padding: 8px 10px; background: var(--muri-surface-muted); color: var(--muri-text-secondary); font-size: 11px; }
@@ -1982,8 +2093,14 @@ h2 { margin: 7px 0 4px; font-size: 16px; }
 .data-grid .event-heading { color: var(--muri-text); background: var(--muri-surface-sunken); }
 .data-grid .frozen { position: sticky; z-index: 2; text-align: left; }
 .data-grid th.frozen { z-index: 4; }
-.data-grid .frozen-id { left: 0; min-width: 128px; padding: 0 12px; }
-.data-grid .frozen-group { left: 128px; min-width: 110px; padding: 0 12px; box-shadow: 5px 0 10px rgba(27,50,73,.05); }
+.data-grid .frozen-id { left:0; width:184px; min-width:184px; max-width:184px; padding:7px 12px; }
+.data-grid .frozen-group { left:184px; width:120px; min-width:120px; max-width:120px; overflow-wrap:anywhere; padding:7px 12px; box-shadow:5px 0 10px rgba(27,50,73,.05); }
+@media (max-width:640px) {
+  .data-grid .frozen-id { width:128px; min-width:128px; max-width:128px; padding-inline:9px; box-shadow:4px 0 10px #123c6210; }
+  .data-grid .frozen-id strong { max-width:110px; font-size:12px; }
+  .data-grid .frozen-group { position:static; min-width:80px; width:80px; padding:6px; box-shadow:none; }
+  .data-grid th:not(.frozen), .data-grid td:not(.frozen) { min-width:108px; }
+}
 .data-cell { width: 100%; height: 45px; padding: 0 9px; overflow: hidden; border: 0; color: var(--muri-text-tertiary); background: transparent; cursor: pointer; text-overflow: ellipsis; white-space: nowrap; }
 .data-cell:hover:not(:disabled),.data-cell:focus-visible { outline: 2px solid var(--muri-primary); outline-offset: -2px; background: var(--muri-primary-soft); }
 .data-cell.filled { color: var(--muri-text); font-weight: 600; }
@@ -1996,4 +2113,31 @@ h2 { margin: 7px 0 4px; font-size: 16px; }
 @media (max-width: 1050px) { .workspace-metrics { grid-template-columns: 1fr 1fr; }.overview-grid,.design-grid,.trace-grid { grid-template-columns: 1fr; }.design-wide { grid-column: auto; }.procedure-card { grid-template-columns: 100px 1fr; }.procedure-time { grid-column: 2; align-items: flex-start; } }
 @media (max-width: 620px) { .workspace-heading { padding: 14px 14px 0; }.workspace-title-row { flex-direction: column; }.workspace-title-row h1 { font-size: 20px; }.workspace-nav { padding: 0 8px; }.workspace-metrics { grid-template-columns: 1fr 1fr; }.section-toolbar,.current-node,.attachment-row { align-items: flex-start; flex-direction: column; }.procedure-card { grid-template-columns: 1fr; }.procedure-time { grid-column: auto; align-items: flex-start; }.readiness-list { grid-template-columns: 1fr; } }
 
+@media (max-width: 620px) {
+  .workspace-nav {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 3px;
+    padding: 6px;
+    margin-top: 12px;
+  }
+  .workspace-nav a {
+    min-height: 42px;
+    justify-content: center;
+    padding: 4px 2px;
+    gap: 4px;
+    font-size: 13px;
+    border-radius: 7px;
+  }
+  .workspace-nav a.active {
+    background: var(--muri-primary-soft);
+    color: var(--muri-primary-pressed);
+    font-weight: 600;
+  }
+  .workspace-nav a::after { display: none; }
+  .nav-count { max-width: 4ch; overflow: hidden; text-overflow: ellipsis; }
+}
+@media (max-width: 370px) {
+  .workspace-nav .nav-count { display: none; }
+}
 </style>

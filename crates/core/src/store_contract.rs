@@ -1404,8 +1404,67 @@ pub async fn run_store_contract(store: &dyn MuriArcStore) {
         Err(StoreError::Validation(_))
     ));
 
+    let fresh = Animal::new_mouse(
+        other_lab.id,
+        format!("READY-{}", uuid::Uuid::new_v4()),
+        Sex::Unknown,
+        now,
+    )
+    .unwrap();
+    assert!(
+        store
+            .register_animal(&fresh, &[], Some(project.id), &audit)
+            .await
+            .is_err()
+    );
+    assert!(matches!(
+        store.get_animal(fresh.id).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    assert!(store.list_animal_events(fresh.id).await.unwrap().is_empty());
+    assert!(
+        store
+            .list_audit_entries(&AuditFilter {
+                lab_id: other_lab.id,
+                entity_id: Some(fresh.id),
+                project_id: None
+            })
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    store
+        .register_animal(&fresh, &[], Some(other_project.id), &audit)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_scoped_animal(other_lab.id, Some(other_project.id), fresh.id)
+            .await
+            .unwrap(),
+        fresh
+    );
     let removable_assignment =
         assign_project_animal(store, lab.id, project.id, scoped_animal.id, &audit, now).await;
+    assert_eq!(
+        store
+            .get_scoped_animal(lab.id, Some(project.id), scoped_animal.id)
+            .await
+            .unwrap()
+            .id,
+        scoped_animal.id
+    );
+    for (lab_id, project_id) in [(other_lab.id, None), (lab.id, Some(other_project.id))] {
+        assert!(matches!(
+            store
+                .get_scoped_animal(lab_id, project_id, scoped_animal.id)
+                .await,
+            Err(StoreError::NotFound {
+                entity: "animal",
+                ..
+            })
+        ));
+    }
     let removed_assignments = store
         .remove_animals_from_project(
             &[ProjectAnimalAssignmentRemoval {
@@ -1419,6 +1478,23 @@ pub async fn run_store_contract(store: &dyn MuriArcStore) {
         .unwrap();
     assert_eq!(removed_assignments.len(), 1);
     assert!(removed_assignments[0].meta.deleted_at.is_some());
+    assert!(matches!(
+        store
+            .get_scoped_animal(lab.id, Some(project.id), scoped_animal.id)
+            .await,
+        Err(StoreError::NotFound {
+            entity: "animal",
+            ..
+        })
+    ));
+    assert_eq!(
+        store
+            .get_scoped_animal(lab.id, None, scoped_animal.id)
+            .await
+            .unwrap()
+            .id,
+        scoped_animal.id
+    );
     assert!(
         store
             .list_project_animal_assignments(&ProjectAnimalAssignmentFilter {
@@ -1492,6 +1568,11 @@ pub async fn run_store_contract(store: &dyn MuriArcStore) {
     animal.current_cage_id = Some(cage.id);
     store.create_animal(&animal, &audit).await.unwrap();
     assert_eq!(store.get_animal(animal.id).await.unwrap(), animal);
+    assert_eq!(
+        store.cage_occupancy(lab.id).await.unwrap(),
+        vec![(cage.clone(), 1)]
+    );
+    assert!(store.cage_occupancy(other_lab.id).await.unwrap().is_empty());
     let assignment = assign_project_animal(store, lab.id, project.id, animal.id, &audit, now).await;
     assert_eq!(
         store
@@ -1525,6 +1606,10 @@ pub async fn run_store_contract(store: &dyn MuriArcStore) {
     let projected = store.append_animal_event(&event, &audit).await.unwrap();
     assert_eq!(projected.current_cage_id, None);
     assert_eq!(projected.meta.revision, animal.meta.revision + 1);
+    assert_eq!(
+        store.cage_occupancy(lab.id).await.unwrap(),
+        vec![(cage.clone(), 0)]
+    );
     assert!(
         store
             .list_animal_events(animal.id)
@@ -1732,6 +1817,25 @@ pub async fn run_store_contract(store: &dyn MuriArcStore) {
         1
     );
 
+    let mut exact = AnimalFilter {
+        lab_id: lab.id,
+        animal_id: Some(animal.id),
+        ..Default::default()
+    };
+    let row = store.list_animal_overviews(&exact, 0, 1).await.unwrap();
+    assert_eq!(row.len(), 1);
+    assert_eq!(row[0].animal.id, animal.id);
+    assert_eq!(row[0].projects[0].id, project.id);
+    exact.project_id = Some(other_project.id);
+    assert!(
+        store
+            .list_animal_overviews(&exact, 0, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.list_animals(&exact).await.unwrap().is_empty());
+
     let enrolled_projection = store.get_animal(animal.id).await.unwrap();
     assert_eq!(
         enrolled_projection.current_status,
@@ -1819,6 +1923,26 @@ pub async fn run_store_contract(store: &dyn MuriArcStore) {
         store.get_measurement(measurement.id).await.unwrap(),
         measurement
     );
+    let signed = store
+        .list_animal_overviews(
+            &AnimalFilter {
+                lab_id: lab.id,
+                animal_id: Some(animal.id),
+                ..AnimalFilter::default()
+            },
+            0,
+            1,
+        )
+        .await
+        .unwrap()
+        .pop()
+        .unwrap()
+        .latest_weight
+        .unwrap();
+    assert_eq!(signed.status, crate::RecordStatus::Signed);
+    assert_eq!(signed.revision, measurement.meta.revision);
+    assert_eq!(signed.value, 22.4);
+    assert_eq!(signed.unit.as_deref(), Some("g"));
     assert!(matches!(
         store
             .update_measurement(&measurement, measurement_revision, &signing_audit)
@@ -2249,6 +2373,7 @@ pub async fn run_store_contract(store: &dyn MuriArcStore) {
 
     run_import_contract(store, now).await;
     run_relationship_contract(store, now).await;
+    run_experiment_overview_contract(store, now).await;
 
     let audits = store
         .list_audit_entries(&AuditFilter {
@@ -2261,6 +2386,108 @@ pub async fn run_store_contract(store: &dyn MuriArcStore) {
     assert!(
         audits.len() >= 13,
         "every write should produce an audit entry"
+    );
+}
+
+async fn run_experiment_overview_contract(store: &dyn MuriArcStore, now: chrono::DateTime<Utc>) {
+    let audit = AuditContext::system(WriteSource::Migration);
+    let lab = Lab::new(format!("Overview {}", uuid::Uuid::new_v4()), now).unwrap();
+    store.create_lab(&lab, &audit).await.unwrap();
+    let project = Project::new(lab.id, "Overview", now).unwrap();
+    store.create_project(&project, &audit).await.unwrap();
+    let experiment = Experiment::new(lab.id, project.id, "Entry", now).unwrap();
+    store.create_experiment(&experiment, &audit).await.unwrap();
+    let filter = ExperimentFilter {
+        project_id: project.id,
+        status: Some(ExperimentStatus::Draft),
+    };
+    assert_eq!(
+        store.experiment_overviews(lab.id, &filter).await.unwrap(),
+        vec![ExperimentOverview::from(experiment.clone())]
+    );
+    assert!(
+        store
+            .experiment_overviews(uuid::Uuid::new_v4(), &filter)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let cohort = Cohort::new(experiment.id, "A", now).unwrap();
+    let empty = Cohort::new(experiment.id, "B", now).unwrap();
+    store.create_cohort(&empty, &audit).await.unwrap();
+    store.create_cohort(&cohort, &audit).await.unwrap();
+    for i in 0..3 {
+        let animal = Animal::new_mouse(lab.id, format!("OV-{i}"), Sex::Unknown, now).unwrap();
+        store
+            .register_animal(&animal, &[], Some(project.id), &audit)
+            .await
+            .unwrap();
+        let mut entry = Participation::enroll(experiment.id, animal.id, now);
+        entry.cohort_id = (i < 2).then_some(cohort.id);
+        store.create_participation(&entry, &audit).await.unwrap();
+    }
+    for status in [ProcedureStatus::Completed, ProcedureStatus::Planned] {
+        let step = Procedure {
+            id: uuid::Uuid::new_v4(),
+            experiment_id: experiment.id,
+            animal_id: None,
+            name: format!("Step {status:?}"),
+            scheduled_at: Some(now),
+            performed_at: (status == ProcedureStatus::Completed).then_some(now),
+            status,
+            details: serde_json::json!({}),
+            meta: RecordMeta::new(now),
+        };
+        store.create_procedure(&step, &audit).await.unwrap();
+    }
+    let overview = store
+        .experiment_overviews(
+            lab.id,
+            &ExperimentFilter {
+                project_id: project.id,
+                status: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(overview.len(), 1);
+    let row = &overview[0];
+    assert_eq!(row.experiment.id, experiment.id);
+    assert_eq!(
+        (
+            row.animal_count,
+            row.total_steps,
+            row.completed_steps,
+            row.planned_steps
+        ),
+        (3, 2, 1, 1)
+    );
+    assert_eq!(
+        row.groups,
+        vec![
+            ExperimentGroupCount {
+                name: "A".into(),
+                count: 2
+            },
+            ExperimentGroupCount {
+                name: "B".into(),
+                count: 0
+            },
+        ]
+    );
+    assert!(
+        store
+            .experiment_overviews(
+                lab.id,
+                &ExperimentFilter {
+                    project_id: project.id,
+                    status: Some(ExperimentStatus::Cancelled),
+                }
+            )
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -2900,6 +3127,35 @@ where
         .await
         .unwrap();
     assert_eq!(revised.current_value_version, 2);
+    let page = store
+        .current_observation_page(&experiment, 0, 1)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].observation, revised);
+    assert_eq!(page[0].value, second_value);
+    assert!(
+        store
+            .current_observation_page(&experiment, 1, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .current_observation_page(&experiment, 0, 501)
+            .await
+            .is_err()
+    );
+    let mut mismatched = experiment.clone();
+    mismatched.project_id = uuid::Uuid::new_v4();
+    assert!(
+        store
+            .current_observation_page(&mismatched, 0, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         store.list_observation_values(observation.id).await.unwrap(),
         vec![first_value, second_value.clone()]
@@ -4950,6 +5206,34 @@ where
         .await
         .unwrap();
     assert_eq!(project_only, vec![conversation.clone()]);
+    // Removed projects cannot displace the owner's lab-wide thread at the page boundary.
+    let mut scoped = AiConversationFilter {
+        lab_id: lab.id,
+        user_id: user.id,
+        visible_project_ids: Some(Vec::new()),
+        ..AiConversationFilter::default()
+    };
+    assert_eq!(
+        store.list_ai_conversations(&scoped, 0, 1).await.unwrap(),
+        vec![lab_conversation.clone()]
+    );
+    assert!(
+        store
+            .list_ai_conversations(&scoped, 1, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    scoped.visible_project_ids = Some(vec![project.id]);
+    for (offset, expected) in all.iter().enumerate() {
+        assert_eq!(
+            store
+                .list_ai_conversations(&scoped, offset as u32, 1)
+                .await
+                .unwrap(),
+            vec![expected.clone()]
+        );
+    }
 
     let mut managed_conversation = store
         .update_ai_conversation(
@@ -5661,6 +5945,48 @@ where
         vec![user_message.clone(), assistant_message.clone()]
     );
     assert_eq!(messages[1].response, Some(response));
+    assert_eq!(
+        store
+            .list_ai_messages_before(conversation.id, Some(2), 20)
+            .await
+            .unwrap(),
+        vec![user_message.clone()]
+    );
+    assert!(
+        store
+            .list_ai_messages_before(conversation.id, Some(1), 20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .list_ai_messages_before(conversation.id, Some(0), 20)
+            .await
+            .is_err()
+    );
+    let history = store.ai_prompt_history(&conversation, 1).await.unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].content, user_message.content);
+    assert_eq!(history[1].content, assistant_message.content);
+    assert!(
+        store
+            .ai_prompt_history(&conversation, 0)
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.content.is_empty())
+    );
+    let mut wrong_owner = conversation.clone();
+    wrong_owner.user_id = uuid::Uuid::new_v4();
+    assert!(
+        store
+            .ai_prompt_history(&wrong_owner, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.ai_prompt_history(&conversation, 101).await.is_err());
     assert_eq!(
         store
             .list_ai_conversation_messages(conversation.id, 1)
@@ -8896,7 +9222,7 @@ async fn run_relationship_contract(store: &dyn MuriArcStore, now: chrono::DateTi
         now,
     )
     .unwrap();
-    project_a_other_weight.unit = Some("g".to_owned());
+    project_a_other_weight.unit = Some("mg".to_owned());
     store
         .create_measurement(&project_a_other_weight, &audit)
         .await
@@ -8931,6 +9257,7 @@ async fn run_relationship_contract(store: &dyn MuriArcStore, now: chrono::DateTi
         Some(LatestAnimalWeight {
             measurement_id: project_a_weight.id,
             revision: project_a_weight.meta.revision,
+            status: crate::RecordStatus::Draft,
             value: 21.5,
             unit: Some("g".to_owned()),
             measured_at: now,
@@ -8975,8 +9302,9 @@ async fn run_relationship_contract(store: &dyn MuriArcStore, now: chrono::DateTi
         Some(LatestAnimalWeight {
             measurement_id: project_a_other_weight.id,
             revision: project_a_other_weight.meta.revision,
+            status: crate::RecordStatus::Draft,
             value: 27.5,
-            unit: Some("g".to_owned()),
+            unit: Some("mg".to_owned()),
             measured_at: now + Duration::seconds(1),
         })
     );
@@ -9010,8 +9338,9 @@ async fn run_relationship_contract(store: &dyn MuriArcStore, now: chrono::DateTi
         Some(LatestAnimalWeight {
             measurement_id: project_a_other_weight.id,
             revision: project_a_other_weight.meta.revision,
+            status: crate::RecordStatus::Draft,
             value: 27.5,
-            unit: Some("g".to_owned()),
+            unit: Some("mg".to_owned()),
             measured_at: now + Duration::seconds(1),
         })
     );

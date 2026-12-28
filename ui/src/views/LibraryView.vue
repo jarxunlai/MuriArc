@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { usePersonalRefresh } from '@/services/personalSync'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { NButton, NEmpty, NPopconfirm, NSelect, NTag, useMessage } from 'naive-ui'
 import { Camera, Download, Eye, FolderUp, RefreshCw, Trash2 } from '@lucide/vue'
@@ -159,6 +160,7 @@ function refresh() {
   return selected.value ? load() : loadProjects()
 }
 
+usePersonalRefresh(loadProjects, () => loading.value || loadingProjects.value || uploading.value || !!deletingId.value)
 onMounted(loadProjects)
 onUnmounted(() => {
   disposed = true

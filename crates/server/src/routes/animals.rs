@@ -2,7 +2,7 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use chrono::{DateTime, NaiveDate, Utc};
 use muriarc_application::{
     CreateAnimalCommand, CreateAnimalIdentifierScope, InitialGenotypingRecordInput,
-    TransferAnimalsCommand, create_animal, transfer_animals,
+    TransferAnimalsCommand, register_animal, transfer_animals,
 };
 use muriarc_core::{
     Animal, AnimalEvent, AnimalFilter, AnimalStatus, GenotypingState, Permission, Sex,
@@ -14,7 +14,7 @@ use crate::{ApiError, AppState, AuthPrincipal, RequestMetadata};
 
 use super::{
     ApiJson, ApiPath, ApiQuery, CollectionResponse, ItemResponse, application, authorize,
-    collection, ensure_lab, item, scope, store,
+    collection, item, scope, store,
 };
 
 pub(super) fn router() -> Router<AppState> {
@@ -54,6 +54,7 @@ async fn list(
     )?;
     let animals = store(
         state.store.list_animals(&AnimalFilter {
+            animal_id: None,
             lab_id: principal.lab_id,
             project_id: query.project_id,
             cage_id: query.cage_id,
@@ -103,30 +104,15 @@ async fn visible_animal(
     id: Uuid,
     project_id: Option<Uuid>,
 ) -> Result<Animal, ApiError> {
-    authorize(principal, Permission::ReadAnimal, project_id, metadata)?;
-    let animal = store(state.store.get_animal(id), metadata).await?;
-    ensure_lab(animal.lab_id, principal, metadata)?;
-
-    if let Some(project_id) = project_id {
-        let visible = store(
-            state.store.list_animals(&AnimalFilter {
-                lab_id: principal.lab_id,
-                project_id: Some(project_id),
-                cage_id: None,
-                status: None,
-                query: None,
-            }),
-            metadata,
-        )
-        .await?
-        .into_iter()
-        .any(|candidate| candidate.id == id);
-        if !visible {
-            return Err(ApiError::not_found(format!("animal {id} was not found"))
-                .with_request_id(metadata.request_id.clone()));
-        }
-    }
-    Ok(animal)
+    scope::animal_with_permission(
+        state,
+        principal,
+        metadata,
+        id,
+        project_id,
+        Permission::ReadAnimal,
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,6 +162,8 @@ struct CreateRequest {
     strain: Option<String>,
     birth_date: Option<NaiveDate>,
     legacy_id: Option<String>,
+    initial_cage_id: Option<Uuid>,
+    assignment_project_id: Option<Uuid>,
     #[serde(default)]
     initial_genotyping_records: Vec<InitialGenotypingRecordRequest>,
 }
@@ -201,31 +189,47 @@ async fn create(
     metadata: RequestMetadata,
     ApiJson(payload): ApiJson<CreateRequest>,
 ) -> Result<(StatusCode, Json<ItemResponse<Animal>>), ApiError> {
-    let permission = if payload.initial_genotyping_records.iter().any(|record| {
-        matches!(
-            record.state,
-            GenotypingState::Confirmed | GenotypingState::Rejected
-        )
-    }) {
-        Permission::ManageBreeding
-    } else {
-        Permission::WriteAnimal
-    };
     scope::optional_project_permission(
         &state,
         &principal,
         &metadata,
         payload.project_id,
-        permission,
+        Permission::WriteAnimal,
     )
     .await?;
+    if let Some(project_id) = payload.assignment_project_id {
+        scope::project_with_permission(
+            &state,
+            &principal,
+            &metadata,
+            project_id,
+            Permission::ManageProjectAnimals,
+        )
+        .await?;
+    }
+    if payload.initial_cage_id.is_some() {
+        authorize(&principal, Permission::ManageCage, None, &metadata)?;
+    }
+    if payload.initial_genotyping_records.iter().any(|record| {
+        matches!(
+            record.state,
+            GenotypingState::Confirmed | GenotypingState::Rejected
+        )
+    }) {
+        authorize(
+            &principal,
+            Permission::ManageBreeding,
+            payload.project_id,
+            &metadata,
+        )?;
+    }
     let identifier_scope = payload
         .project_id
         .map(CreateAnimalIdentifierScope::Project)
         .unwrap_or(CreateAnimalIdentifierScope::Lab);
     let audit = principal.audit_context(&metadata);
     let animal = application(
-        create_animal(
+        register_animal(
             state.store.as_ref(),
             CreateAnimalCommand {
                 lab_id: principal.lab_id,
@@ -235,7 +239,7 @@ async fn create(
                 strain: payload.strain,
                 birth_date: payload.birth_date,
                 legacy_id: payload.legacy_id,
-                initial_cage_id: None,
+                initial_cage_id: payload.initial_cage_id,
                 initial_genotyping_records: payload
                     .initial_genotyping_records
                     .into_iter()
@@ -249,6 +253,7 @@ async fn create(
                     .collect(),
                 now: Utc::now(),
             },
+            payload.assignment_project_id,
             &audit,
         ),
         &metadata,

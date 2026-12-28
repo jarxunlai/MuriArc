@@ -19,7 +19,10 @@ test.beforeAll(() => {
 async function login(page: Page) {
   await page.goto('/#/login')
   await page.getByPlaceholder('name@example.org').fill(email)
-  await page.getByPlaceholder('输入密码').fill(password)
+  await page.getByPlaceholder('输入密码').evaluate((element, value) => {
+    ;(element as HTMLInputElement).value = value
+    element.dispatchEvent(new Event('input', { bubbles: true }))
+  }, password)
   await page.getByRole('button', { name: '登录' }).click()
   await expect(page.getByRole('heading', { name: '笼位视图' })).toBeVisible()
 }

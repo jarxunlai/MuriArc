@@ -14,7 +14,22 @@ use super::{
 pub(super) fn router() -> Router<AppState> {
     Router::new()
         .route("/cages", get(list).post(create))
+        .route("/cages/availability", get(availability))
         .route("/cages/{id}", get(get_one))
+}
+
+async fn availability(
+    State(state): State<AppState>,
+    principal: AuthPrincipal,
+    metadata: RequestMetadata,
+) -> Result<Json<CollectionResponse<muriarc_application::CageAvailability>>, ApiError> {
+    authorize(&principal, Permission::ManageCage, None, &metadata)?;
+    let available = application(
+        muriarc_application::cage_availability(state.store.as_ref(), principal.lab_id),
+        &metadata,
+    )
+    .await?;
+    Ok(collection(available, &metadata))
 }
 
 async fn list(

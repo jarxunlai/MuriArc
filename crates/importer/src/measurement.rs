@@ -40,19 +40,7 @@ impl MeasurementFieldMapping {
                 "animal_uuid",
                 &["animal_uuid", "animal_id_uuid", "动物uuid", "小鼠uuid"] as &[_],
             ),
-            (
-                "display_id",
-                &[
-                    "display_id",
-                    "animal_id",
-                    "mouse_id",
-                    "id",
-                    "小鼠id",
-                    "小鼠编号",
-                    "动物编号",
-                    "编号",
-                ] as &[_],
-            ),
+            ("display_id", crate::DISPLAY_ID_HEADERS),
             (
                 "measurement_key",
                 &[
@@ -536,6 +524,42 @@ mod tests {
         .unwrap()])
         .unwrap();
         (animals, catalog)
+    }
+
+    #[test]
+    fn chinese_spreadsheet_labels_resolve_values_but_never_infer_a_metric_or_unit() {
+        let (animals, catalog) = fixtures();
+        let csv = "动物编号,测量指标,值类型,测量值,单位,测量时间\nM001,body_weight,数值,0,g,2026-07-18T08:30:00Z\n";
+        for (label, expected) in [
+            ("数值", MeasurementValueType::Number),
+            ("文本", MeasurementValueType::Text),
+            ("布尔", MeasurementValueType::Boolean),
+            ("日期", MeasurementValueType::Date),
+            ("分类", MeasurementValueType::Category),
+        ] {
+            assert_eq!(MeasurementValueType::parse_label(label), Some(expected));
+        }
+        for (input, valid) in [
+            (csv.to_string(), true),
+            (csv.replace("body_weight", "unknown"), false),
+            (csv.replace(",g,", ",kg,"), false),
+            (csv.replace("数值", "文本"), false),
+        ] {
+            let table = read_csv(input.as_bytes()).unwrap();
+            let preview = preview_measurements(
+                &table,
+                &MeasurementFieldMapping::infer(&table.headers),
+                &animals,
+                &catalog,
+            );
+            assert_eq!(preview.can_confirm(), valid, "{:?}", preview.issues);
+            if valid {
+                assert_eq!(
+                    preview.accepted_rows[0].value,
+                    MeasurementImportValue::Number(0.0)
+                );
+            }
+        }
     }
 
     #[test]

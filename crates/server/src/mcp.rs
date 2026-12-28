@@ -261,6 +261,7 @@ async fn call_tool(
             let animals = state
                 .store
                 .list_animals(&AnimalFilter {
+                    animal_id: None,
                     lab_id: principal.lab_id,
                     project_id: args.project_id,
                     cage_id: args.cage_id,
@@ -281,32 +282,11 @@ async fn call_tool(
                 args.project_id,
             )
             .await?;
-            let animal = state
+            state
                 .store
-                .get_animal(args.animal_id)
+                .get_scoped_animal(principal.lab_id, args.project_id, args.animal_id)
                 .await
                 .map_err(map_store_error)?;
-            if animal.lab_id != principal.lab_id {
-                return Err(RpcErrorBody::new(-32004, "resource was not found"));
-            }
-            if let Some(project_id) = args.project_id {
-                let visible = state
-                    .store
-                    .list_animals(&AnimalFilter {
-                        lab_id: principal.lab_id,
-                        project_id: Some(project_id),
-                        cage_id: None,
-                        status: None,
-                        query: None,
-                    })
-                    .await
-                    .map_err(map_store_error)?
-                    .into_iter()
-                    .any(|candidate| candidate.id == animal.id);
-                if !visible {
-                    return Err(RpcErrorBody::new(-32004, "resource was not found"));
-                }
-            }
             let mut events = state
                 .store
                 .list_animal_events(args.animal_id)

@@ -13,6 +13,15 @@ use crate::{
     ToolRunStatus,
 };
 
+/// Minimal model-facing history. Intentionally excludes attachments, approval
+/// payloads, tool traces, model configuration and previously returned JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiHistoryEntry {
+    pub sequence: i64,
+    pub role: crate::AiConversationMessageRole,
+    pub content: String,
+}
+
 /// Shared review limits from grouping preview through approved application.
 pub const MIN_GROUPING_COHORTS: usize = 2;
 pub const MAX_GROUPING_COHORTS: usize = 20;
@@ -181,6 +190,10 @@ pub struct AiConversationFilter {
     pub lab_id: Uuid,
     pub user_id: Uuid,
     pub project_id: Option<Uuid>,
+    /// Optional server-side authorization scope, applied before offset/limit.
+    /// An empty scope permits only the owner's lab-wide conversations.
+    #[serde(skip)]
+    pub visible_project_ids: Option<Vec<Uuid>>,
     pub title_query: Option<String>,
     #[serde(default)]
     pub archive: AiConversationArchiveFilter,
@@ -198,6 +211,7 @@ impl Default for AiConversationFilter {
             lab_id: Uuid::nil(),
             user_id: Uuid::nil(),
             project_id: None,
+            visible_project_ids: None,
             title_query: None,
             archive: AiConversationArchiveFilter::Active,
             pinned_first: true,
@@ -221,6 +235,33 @@ pub struct AiConversationUpdate {
     pub expected_revision: i64,
     pub change: AiConversationChange,
     pub updated_at: DateTime<Utc>,
+}
+
+pub const MAX_AI_APPROVAL_READ_BATCH: usize = 500;
+
+/// Identity fields required for approval reads. Never deserialize tool inputs,
+/// outputs or previous model messages to render an approval queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiApprovalOrigin {
+    pub id: Uuid,
+    pub lab_id: Uuid,
+    pub user_id: Uuid,
+    pub project_id: Option<Uuid>,
+    pub conversation_id: Option<Uuid>,
+    pub tool_name: String,
+}
+
+impl From<&ToolRun> for AiApprovalOrigin {
+    fn from(tool: &ToolRun) -> Self {
+        Self {
+            id: tool.id,
+            lab_id: tool.lab_id,
+            user_id: tool.user_id,
+            project_id: tool.project_id,
+            conversation_id: tool.conversation_id,
+            tool_name: tool.tool_name.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,7 +447,27 @@ pub trait AiOperationStore: Send + Sync {
         &self,
         conversation_id: Uuid,
         limit: u32,
+    ) -> StoreResult<Vec<AiConversationMessage>> {
+        self.list_ai_messages_before(conversation_id, None, limit)
+            .await
+    }
+
+    /// Exclusive sequence cursor keeps older pages stable across new turns.
+    async fn list_ai_messages_before(
+        &self,
+        conversation_id: Uuid,
+        before_sequence: Option<i64>,
+        limit: u32,
     ) -> StoreResult<Vec<AiConversationMessage>>;
+
+    /// Only the authorized conversation's newest complete turns, oldest first.
+    /// Zero turns reads the last pair's sequence/role only (empty content) so
+    /// appending still checks concurrency without loading any prior text.
+    async fn ai_prompt_history(
+        &self,
+        conversation: &AiConversation,
+        turns: u32,
+    ) -> StoreResult<Vec<AiHistoryEntry>>;
 
     async fn get_ai_autonomy_grant(
         &self,
@@ -430,7 +491,22 @@ pub trait AiOperationStore: Send + Sync {
 
     async fn get_approval(&self, id: Uuid) -> StoreResult<Approval>;
 
-    async fn list_approvals(&self, filter: &AiApprovalFilter) -> StoreResult<Vec<Approval>>;
+    async fn list_approvals(&self, filter: &AiApprovalFilter) -> StoreResult<Vec<Approval>> {
+        Ok(self
+            .list_approval_records(filter, None)
+            .await?
+            .into_iter()
+            .map(|(approval, _)| approval)
+            .collect())
+    }
+
+    /// A conversation page supplies the exact conversation and approval IDs.
+    /// An empty slice means no rows. The unpaged form is the owner's review queue.
+    async fn list_approval_records(
+        &self,
+        filter: &AiApprovalFilter,
+        page: Option<(Uuid, &[Uuid])>,
+    ) -> StoreResult<Vec<(Approval, AiApprovalOrigin)>>;
 
     /// Atomically records a resolved non-measurement draft and its tool-run
     /// state. Valid projections are rejected/cancelled, approved/completed,
@@ -442,6 +518,18 @@ pub trait AiOperationStore: Send + Sync {
         &self,
         tool_run: &ToolRun,
         expected_tool_run_revision: i64,
+        approval: &Approval,
+        expected_approval_revision: i64,
+        audit: &AuditContext,
+    ) -> StoreResult<()>;
+
+    /// Commit the exact reviewed proposal, its domain records, audit,
+    /// provenance and the approval decision together, or write nothing.
+    async fn apply_ai_management_draft(
+        &self,
+        application: &crate::AiManagementApplication,
+        tool: &ToolRun,
+        expected_tool_revision: i64,
         approval: &Approval,
         expected_approval_revision: i64,
         audit: &AuditContext,

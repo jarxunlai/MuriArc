@@ -70,6 +70,12 @@ pub enum ToolName {
     ExperimentTemplateDraft,
     MutationDraft,
     ExperimentGroupingDraft,
+    AnimalRegistrationDraft,
+    AnimalNoteDraft,
+    ExperimentDraft,
+    BreedingPairDraft,
+    BreedingCatalog,
+    ExperimentTemplateCatalog,
 }
 
 impl ToolName {
@@ -96,6 +102,12 @@ impl ToolName {
             Self::ExperimentTemplateDraft => "experiment_template_draft",
             Self::MutationDraft => "mutation_draft",
             Self::ExperimentGroupingDraft => "experiment_grouping_draft",
+            Self::AnimalRegistrationDraft => "animal_registration_draft",
+            Self::AnimalNoteDraft => "animal_note_draft",
+            Self::ExperimentDraft => "experiment_draft",
+            Self::BreedingPairDraft => "breeding_pair_draft",
+            Self::BreedingCatalog => "breeding_catalog",
+            Self::ExperimentTemplateCatalog => "experiment_template_catalog",
         }
     }
 
@@ -122,6 +134,12 @@ impl ToolName {
             "experiment_template_draft" => Some(Self::ExperimentTemplateDraft),
             "mutation_draft" => Some(Self::MutationDraft),
             "experiment_grouping_draft" => Some(Self::ExperimentGroupingDraft),
+            "animal_registration_draft" => Some(Self::AnimalRegistrationDraft),
+            "animal_note_draft" => Some(Self::AnimalNoteDraft),
+            "experiment_draft" => Some(Self::ExperimentDraft),
+            "breeding_pair_draft" => Some(Self::BreedingPairDraft),
+            "breeding_catalog" => Some(Self::BreedingCatalog),
+            "experiment_template_catalog" => Some(Self::ExperimentTemplateCatalog),
             _ => None,
         }
     }
@@ -135,6 +153,10 @@ impl ToolName {
                 | Self::ExperimentTemplateDraft
                 | Self::MutationDraft
                 | Self::ExperimentGroupingDraft
+                | Self::AnimalRegistrationDraft
+                | Self::AnimalNoteDraft
+                | Self::ExperimentDraft
+                | Self::BreedingPairDraft
         )
     }
 
@@ -160,7 +182,14 @@ impl ToolName {
             Self::ImportCommitDraft => &[Import, WriteDraft],
             Self::ExportCreate => &[Read, Export],
             Self::ExperimentTemplateDraft => &[TemplateDraft],
-            Self::MutationDraft | Self::ExperimentGroupingDraft => &[Read, WriteDraft],
+            Self::MutationDraft
+            | Self::ExperimentGroupingDraft
+            | Self::AnimalRegistrationDraft
+            | Self::AnimalNoteDraft
+            | Self::ExperimentDraft
+            | Self::BreedingPairDraft
+            | Self::ExperimentTemplateCatalog
+            | Self::BreedingCatalog => &[Read, WriteDraft],
         }
     }
 }
